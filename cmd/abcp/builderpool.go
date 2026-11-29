@@ -90,8 +90,8 @@ func builderCommand(args []string, stderr io.Writer) int {
 	flags.Var(&ralphex, "ralphex", "a pooled profile's Ralphex binary (repeatable)")
 	runtimeDir := flags.String("runtime-dir", builder.DefaultRuntimeDir, "tmpfs folder (0700) for the builds' sign-in files")
 	stateDir := flags.String("state-dir", builder.DefaultStateDir, "folder (0700) for the dispatches' staging")
-	stateFile := flags.String("state-file", builder.DefaultRuntimeDir+"/state.json", "file written whole on every change for root's helper (scale-in protection while dispatches > 0)")
-	noticeFile := flags.String("notice-file", builder.DefaultRuntimeDir+"/notice.json", "root's helper's notice (spot_interruption, rebalance, terminating), sent to serve")
+	stateFile := flags.String("state-file", "", "file written whole on every change for root's helper, scale-in protection while dispatches > 0 (default <runtime-dir>/state.json)")
+	noticeFile := flags.String("notice-file", "", "root's helper's notice (spot_interruption, rebalance, terminating), sent to serve (default <runtime-dir>/notice.json)")
 	if err := flags.Parse(args); err != nil {
 		return builder.ExitUsage
 	}
