@@ -30,6 +30,8 @@ type session struct {
 	gone      map[string]builderproto.Dispatch
 	goneOrder []string
 	wg        sync.WaitGroup
+	// lostReason is why the session closed its connection itself (controller_gone), for the connection lost line.
+	lostReason string
 }
 
 const maxGone = 64
@@ -72,7 +74,7 @@ func (s *session) logf(format string, args ...any) { fmt.Fprintf(s.b.cfg.Log, fo
 // every run folder removed (PR 2 resumes nothing).
 func (s *session) run(ctx context.Context) {
 	s.b.writeState(func(state *StateV1) {
-		state.SessionID, state.Registered, state.Dispatches, state.Draining = s.welcome.SessionID, true, 0, false
+		state.SessionID, state.Registered, state.Dispatches, state.Draining = s.welcome.SessionID, true, 0, s.b.draining.Load()
 	})
 	stop := make(chan struct{})
 	var loops sync.WaitGroup
@@ -100,6 +102,7 @@ func (s *session) run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			s.conn.CloseAfter(&builderproto.Bye{Reason: "stopping"}, 2*time.Second)
+			s.logf("abcp builder bye sent reason=stopping")
 		case <-stop:
 		}
 	}()
@@ -107,7 +110,13 @@ func (s *session) run(ctx context.Context) {
 		frame, err := s.conn.Receive()
 		if err != nil {
 			if ctx.Err() == nil {
-				s.logf("abcp builder lost the controller: %v", err)
+				s.mu.Lock()
+				reason := s.lostReason
+				s.mu.Unlock()
+				if reason == "" {
+					reason = "connection"
+				}
+				s.logf("abcp builder connection lost reason=%s detail=%q", reason, bounded(err.Error()))
 			}
 			return
 		}
@@ -120,8 +129,9 @@ func (s *session) run(ctx context.Context) {
 			s.mu.Lock()
 			s.draining = true
 			s.mu.Unlock()
-			s.b.writeState(func(state *StateV1) { state.Draining = true })
+			s.b.startDraining("serve")
 		case *builderproto.Bye:
+			s.logf("abcp builder connection lost reason=bye_from_serve")
 			return
 		case *builderproto.Dispatch:
 			s.startDispatch(ctx, message)
@@ -190,7 +200,7 @@ func (s *session) heartbeats(ctx context.Context, stop <-chan struct{}) {
 		s.mu.Lock()
 		silent := time.Since(s.lastAck)
 		s.seq++
-		heartbeat := &builderproto.Heartbeat{Seq: s.seq, Draining: s.draining, Dispatches: []builderproto.DispatchState{}}
+		heartbeat := &builderproto.Heartbeat{Seq: s.seq, Draining: s.draining || s.b.draining.Load(), Dispatches: []builderproto.DispatchState{}}
 		for _, d := range s.dispatches {
 			heartbeat.Dispatches = append(heartbeat.Dispatches, builderproto.DispatchState{DispatchID: d.ref.DispatchID, Epoch: d.ref.Epoch, State: d.stage()})
 		}
@@ -199,6 +209,9 @@ func (s *session) heartbeats(ctx context.Context, stop <-chan struct{}) {
 		if silent > s.b.cfg.Timing.ControllerGone {
 			// The controller is gone (§3.5): every command stops and every run folder goes when the session ends.
 			s.logf("abcp builder controller gone after %s without an ack", silent.Round(time.Second))
+			s.mu.Lock()
+			s.lostReason = "controller_gone"
+			s.mu.Unlock()
 			s.conn.Close()
 			return
 		}
@@ -226,7 +239,13 @@ func (s *session) notices(stop <-chan struct{}) {
 			continue
 		}
 		sent = notice
-		_ = s.conn.Send(&builderproto.Notice{Kind: notice.Kind, ActionAt: notice.ActionAt}, nil)
+		if s.conn.Send(&builderproto.Notice{Kind: notice.Kind, ActionAt: notice.ActionAt}, nil) == nil {
+			s.logf("abcp builder notice sent kind=%q action_at=%q", notice.Kind, bounded(notice.ActionAt))
+		}
+		// The machine is going: it takes no new dispatch from now until it exits (moving the running ones is PR 4's).
+		if notice.Kind == "terminating" || notice.Kind == "spot_interruption" {
+			s.b.startDraining(notice.Kind)
+		}
 	}
 }
 

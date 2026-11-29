@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -127,6 +128,21 @@ type Builder struct {
 
 	stateMu sync.Mutex
 	state   StateV1
+	// drained says the drained line was logged; draining, that this builder takes no new dispatch until it exits (a
+	// notice of termination or Spot's interruption, or serve's drain). exitReason is Serve's, for the exit line.
+	drained    bool
+	draining   atomic.Bool
+	exitReason string
+}
+
+// startDraining makes the builder take no new dispatch until it exits, says so in the state file and in every
+// heartbeat, and logs it once.
+func (b *Builder) startDraining(why string) {
+	if !b.draining.CompareAndSwap(false, true) {
+		return
+	}
+	fmt.Fprintf(b.cfg.Log, "abcp builder draining reason=%s\n", why)
+	b.writeState(func(state *StateV1) { state.Draining = true })
 }
 
 func (c *Config) defaults() {
@@ -166,15 +182,19 @@ func (c *Config) defaults() {
 	}
 }
 
-// Run starts abcp builder and keeps it connected until ctx ends; it answers its exit code.
+// Run starts abcp builder and keeps it connected until ctx ends; it answers its exit code, and logs it in one line
+// with its reason.
 func Run(ctx context.Context, cfg Config) int {
 	cfg.defaults()
 	b, err := Start(ctx, cfg)
 	if err != nil {
 		fmt.Fprintf(cfg.Log, "abcp builder refused at start: %v\n", err)
+		fmt.Fprintf(cfg.Log, "abcp builder exit code=%d reason=%q\n", ExitRefusedAtStart, "refused at start")
 		return ExitRefusedAtStart
 	}
-	return b.Serve(ctx)
+	code := b.Serve(ctx)
+	fmt.Fprintf(cfg.Log, "abcp builder exit code=%d reason=%q\n", code, b.exitReason)
+	return code
 }
 
 // Start runs the start checks of §3.4 and answers a builder ready to connect.
@@ -405,6 +425,14 @@ func (b *Builder) writeState(change func(*StateV1)) {
 	b.stateMu.Lock()
 	defer b.stateMu.Unlock()
 	change(&b.state)
+	if b.draining.Load() {
+		// A draining builder stays draining in the state file until it exits.
+		b.state.Draining = true
+		if b.state.Dispatches == 0 && !b.drained {
+			b.drained = true
+			fmt.Fprintf(b.cfg.Log, "abcp builder drained\n")
+		}
+	}
 	b.state.UpdatedAt = builderproto.FormatTime(time.Now())
 	data, _ := json.Marshal(b.state)
 	dir := filepath.Dir(b.cfg.StateFile)
@@ -427,14 +455,15 @@ func (b *Builder) Serve(ctx context.Context) int {
 	for {
 		code, registered := b.connect(ctx)
 		if ctx.Err() != nil {
+			b.exitReason = "stopped by a signal"
 			return ExitStopped
 		}
 		switch {
 		case builderproto.ResyncFixes[code]:
-			fmt.Fprintf(b.cfg.Log, "abcp builder exits %d: refused %s, which a re-sync from df-live-1 fixes\n", ExitResync, code)
+			b.exitReason = "refused " + code + ", which a re-sync from df-live-1 fixes"
 			return ExitResync
 		case builderproto.ImageFixes[code]:
-			fmt.Fprintf(b.cfg.Log, "abcp builder exits %d: refused %s, which only a new image fixes\n", ExitImage, code)
+			b.exitReason = "refused " + code + ", which only a new image fixes"
 			return ExitImage
 		}
 		if registered {
@@ -443,6 +472,7 @@ func (b *Builder) Serve(ctx context.Context) int {
 		wait := backoff/2 + rand.N(backoff/2+1)
 		select {
 		case <-ctx.Done():
+			b.exitReason = "stopped by a signal"
 			return ExitStopped
 		case <-time.After(wait):
 		}

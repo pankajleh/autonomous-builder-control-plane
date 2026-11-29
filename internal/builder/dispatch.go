@@ -87,7 +87,7 @@ func (s *session) startDispatch(ctx context.Context, spec *builderproto.Dispatch
 		_ = s.conn.Send(&builderproto.Failed{Ref: spec.Ref, Stage: "prepare", Code: code, Words: bounded(words)}, nil)
 	}
 	s.mu.Lock()
-	draining, busy := s.draining, len(s.dispatches) >= s.b.cfg.Slots
+	draining, busy := s.draining || s.b.draining.Load(), len(s.dispatches) >= s.b.cfg.Slots
 	_, known := s.dispatches[spec.DispatchID]
 	for _, other := range s.dispatches {
 		known = known || other.spec.RunID == spec.RunID || other.spec.Slot == spec.Slot

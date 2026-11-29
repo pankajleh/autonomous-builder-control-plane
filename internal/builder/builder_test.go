@@ -171,6 +171,8 @@ type fakeServe struct {
 	window *builderproto.Window
 	frames chan builderproto.Frame
 	silent atomic.Bool
+	// draining is the last heartbeat's.
+	draining atomic.Bool
 
 	mu      sync.Mutex
 	brought []builderproto.Frame
@@ -266,6 +268,7 @@ func (f *fakeServe) read() {
 		case *builderproto.Credit:
 			f.window.Credit(message.Stream, message.Bytes)
 		case *builderproto.Heartbeat:
+			f.draining.Store(message.Draining)
 			if !f.silent.Load() {
 				_ = f.conn.Send(&builderproto.HeartbeatAck{Seq: message.Seq}, nil)
 			}
@@ -1145,5 +1148,76 @@ func TestABuildersWorkComesBackAsBundlesAndAppends(t *testing.T) {
 	_ = f.conn.Send(&builderproto.MoveRef{Ref: j.spec.Ref, Branch: "main", SHA: head}, nil)
 	if failed := expect[*builderproto.Failed](f); failed.Code != "protocol" {
 		t.Fatalf("a move of another branch = %#v", failed)
+	}
+}
+
+// From Stream B's drain test on a real builder (2026-11-29): a builder's journal held only its registered line. It
+// now logs each event once: the notice it sent, that it is draining and then drained, its bye or how its connection
+// was lost, and one exit line. A notice of termination or Spot's interruption drains it: the state file says
+// draining until it exits, its heartbeats say so, and it takes no new dispatch.
+func TestABuilderLogsItsEventsAndDrainsOnANoticeOfTermination(t *testing.T) {
+	w := newWorld(t, "", "#!/bin/sh\nexit 0\n")
+	log := &syncBuffer{}
+	config := w.config(log)
+	config.Workspace = stubWorkspace{}
+	config.Timing.Heartbeat = 50 * time.Millisecond
+	s := serveBuilder(t, config, nil)
+	f := s.next(t)
+	j := newJob(t, w, "run-1")
+	f.send(j)
+	expect[*builderproto.Prepared](f)
+	writeSmall(t, filepath.Join(w.runtime, "notice.json"), `{"kind":"terminating","action_at":"2026-11-29T18:25:00Z"}`, 0o644)
+	expect[*builderproto.Notice](f)
+	waitFor(t, func() bool { return strings.Contains(log.String(), "abcp builder draining reason=terminating") })
+	if !strings.Contains(log.String(), `abcp builder notice sent kind="terminating" action_at="2026-11-29T18:25:00Z"`) || strings.Contains(log.String(), "drained") {
+		t.Fatalf("log:\n%s", log)
+	}
+	readState := func() StateV1 {
+		var state StateV1
+		data, _ := os.ReadFile(filepath.Join(w.runtime, "state.json"))
+		json.Unmarshal(data, &state)
+		return state
+	}
+	if state := readState(); !state.Draining || state.Dispatches != 1 {
+		t.Fatalf("state = %+v", state)
+	}
+	// It takes no new dispatch.
+	other := newJob(t, w, "run-2")
+	other.spec.Ref, other.spec.Slot = builderproto.Ref{DispatchID: strings.Repeat("e", 32), Epoch: 7<<32 | 2}, 1
+	_ = f.conn.Send(&other.spec, nil)
+	if failed := expect[*builderproto.Failed](f); failed.Code != "draining" {
+		t.Fatalf("a dispatch while draining = %#v", failed)
+	}
+	// Its heartbeats say it drains, so serve leases it nothing more.
+	waitFor(t, f.draining.Load)
+	// Its last dispatch ends: drained, once; the state file still says draining.
+	_ = f.conn.Send(&builderproto.Release{Ref: j.spec.Ref}, nil)
+	expect[*builderproto.Released](f)
+	waitFor(t, func() bool { return strings.Contains(log.String(), "abcp builder drained\n") })
+	if state := readState(); !state.Draining || state.Dispatches != 0 {
+		t.Fatalf("state after the last dispatch = %+v", state)
+	}
+	// serve drops the connection: the builder says why, and stays draining when it connects again.
+	f.conn.Close()
+	again := s.next(t)
+	waitFor(t, func() bool { return strings.Contains(log.String(), "abcp builder connection lost reason=connection") })
+	if state := readState(); !state.Draining || !state.Registered {
+		t.Fatalf("state after reconnecting = %+v", state)
+	}
+	_ = again
+	s.cancel()
+	<-s.exit
+	waitFor(t, func() bool { return strings.Contains(log.String(), "abcp builder bye sent reason=stopping") })
+	if strings.Count(log.String(), "abcp builder drained") != 1 || strings.Count(log.String(), "abcp builder draining") != 1 {
+		t.Fatalf("log:\n%s", log)
+	}
+	// One exit line, with its code and reason.
+	log.mu.Lock()
+	log.b.Reset()
+	log.mu.Unlock()
+	bad := w.config(log)
+	bad.WallFile = filepath.Join(t.TempDir(), "missing.json")
+	if code := Run(context.Background(), bad); code != ExitRefusedAtStart || !strings.Contains(log.String(), `abcp builder exit code=1 reason="refused at start"`) {
+		t.Fatalf("exit %d:\n%s", code, log)
 	}
 }
