@@ -106,7 +106,8 @@ func TestCapacityAnswersAnAuthenticatedGetWithItsShape(t *testing.T) {
 	}
 }
 
-// An answer that does not check never leaves: a negative count, a time that is not UTC, slots out of range.
+// An answer that does not check never leaves: a negative count, a time that is not UTC, slots out of range, more slots
+// running than there are.
 func TestCapacityRefusesAnAnswerThatDoesNotCheck(t *testing.T) {
 	server := newTestServer(t, &testCatalog{}, time.Now().UTC())
 	for name, edit := range map[string]func(*CapacityV1){
@@ -114,7 +115,8 @@ func TestCapacityRefusesAnAnswerThatDoesNotCheck(t *testing.T) {
 		"not utc":     func(a *CapacityV1) { a.At = "2026-11-29T15:30:00+05:30" },
 		"nanoseconds": func(a *CapacityV1) { a.At = "2026-11-29T10:00:00.5Z" },
 		"no slots":    func(a *CapacityV1) { a.Slots.Local = 0 },
-		"nine slots":  func(a *CapacityV1) { a.Slots.Local = 9 },
+		"too many":    func(a *CapacityV1) { a.Slots.Local = MaxCapacityLocalSlots + 1 },
+		"over slots":  func(a *CapacityV1) { a.Running = a.Slots.Local + 1 },
 		"builders":    func(a *CapacityV1) { a.Slots.Builders = 1 },
 		"running":     func(a *CapacityV1) { a.Running = -1 },
 		"waiting":     func(a *CapacityV1) { a.WaitingForSlot = -1 },

@@ -820,12 +820,12 @@ func (g *OwnerLeaseGuard) verifyAuthority() error {
 	return g.catalog.verifyNamespaceAuthority()
 }
 
-// OwnerLeases answers the owner of every run whose lease is not retired (ACTIVE or CLOSING), in run-ID order: the runs
-// whose abcp run registered and has not ended (GET /v1/capacity, docs/plans/capacity-read.md). An owner whose process
-// died keeps its lease until a resume takes it over, so a caller asks VerifyLiveOwner which ones still run. Each
-// active-owner record is read once, under the catalog lock like every catalog read; no run's namespace or ledger is
-// opened.
-func (c *Catalog) OwnerLeases() (result []ActiveOwnerLeaseV1, resultErr error) {
+// OwnerLeases answers the owner of every run whose lease is not retired (ACTIVE or CLOSING), in run-ID order, and when
+// its record was last written: the runs whose abcp run registered and has not ended (GET /v1/capacity,
+// docs/plans/capacity-read.md). An owner whose process died keeps its lease until a resume takes it over, so a caller
+// asks VerifyLiveOwner which ones still run. Each active-owner record is read once, under the catalog lock like every
+// catalog read; no run's namespace or ledger is opened.
+func (c *Catalog) OwnerLeases() (result []OwnerRecord, resultErr error) {
 	lockFD, err := c.acquireLock()
 	if err != nil {
 		return nil, err
@@ -846,12 +846,12 @@ func (c *Catalog) OwnerLeases() (result []ActiveOwnerLeaseV1, resultErr error) {
 	if err != nil || len(names) > MaxRuns {
 		return nil, ErrIntegrity
 	}
-	result = []ActiveOwnerLeaseV1{}
+	result = []OwnerRecord{}
 	for _, name := range names {
 		if !strings.HasSuffix(name, ".json") || !validStorageComponent(strings.TrimSuffix(name, ".json")) {
 			return nil, ErrIntegrity
 		}
-		data, _, err := readRecoveredAtGeneration(activeFD, name, MaxRegistrationSize)
+		data, stat, err := readRecoveredAtGeneration(activeFD, name, MaxRegistrationSize)
 		if err != nil {
 			return nil, err
 		}
@@ -860,7 +860,8 @@ func (c *Catalog) OwnerLeases() (result []ActiveOwnerLeaseV1, resultErr error) {
 			return nil, err
 		}
 		if lease.State == OwnerLeaseActive || lease.State == OwnerLeaseClosing {
-			result = append(result, lease)
+			// A record is replaced whole at each write, so its modification time is when it took its state.
+			result = append(result, OwnerRecord{ActiveOwnerLeaseV1: lease, WrittenAt: time.Unix(int64(stat.Mtim.Sec), int64(stat.Mtim.Nsec)).UTC()})
 		}
 	}
 	if len(result) > MaxActiveOwners {

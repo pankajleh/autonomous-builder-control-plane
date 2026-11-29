@@ -10,36 +10,38 @@ import (
 const (
 	// CapacitySchemaV1 is CapacityV1's schema version.
 	CapacitySchemaV1 = 1
-	// MaxCapacityLocalSlots is the most slots.local can be: abcp serve's --parallel-runs is 1 to 8.
-	MaxCapacityLocalSlots = 8
+	// MaxCapacityLocalSlots is the most slots.local can be: abcp serve's --parallel-runs (1 to 8) for each product
+	// repository of at most 64 admission profiles.
+	MaxCapacityLocalSlots = 8 * 64
 )
 
 var errInvalidCapacity = errors.New("invalid capacity answer")
 
-// CapacityV1 answers GET /v1/capacity (docs/plans/capacity-read.md): how many builds run, how many wait, and how many
-// slots there are, as counted at At. It is the source of a gauge read about once a minute.
+// CapacityV1 answers GET /v1/capacity (docs/plans/capacity-read.md): how many run slots are taken, how many builds
+// wait, and how many slots there are, as counted at At. It is the source of a gauge read about once a minute. Running
+// and the free slots make up Slots.Local.
 type CapacityV1 struct {
 	SchemaVersion int `json:"schema_version"`
 	// At is when the counts were taken (RFC 3339, UTC); an answer is kept for at most 5 seconds.
 	At    string          `json:"at"`
 	Slots CapacitySlotsV1 `json:"slots"`
-	// Running counts the live runs that hold a slot: a new build setting up after it took one, and every build whose
-	// builder started (EXECUTION_STARTING, IMPLEMENTING).
+	// Running counts the run slots held: a build holds its slot from before its setup until its builder exits. A run
+	// in the shared checkout (none that abcp serve launches) holds every slot.
 	Running int `json:"running"`
-	// WaitingForSlot counts the live runs that take a slot next: a new build (RUN_CREATED), and a build starting again
-	// after a stop, a decision or a failed first attempt.
+	// WaitingForSlot counts the live runs without a slot that take one next: a new build (RUN_CREATED), and a build
+	// starting again after a stop, a decision or a failed first attempt.
 	WaitingForSlot int `json:"waiting_for_slot"`
 	// QueuedForCause counts the admissions queued for a passing cause (R7), not yet launched.
 	QueuedForCause int `json:"queued_for_cause"`
 	// OldestWaitSeconds is the age at At of the oldest run waiting for a slot or queued for a cause; 0 when none.
 	OldestWaitSeconds int64 `json:"oldest_wait_seconds"`
-	// Unknown counts the live runs, and the queue entries, whose state could not be read: they are neither running
-	// nor waiting, and are never counted as either.
+	// Unknown counts the live runs without a slot, and the queue entries, whose state could not be read: they are
+	// never counted as waiting.
 	Unknown int `json:"unknown"`
 }
 
-// CapacitySlotsV1 is how many builds may run at once: on this host (abcp serve's --parallel-runs), and on builder
-// hosts (none yet).
+// CapacitySlotsV1 is how many builds may run at once: on this host (abcp serve's --parallel-runs for each product
+// repository), and on builder hosts (none yet).
 type CapacitySlotsV1 struct {
 	Local    int `json:"local"`
 	Builders int `json:"builders"`
@@ -77,8 +79,8 @@ func (s *Server) capacity(writer http.ResponseWriter, request *http.Request, req
 	s.writeJSON(writer, http.StatusOK, answer)
 }
 
-// ValidateCapacityV1 checks an answer before it leaves: schema 1, a UTC time, 1 to 8 local slots, no builder slots yet,
-// and no negative count.
+// ValidateCapacityV1 checks an answer before it leaves: schema 1, a UTC time, local slots and no builder slots yet, no
+// negative count, and no more slots running than there are.
 func ValidateCapacityV1(answer CapacityV1) error {
 	at, err := time.Parse(time.RFC3339, answer.At)
 	if answer.SchemaVersion != CapacitySchemaV1 || err != nil || answer.At != at.UTC().Format(time.RFC3339) {
@@ -87,7 +89,8 @@ func ValidateCapacityV1(answer CapacityV1) error {
 	if answer.Slots.Local < 1 || answer.Slots.Local > MaxCapacityLocalSlots || answer.Slots.Builders != 0 {
 		return errInvalidCapacity
 	}
-	if answer.Running < 0 || answer.WaitingForSlot < 0 || answer.QueuedForCause < 0 || answer.OldestWaitSeconds < 0 || answer.Unknown < 0 {
+	if answer.Running < 0 || answer.Running > answer.Slots.Local || answer.WaitingForSlot < 0 || answer.QueuedForCause < 0 ||
+		answer.OldestWaitSeconds < 0 || answer.Unknown < 0 {
 		return errInvalidCapacity
 	}
 	return nil

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"sort"
 	"strconv"
 	"time"
 
@@ -268,6 +269,24 @@ func (c *Controller) Close() error {
 		c.admissionsFD = -1
 	}
 	return result
+}
+
+// Repositories answers the product repositories the profiles build in, each once, in order: each has run slots of its
+// own (GET /v1/capacity, docs/plans/capacity-read.md).
+func (c *Controller) Repositories() []string {
+	if c == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	repositories := []string{}
+	for _, profile := range c.profiles {
+		if path := profile.configuration.RepositoryPath; !seen[path] {
+			seen[path] = true
+			repositories = append(repositories, path)
+		}
+	}
+	sort.Strings(repositories)
+	return repositories
 }
 
 // Keep context in the interface even though an accepted launch deliberately

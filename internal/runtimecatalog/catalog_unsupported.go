@@ -43,7 +43,7 @@ func (*OwnerLeaseGuard) MarkClosing(string, uint64) (ActiveOwnerLeaseV1, error) 
 func (*OwnerLeaseGuard) Retire(string) (ActiveOwnerLeaseV1, error) {
 	return ActiveOwnerLeaseV1{}, ErrUnsupported
 }
-func (*Catalog) OwnerLeases() ([]ActiveOwnerLeaseV1, error)                 { return nil, ErrUnsupported }
+func (*Catalog) OwnerLeases() ([]OwnerRecord, error)                        { return nil, ErrUnsupported }
 func VerifyLiveOwner(ActiveOwnerLeaseV1) error                              { return ErrUnsupported }
 func LeaseMatchesProcess(ActiveOwnerLeaseV1, recovery.ProcessIdentity) bool { return false }
 

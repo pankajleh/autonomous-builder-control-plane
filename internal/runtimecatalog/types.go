@@ -117,6 +117,13 @@ type ActiveOwnerLeaseV1 struct {
 	DrainThroughJournalSequence *uint64                  `json:"drain_through_journal_sequence,omitempty"`
 }
 
+// OwnerRecord is an active-owner record and when it was last written: for an ACTIVE owner, when it was installed
+// (GET /v1/capacity, docs/plans/capacity-read.md).
+type OwnerRecord struct {
+	ActiveOwnerLeaseV1
+	WrittenAt time.Time
+}
+
 func RepositoryIdentityDigest(identity string) string {
 	sum := sha256.Sum256([]byte(identity))
 	return hex.EncodeToString(sum[:])

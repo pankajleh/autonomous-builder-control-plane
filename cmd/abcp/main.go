@@ -1269,16 +1269,16 @@ func serveCommand(args []string, stderr io.Writer) int {
 	if admissions != nil {
 		engines, buildIsolation = admissions, admissions
 	}
-	// GET /v1/capacity (docs/plans/capacity-read.md): builds running and waiting and the slots, for a gauge. Only a
-	// controller that launches builds answers it; without one the route says it is unsupported.
+	// GET /v1/capacity (docs/plans/capacity-read.md): run slots taken and builds waiting, for a gauge. Only a controller
+	// that launches builds answers it; without one, or when a repository's slots cannot be found, the route says it is
+	// unsupported and the rest of the service runs.
 	var capacityReader serviceapi.CapacityReader
 	if admissions != nil {
-		reader, err := newCapacity(*parallelRuns, catalog, cursors, admissions)
-		if err != nil {
-			fmt.Fprintln(stderr, "construct capacity read")
-			return 1
+		if reader, err := newCapacity(*parallelRuns, admissions.Repositories(), catalog, cursors, admissions); err != nil {
+			fmt.Fprintf(stderr, "abcp capacity read ready=false reason=%q\n", err.Error())
+		} else {
+			capacityReader = reader
 		}
-		capacityReader = reader
 	}
 	server, err := serviceapi.NewServer(serviceapi.ServerConfig{
 		RequestLog:    stderr,

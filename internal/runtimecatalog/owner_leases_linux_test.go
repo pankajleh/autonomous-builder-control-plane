@@ -14,7 +14,8 @@ import (
 )
 
 // GET /v1/capacity (docs/plans/capacity-read.md): OwnerLeases names every run whose owner has not retired, ACTIVE or
-// CLOSING, in run-ID order, and leaves out the retired ones (the runs that ended) and the runs with no owner yet.
+// CLOSING, in run-ID order, with when its record was written, and leaves out the retired ones (the runs that ended) and
+// the runs with no owner yet.
 func TestOwnerLeasesListsTheOwnersThatHaveNotRetired(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "service")
 	catalog, err := Open(root)
@@ -65,6 +66,7 @@ func TestOwnerLeasesListsTheOwnersThatHaveNotRetired(t *testing.T) {
 			}
 		}
 	}
+	installed := time.Now()
 	running := install("run-c")
 	closing := install("run-a")
 	ended := install("run-b")
@@ -77,6 +79,10 @@ func TestOwnerLeasesListsTheOwnersThatHaveNotRetired(t *testing.T) {
 	if err != nil || len(leases) != 2 || leases[0].RunID != "run-a" || leases[0].State != OwnerLeaseClosing ||
 		leases[1].RunID != "run-c" || leases[1].State != OwnerLeaseActive || leases[1].LeaseID != running.LeaseID {
 		t.Fatalf("owners = %+v, %v", leases, err)
+	}
+	// An ACTIVE owner's record was last written when it was installed.
+	if written := leases[1].WrittenAt; written.Before(installed.Add(-time.Second)) || written.After(time.Now()) || written.Location() != time.UTC {
+		t.Fatalf("the running owner was written at %s, installed at %s", written, installed)
 	}
 
 	// A record that does not check fails the whole read closed, as it fails an owner's install.

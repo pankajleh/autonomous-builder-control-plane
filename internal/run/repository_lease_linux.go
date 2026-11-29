@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"syscall"
 	"time"
 )
@@ -142,7 +141,7 @@ func acquireExecutionSlots(ctx context.Context, repository string, slots int, ex
 		}
 	}
 	for index := 0; index < slots; index++ {
-		file, err := openProtectedLockFile(filepath.Join(directory, "slot-"+strconv.Itoa(index)+".lock"))
+		file, err := openProtectedLockFile(runSlotPath(directory, index))
 		if err != nil {
 			closeAll()
 			return nil, fmt.Errorf("open run slot: %w", err)
