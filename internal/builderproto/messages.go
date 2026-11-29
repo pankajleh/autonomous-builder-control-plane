@@ -56,12 +56,6 @@ type Tool struct {
 	Version string `json:"version"`
 }
 
-// SyncFolder is one synced folder (a library or a tool folder) and its tree digest, as the packer's manifest names it.
-type SyncFolder struct {
-	Path       string `json:"path"`
-	TreeSHA256 string `json:"tree_sha256"`
-}
-
 // Facts are what registration compares, a builder's in hello and serve's own (§3.4). Serve's synced folders are not
 // re-hashed: they come from the packer's manifest at each registration (ReadSyncManifest).
 type Facts struct {
@@ -86,8 +80,9 @@ type Hello struct {
 	Wall       WallFacts `json:"wall"`
 	Ralphex    []Binary  `json:"ralphex"`
 	Tools      []Tool    `json:"tools"`
-	// Sync are the folders the builder's boot sync extracted, from the manifest it extracted them by.
-	Sync []SyncFolder `json:"sync"`
+	// Sync are the facts of the manifest the builder's boot sync extracted by: each folder's fingerprint, each packed
+	// file's digest, the wall file it was packed with.
+	Sync SyncFacts `json:"sync"`
 }
 
 type Welcome struct {

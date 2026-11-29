@@ -51,11 +51,22 @@ func testFacts() builderproto.Facts {
 	}
 }
 
-var testSync = []builderproto.SyncFolder{{Path: "/home/devagent/autobuild-vendor/node", TreeSHA256: strings.Repeat("e", 64)}}
+var testSync = builderproto.SyncFacts{WallFileSHA256: strings.Repeat("b", 64),
+	Folders: []builderproto.SyncFolder{{Path: "/home/devagent/autobuild-vendor/node", Role: "library", Fingerprint: "fp-node-1"}},
+	Files:   []builderproto.SyncFile{{Path: "/opt/abcp", Role: "abcp", SHA256: strings.Repeat("a", 64)}, {Path: "/opt/ralphex", Role: "ralphex", SHA256: strings.Repeat("d", 64)}}}
 
-func writeManifest(t *testing.T, path string, folders []builderproto.SyncFolder) {
+// writeManifest writes the packer's manifest in its own shape, with the fields ABCP does not read.
+func writeManifest(t *testing.T, path string, facts builderproto.SyncFacts) {
 	t.Helper()
-	data, _ := json.Marshal(builderproto.SyncManifestV1{SchemaVersion: 1, Folders: folders})
+	folders, files := []map[string]any{}, []map[string]any{}
+	for _, folder := range facts.Folders {
+		folders = append(folders, map[string]any{"path": folder.Path, "role": folder.Role, "fingerprint": folder.Fingerprint, "entries": 207000, "size": 3 << 30,
+			"object": "s3://pack/node.tar.zst", "bytes": 1 << 30, "sha256": strings.Repeat("9", 64)})
+	}
+	for _, file := range facts.Files {
+		files = append(files, map[string]any{"path": file.Path, "role": file.Role, "sha256": file.SHA256, "size": 1024, "mode": "0755", "object": "s3://pack/x"})
+	}
+	data, _ := json.Marshal(map[string]any{"schema_version": 1, "packed_at": "2026-11-29T10:00:00Z", "wall_file_sha256": facts.WallFileSHA256, "folders": folders, "files": files})
 	if err := os.WriteFile(path, data, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -270,11 +281,30 @@ func TestEveryRefusalHasItsCodeAndTheLogNeverTheCredential(t *testing.T) {
 		{builderproto.CodeToolsMismatch, func(h *builderproto.Hello) { h.Tools[1].Version = "v20.0.0" }, nil},
 		{builderproto.CodeCanaries, func(h *builderproto.Hello) { h.Wall.CanariesPresent = 1 }, nil},
 		{builderproto.CodeProbe, func(h *builderproto.Hello) { h.Wall.Probe = "failed" }, nil},
-		{builderproto.CodeSyncMismatch, func(h *builderproto.Hello) { h.Sync = nil }, nil},
+		{builderproto.CodeSyncMismatch, func(h *builderproto.Hello) { h.Sync = builderproto.SyncFacts{} }, nil},
 		{builderproto.CodeSyncMismatch, func(h *builderproto.Hello) {
-			h.Sync = append(h.Sync, builderproto.SyncFolder{Path: "/x", TreeSHA256: strings.Repeat("1", 64)})
+			h.Sync.Folders = []builderproto.SyncFolder{{Path: testSync.Folders[0].Path, Fingerprint: "fp-node-0"}}
 		}, nil},
+		{builderproto.CodeSyncMismatch, func(h *builderproto.Hello) {
+			h.Sync.Folders = append(append([]builderproto.SyncFolder{}, h.Sync.Folders...), builderproto.SyncFolder{Path: "/x", Fingerprint: "fp"})
+		}, nil},
+		{builderproto.CodeSyncMismatch, func(h *builderproto.Hello) { h.Sync.Files = h.Sync.Files[:1] }, nil},
 		{builderproto.CodeSyncUnavailable, nil, func(c *Config) { c.Pool.File.SyncManifestFile = "/nonexistent/sync-manifest.json" }},
+		{builderproto.CodeSyncUnavailable, nil, func(c *Config) {
+			other := testSync
+			other.WallFileSHA256 = strings.Repeat("0", 64)
+			writeManifest(t, c.Pool.File.SyncManifestFile, other)
+		}},
+		{builderproto.CodeSyncUnavailable, nil, func(c *Config) {
+			other := testSync
+			other.Files = []builderproto.SyncFile{{Path: "/opt/abcp", Role: "abcp", SHA256: strings.Repeat("0", 64)}, testSync.Files[1]}
+			writeManifest(t, c.Pool.File.SyncManifestFile, other)
+		}},
+		{builderproto.CodeRalphexMismatch, nil, func(c *Config) {
+			other := testSync
+			other.Files = []builderproto.SyncFile{testSync.Files[0], {Path: "/opt/ralphex-v2", Role: "ralphex", SHA256: strings.Repeat("d", 64)}}
+			writeManifest(t, c.Pool.File.SyncManifestFile, other)
+		}},
 	}
 	for _, c := range cases {
 		h := start(t, c.edit)

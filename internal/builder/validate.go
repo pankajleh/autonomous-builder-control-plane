@@ -36,7 +36,7 @@ func (b *Builder) validate(spec *builderproto.Dispatch) error {
 	if spec.RunFolder != b.wall.RunFolder(spec.RunID) {
 		return fmt.Errorf("the run folder %s is not <builds_root>/<run>", spec.RunFolder)
 	}
-	if _, err := os.Lstat(spec.RunFolder); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(b.workspace.Folder(*spec)); !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("the run folder %s is there already; a run starts in a folder of its own", spec.RunFolder)
 	}
 	if spec.Slot < 0 || spec.Slot >= b.cfg.Slots {

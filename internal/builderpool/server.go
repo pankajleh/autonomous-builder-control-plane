@@ -386,6 +386,21 @@ func (s *Server) checkHello(hello *builderproto.Hello, peer net.IP) (string, str
 	s.mu.Lock()
 	own := s.facts
 	s.mu.Unlock()
+	// The packer's manifest is read afresh: it changes whenever the packer runs. One that does not read, or that was
+	// packed with another wall file or another abcp than serve runs, refuses every builder until the packer runs again.
+	manifestFile := s.cfg.Pool.File.SyncManifestFile
+	manifest, err := builderproto.ReadSyncManifest(manifestFile)
+	if err != nil {
+		return builderproto.CodeSyncUnavailable, "serve cannot read the packer's manifest " + manifestFile
+	}
+	if manifest.WallFileSHA256 != own.Wall.FileSHA256 {
+		return builderproto.CodeSyncUnavailable, "the packer's manifest was packed with another wall file than serve's"
+	}
+	for _, file := range manifest.Files {
+		if file.Role == "abcp" && file.SHA256 != own.AbcpSHA256 {
+			return builderproto.CodeSyncUnavailable, "the packer's manifest packed another abcp than serve runs"
+		}
+	}
 	if hello.Wall.FileSHA256 != own.Wall.FileSHA256 {
 		return builderproto.CodeWallMismatch, "wall file sha256 " + own.Wall.FileSHA256
 	}
@@ -395,7 +410,13 @@ func (s *Server) checkHello(hello *builderproto.Hello, peer net.IP) (string, str
 	if hello.AbcpSHA256 != own.AbcpSHA256 {
 		return builderproto.CodeAbcpMismatch, "abcp sha256 " + own.AbcpSHA256
 	}
-	for _, want := range own.Ralphex {
+	wanted := append([]builderproto.Binary{}, own.Ralphex...)
+	for _, file := range manifest.Files {
+		if file.Role == "ralphex" {
+			wanted = append(wanted, builderproto.Binary{Path: file.Path, SHA256: file.SHA256})
+		}
+	}
+	for _, want := range wanted {
 		found := false
 		for _, got := range hello.Ralphex {
 			if got.Path == want.Path && got.SHA256 == want.SHA256 {
@@ -415,11 +436,7 @@ func (s *Server) checkHello(hello *builderproto.Hello, peer net.IP) (string, str
 	if hello.Wall.Probe != "passed" {
 		return builderproto.CodeProbe, "the builder's wall probe did not pass"
 	}
-	folders, err := builderproto.ReadSyncManifest(s.cfg.Pool.File.SyncManifestFile)
-	if err != nil {
-		return builderproto.CodeSyncUnavailable, "serve cannot read the packer's sync manifest " + s.cfg.Pool.File.SyncManifestFile
-	}
-	if diff := differentFolder(hello.Sync, folders); diff != "" {
+	if diff := differentSync(hello.Sync, manifest); diff != "" {
 		return builderproto.CodeSyncMismatch, diff
 	}
 	return "", ""
@@ -448,18 +465,36 @@ func differentTool(got, want []builderproto.Tool) string {
 	return ""
 }
 
-func differentFolder(got, want []builderproto.SyncFolder) string {
-	index := map[string]string{}
-	for _, folder := range got {
-		index[folder.Path] = folder.TreeSHA256
+// differentSync answers what differs between the manifest a builder extracted by and the packer's: the wall file it
+// was packed with, a folder's fingerprint, a file's digest; empty when nothing does.
+func differentSync(got, want builderproto.SyncFacts) string {
+	if got.WallFileSHA256 != want.WallFileSHA256 {
+		return "the builder's sync was packed with wall file " + got.WallFileSHA256
 	}
-	for _, folder := range want {
-		if index[folder.Path] != folder.TreeSHA256 {
-			return folder.Path + " tree_sha256 " + folder.TreeSHA256
+	folders := map[string]string{}
+	for _, folder := range got.Folders {
+		folders[folder.Path] = folder.Fingerprint
+	}
+	for _, folder := range want.Folders {
+		if fingerprint, ok := folders[folder.Path]; !ok || fingerprint != folder.Fingerprint {
+			return folder.Path + " fingerprint " + folder.Fingerprint
 		}
-		delete(index, folder.Path)
+		delete(folders, folder.Path)
 	}
-	for path := range index {
+	for path := range folders {
+		return path + " is not in the packer's manifest"
+	}
+	files := map[string]string{}
+	for _, file := range got.Files {
+		files[file.Path] = file.SHA256
+	}
+	for _, file := range want.Files {
+		if sum, ok := files[file.Path]; !ok || sum != file.SHA256 {
+			return file.Path + " sha256 " + file.SHA256
+		}
+		delete(files, file.Path)
+	}
+	for path := range files {
 		return path + " is not in the packer's manifest"
 	}
 	return ""

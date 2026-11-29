@@ -26,6 +26,8 @@ type Staged struct {
 // Workspace makes a run's folder and its wall. WallWorkspace is the builder's; a test builder in one process (whose
 // builds root is df-live-1's own) uses a double rooted in a temporary folder.
 type Workspace interface {
+	// Folder answers where the run's folder is made; it must not be there before.
+	Folder(spec builderproto.Dispatch) string
 	// Prepare makes the run's folder from the staged streams, builds the wall from the builder's own wall file and
 	// starts it once, and answers the wall's arguments up to "--" and its evidence.
 	Prepare(ctx context.Context, staged Staged) ([]string, map[string]any, error)
@@ -40,6 +42,8 @@ type Workspace interface {
 type WallWorkspace struct {
 	Wall *runctl.Wall
 }
+
+func (w WallWorkspace) Folder(spec builderproto.Dispatch) string { return spec.RunFolder }
 
 func (w WallWorkspace) Prepare(ctx context.Context, staged Staged) ([]string, map[string]any, error) {
 	spec := staged.Spec

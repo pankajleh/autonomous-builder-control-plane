@@ -138,7 +138,7 @@ func (c *Config) defaults() {
 		c.NoticeFile = filepath.Join(c.RuntimeDir, "notice.json")
 	}
 	if c.SyncManifestFile == "" {
-		c.SyncManifestFile = filepath.Join(c.StateDir, "sync-manifest.json")
+		c.SyncManifestFile = builderproto.DefaultSyncManifestFile
 	}
 	if c.Getuid == nil {
 		c.Getuid = os.Geteuid
@@ -233,7 +233,7 @@ func Start(ctx context.Context, cfg Config) (*Builder, error) {
 	if err != nil {
 		// Serve refuses it as sync_mismatch, and a re-sync writes it.
 		fmt.Fprintf(cfg.Log, "abcp builder sync manifest unavailable: %v\n", err)
-		sync = []builderproto.SyncFolder{}
+		sync = builderproto.SyncFacts{Folders: []builderproto.SyncFolder{}, Files: []builderproto.SyncFile{}}
 	}
 	b.hello = builderproto.Hello{Protocol: builderproto.Protocol, InstanceID: instance.InstanceID, PrivateIP: instance.PrivateIP, Market: instance.Market,
 		Credential: credential, BootID: strings.TrimSpace(string(bootID)), AbcpSHA256: facts.AbcpSHA256, Slots: cfg.Slots, Wall: facts.Wall,

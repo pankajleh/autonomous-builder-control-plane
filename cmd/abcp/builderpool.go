@@ -85,7 +85,7 @@ func builderCommand(args []string, stderr io.Writer) int {
 	credentialFile := flags.String("credential-file", builder.DefaultRuntimeDir+"/pool.credential", "the pool credential, a 0400 file root wrote at boot")
 	instanceFile := flags.String("instance-file", builder.DefaultRuntimeDir+"/instance.json", "root's file of the instance's ID, private address and market")
 	wallFile := flags.String("wall-file", builder.DefaultStateDir+"/build-wall.json", "the builder's wall file, with the same bytes as df-live-1's")
-	syncManifestFile := flags.String("sync-manifest-file", builder.DefaultStateDir+"/sync-manifest.json", "the packer's manifest the boot sync extracted the synced folders by")
+	syncManifestFile := flags.String("sync-manifest-file", builderproto.DefaultSyncManifestFile, "the packer's manifest the boot sync extracted the synced folders and files by")
 	slots := flags.Int("slots", 2, "how many builds run here at once (1 to 8)")
 	flags.Var(&ralphex, "ralphex", "a pooled profile's Ralphex binary (repeatable)")
 	runtimeDir := flags.String("runtime-dir", builder.DefaultRuntimeDir, "tmpfs folder (0700) for the builds' sign-in files")

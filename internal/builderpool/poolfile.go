@@ -41,9 +41,10 @@ type PoolFileV1 struct {
 	TLSKeyFile string `json:"tls_key_file"`
 	// CredentialFiles are the pool credential's copies (one, or two during a rotation), each read like the bearer token.
 	CredentialFiles []string `json:"credential_files"`
-	// SyncManifestFile is the packer's manifest of the synced folders' tree digests on df-live-1, read at each
-	// registration; without it no builder registers.
-	SyncManifestFile string `json:"sync_manifest_file"`
+	// SyncManifestFile is the packer's manifest on df-live-1 (builderproto.DefaultSyncManifestFile when not given):
+	// each synced folder's fingerprint and each packed file's digest, read at each registration. Without it no builder
+	// registers.
+	SyncManifestFile string `json:"sync_manifest_file,omitempty"`
 	MaxBuilders      int    `json:"max_builders"`
 	SlotsPerBuilder  int    `json:"slots_per_builder"`
 	// Lanes are the API-key engine lanes whose builds may go to a builder; never an account lane.
@@ -98,6 +99,9 @@ func Load(path string, accountLanes []string) (Pool, error) {
 	}
 	if file.SlotsPerBuilder < 1 || file.SlotsPerBuilder > MaxSlotsPerBuilder {
 		return Pool{}, fmt.Errorf("slots_per_builder must be between 1 and %d", MaxSlotsPerBuilder)
+	}
+	if file.SyncManifestFile == "" {
+		file.SyncManifestFile = builderproto.DefaultSyncManifestFile
 	}
 	if !filepath.IsAbs(file.SyncManifestFile) || filepath.Clean(file.SyncManifestFile) != file.SyncManifestFile {
 		return Pool{}, errors.New("sync_manifest_file must be an absolute clean path")

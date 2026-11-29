@@ -114,7 +114,8 @@ func newWorld(t *testing.T, bwrap string, script string) *world {
 	}
 	writeSmall(t, filepath.Join(root, "instance.json"), `{"schema_version":1,"instance_id":"i-0123456789abcdef0","private_ip":"127.0.0.1","market":"spot"}`, 0o644)
 	writeSmall(t, filepath.Join(root, "pool.credential"), testCredential+"\n", 0o400)
-	writeSmall(t, filepath.Join(root, "sync-manifest.json"), `{"schema_version":1,"folders":[{"path":"/x","tree_sha256":"`+strings.Repeat("e", 64)+`"}]}`, 0o644)
+	writeSmall(t, filepath.Join(root, "sync-manifest.json"), `{"schema_version":1,"packed_at":"2026-11-29T10:00:00Z","wall_file_sha256":"`+strings.Repeat("e", 64)+
+		`","folders":[{"path":"/x","role":"library","fingerprint":"fp-x","entries":1,"size":2,"object":"o","bytes":3,"sha256":"`+strings.Repeat("e", 64)+`"}],"files":[]}`, 0o644)
 	w.ralphex = filepath.Join(root, "bin", "ralphex")
 	os.WriteFile(w.ralphex, []byte(script), 0o700)
 	w.readPath = filepath.Join(w.reads, testApp, "v1", "files")
@@ -445,7 +446,7 @@ func TestADispatchMakesTheRunsFolderWallsTheEngineAndReleasesIt(t *testing.T) {
 	s := serveBuilder(t, w.config(log), nil)
 	f := s.next(t)
 	if f.hello.Credential != testCredential || f.hello.InstanceID != "i-0123456789abcdef0" || f.hello.Slots != 2 || f.hello.Wall.FileSHA256 != w.wall.SHA256() ||
-		f.hello.Wall.Probe != "passed" || len(f.hello.Sync) != 1 || f.hello.Ralphex[0].SHA256 != fileDigest(t, w.ralphex) {
+		f.hello.Wall.Probe != "passed" || len(f.hello.Sync.Folders) != 1 || f.hello.Sync.Folders[0].Fingerprint != "fp-x" || f.hello.Ralphex[0].SHA256 != fileDigest(t, w.ralphex) {
 		t.Fatalf("hello = %+v", f.hello.Wall)
 	}
 	j := newJob(t, w, "run-1")
@@ -645,6 +646,8 @@ func waitFor(t *testing.T, condition func() bool) {
 
 // stubWorkspace makes the run's folder from the bundle where the dispatch says, without a wall.
 type stubWorkspace struct{}
+
+func (stubWorkspace) Folder(spec builderproto.Dispatch) string { return spec.RunFolder }
 
 func (stubWorkspace) Prepare(ctx context.Context, staged Staged) ([]string, map[string]any, error) {
 	if err := MakeFolder(ctx, staged.Spec.RunFolder, staged); err != nil {
