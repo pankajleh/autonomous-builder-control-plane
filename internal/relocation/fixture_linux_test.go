@@ -19,6 +19,7 @@ import (
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/actioncontrol"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/activity"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/activity/activitytest"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/anchor"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/authority"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/domain"
@@ -171,11 +172,11 @@ func buildFixture(t *testing.T) *fixture {
 	// The first run's build wrote progress, and the collector proved it twice, the file growing in between.
 	mkdir(t, filepath.Dir(f.progress))
 	writeFile(t, f.progress, "# Ralphex progress\n--- task 1 ---\nstarted\n")
-	if err := activity.SaveProviderProofForTest(f.root+"/activity", f.runs[0], registrationDigest(registrations[f.runs[0]]), f.progress); err != nil {
+	if err := activitytest.SaveProviderProof(f.root, f.runs[0], f.progress); err != nil {
 		t.Fatal(err)
 	}
 	appendFile(t, f.progress, "implemented\n--- review ---\n")
-	if err := activity.SaveProviderProofForTest(f.root+"/activity", f.runs[0], registrationDigest(registrations[f.runs[0]]), f.progress); err != nil {
+	if err := activitytest.SaveProviderProof(f.root, f.runs[0], f.progress); err != nil {
 		t.Fatal(err)
 	}
 	return f

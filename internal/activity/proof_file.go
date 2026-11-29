@@ -1,5 +1,10 @@
 package activity
 
+import (
+	"os"
+	"path/filepath"
+)
+
 // ProviderProofFile is one run's provider proof and the Ralphex progress file it names, as relocate-manifest found them
 // where the manifest was made (docs/plans/relocate-provider-proofs.md). The progress file is in the run's worktree
 // repository, outside the service root, so no anchor covers it; its identity (generationFileID: device, inode, birth time
@@ -13,8 +18,10 @@ type ProviderProofFile struct {
 	ProofFileIdentity string `json:"proof_file_identity"`
 	// FileIdentity is the identity the file at Path had.
 	FileIdentity string `json:"file_identity"`
-	// Size is the file's size there.
-	Size int64 `json:"size"`
+	// Size is the file's size there, and SHA256 the digest of those Size bytes: a copy must begin with exactly them, the
+	// bytes after the last proof included, which no proof covers.
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
 	// PrefixMatches is whether the file began with what each of the run's proofs of that file recorded: its first Size
 	// bytes hashed to the proof's PrefixDigest.
 	PrefixMatches bool `json:"prefix_matches"`
@@ -25,3 +32,15 @@ type ProviderProofFile struct {
 func (p ProviderProofFile) Holds() bool {
 	return p.FileIdentity == p.ProofFileIdentity && p.PrefixMatches
 }
+
+// LogPath is run's activity log in the store of the service root serviceRoot.
+func LogPath(serviceRoot, run string) string {
+	return filepath.Join(serviceRoot, "activity", digest([]byte(run))+".jsonl")
+}
+
+// ProgressSession is the session digest a provider proof records for the Ralphex progress file at path. It only reads.
+func ProgressSession(path string) string { return sourceID(sessionID(path)) }
+
+// ProgressFileIdentity is the identity a provider proof records for an open progress file (generationFileID), "" where
+// the filesystem gives none. It only reads.
+func ProgressFileIdentity(file *os.File) string { return generationFileID(file) }

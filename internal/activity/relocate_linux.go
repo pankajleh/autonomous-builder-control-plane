@@ -6,6 +6,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -494,11 +496,27 @@ func verifyProof(root string, registration runtimecatalog.RunRegistrationV1, ent
 		return fmt.Errorf("%w: run %s's provider proof: %v", ErrIntegrity, run, err)
 	}
 	defer file.Close()
-	if path != entry.Path || generationFileID(file) != proof.FileIdentity || info.Size() < proof.Size ||
-		!prefixesHold(file, info.Size(), []providerProof{*proof}) {
+	held, read := prefixDigest(file, entry.Size)
+	if path != entry.Path || generationFileID(file) != proof.FileIdentity || info.Size() < proof.Size || info.Size() < entry.Size ||
+		!read || held != entry.SHA256 || !prefixesHold(file, info.Size(), []providerProof{*proof}) {
 		return fmt.Errorf("%w: run %s's provider proof does not hold for its progress file %s", ErrIntegrity, run, path)
 	}
 	return nil
+}
+
+// prefixDigest answers the SHA-256 of f's first size bytes, read from its start; f is left at its start.
+func prefixDigest(f *os.File, size int64) (string, bool) {
+	if _, err := f.Seek(0, io.SeekStart); err != nil || size < 0 {
+		return "", false
+	}
+	hash := sha256.New()
+	if _, err := io.CopyN(hash, f, size); err != nil {
+		return "", false
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return "", false
+	}
+	return hex.EncodeToString(hash.Sum(nil)), true
 }
 
 // relocationCatalog gives the collector's binding resolution (Resolver) a run's registration as relocate read it from the
@@ -598,7 +616,7 @@ func ProviderProofFiles(root string, runs map[string]runtimecatalog.RelocatedRun
 	sort.Strings(names)
 	var result []ProviderProofFile
 	for _, run := range names {
-		path := filepath.Join(root, "activity", digest([]byte(run))+".jsonl")
+		path := LogPath(root, run)
 		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 			continue // no activity, or a forgotten run's
 		}
@@ -619,12 +637,13 @@ func ProviderProofFiles(root string, runs map[string]runtimecatalog.RelocatedRun
 			continue // no entry: see above
 		}
 		identity := generationFileID(file)
-		if identity == "" {
+		whole, read := prefixDigest(file, info.Size())
+		if identity == "" || !read {
 			file.Close()
 			continue
 		}
 		result = append(result, ProviderProofFile{RunID: run, Path: progress, ProofFileIdentity: last.FileIdentity, FileIdentity: identity,
-			Size: info.Size(), PrefixMatches: prefixesHold(file, info.Size(), ofFile(proofs, last.FileIdentity))})
+			Size: info.Size(), SHA256: whole, PrefixMatches: prefixesHold(file, info.Size(), ofFile(proofs, last.FileIdentity))})
 		file.Close()
 	}
 	return result, nil
@@ -676,6 +695,9 @@ func translateProofs(root, run string, registration runtimecatalog.RunRegistrati
 	}
 	if info.Size() < entry.Size {
 		return nil, anchor.Unexpected("run %s's progress file %s holds %d bytes here, fewer than the %d where the manifest was made", run, path, info.Size(), entry.Size)
+	}
+	if held, read := prefixDigest(file, entry.Size); !read || held != entry.SHA256 {
+		return nil, anchor.Unexpected("run %s's progress file %s does not begin here with the %d bytes it held where the manifest was made", run, path, entry.Size)
 	}
 	if !prefixesHold(file, info.Size(), ofFile(proofs, from)) {
 		return nil, anchor.Unexpected("run %s's progress file %s does not begin here with what its provider proofs recorded: it changed after the manifest was made", run, path)

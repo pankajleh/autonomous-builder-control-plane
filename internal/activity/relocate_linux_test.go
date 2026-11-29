@@ -280,8 +280,9 @@ func TestAProviderProofIsListedAndTranslatedForItsCopiedProgressFile(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	content, _ := os.ReadFile(f.progress)
 	want := ProviderProofFile{RunID: f.run, Path: f.progress, ProofFileIdentity: recorded.FileIdentity, FileIdentity: recorded.FileIdentity,
-		Size: recorded.Size, PrefixMatches: true}
+		Size: recorded.Size, SHA256: digest(content), PrefixMatches: true}
 	if len(entries) != 1 || entries[0] != want || !entries[0].Holds() {
 		t.Fatalf("listed %+v, want %+v", entries, want)
 	}
@@ -392,6 +393,36 @@ func TestATranslationRefusesAProofOrCopyThatIsNotTheRecordedOne(t *testing.T) {
 				t.Fatal("a refused translation wrote the log")
 			}
 		})
+	}
+}
+
+// The bytes after the last proof are no proof's, but the entry records them: a copy that changes them, at the same
+// length, is not the file the manifest recorded (Stream B's probe of #214).
+func TestATranslationRefusesACopyWhoseBytesAfterTheLastProofChanged(t *testing.T) {
+	f := newProofFixture(t)
+	progress, err := os.OpenFile(f.progress, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	progress.WriteString("twelve bytes")
+	progress.Close()
+	entries, err := ProviderProofFiles(f.root, f.runs)
+	if err != nil || len(entries) != 1 || !entries[0].Holds() || entries[0].Size != f.proof(t).Size+12 {
+		t.Fatal("the proof with bytes after it:", entries, err)
+	}
+	f.copyProgress(t)
+	data, _ := os.ReadFile(f.progress)
+	data[len(data)-1] ^= 1
+	if err := os.WriteFile(f.progress, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := logBytes(t, f)
+	_, err = RelocationPlan(f.root, f.runs, movedTranslator{root: f.root}, entries)
+	if !errors.Is(err, anchor.ErrUnexpected) || !strings.Contains(err.Error(), "does not begin here with the") || !strings.Contains(err.Error(), f.run) {
+		t.Fatal("a copy whose bytes after the last proof changed:", err)
+	}
+	if string(logBytes(t, f)) != string(before) {
+		t.Fatal("a refused translation wrote the log")
 	}
 }
 

@@ -36,7 +36,7 @@ shares), opened as `progressProof` opens it. The entry, `activity.ProviderProofF
 |---|---|
 | `run_id`, `path` | the run and the progress file |
 | `proof_file_identity` | the identity the run's last proof records |
-| `file_identity`, `size` | the file's own identity and size there |
+| `file_identity`, `size`, `sha256` | the file's own identity there, its size, and the SHA-256 of those `size` bytes (the bytes after the last proof included, which no proof covers) |
 | `prefix_matches` | whether the file begins with what each proof of it recorded (first `size` bytes, SHA-256) |
 
 A proof **held** where it was recorded when `file_identity` equals `proof_file_identity` and `prefix_matches` is true.
@@ -59,7 +59,8 @@ A **version 1** manifest is refused: relocating with it would leave every proof 
 
 - **The proof held there.** Its last proof must name the entry's file (`proof_file_identity`). The file must be here,
   found by the same rules with the run's relocated registration, at the same path. It must hold at least the entry's
-  `size`, and its first bytes must hash as each proof of it recorded (content unchanged). Then every proof of that file
+  `size`, its first `size` bytes must hash to the entry's `sha256`, and its first bytes must hash as each proof of it
+  recorded (content unchanged, the sheet's size and digest checked rather than trusted). Then every proof of that file
   is written with the file's identity here, and the log is re-chained as before: the identity is a 64-digit digest
   either way, so the log keeps its length. A last proof that already names the file here counts as translated: only
   the one-off below meets that.
@@ -72,7 +73,7 @@ A **version 1** manifest is refused: relocating with it would leave every proof 
 The rewritten log is the same `activity-log` change as before, so it is journalled in `pending.json`, staged, swapped
 behind the gate and recorded like every anchor. The check of the moved root (`verify`) then checks each proof that held,
 with the store's own load: it must name its progress file here, be no larger than the file, and match the file's
-prefix, as the collector's next batch does. A failure undoes the move.
+prefix and the entry's `size` bytes, as the collector's next batch does. A failure undoes the move.
 
 ## 3. A root already moved without (1)–(2): `provider-proof-sheet` and `relocate-provider-proofs`
 
@@ -146,21 +147,26 @@ No other stored pin is outside what `relocate` translates.
   the old proof fails `progressProof` and the check. Translated, every proof names the copy, the log keeps its length,
   the store opens it, `progressProof` passes against the copy, and a second translation changes nothing. Refused,
   naming the run and writing nothing: a mismatching identity, a proof that did not hold recorded for another file, a
-  changed prefix, a shorter copy, a missing file, an entry with no log. A run whose progress file is gone gets no
+  changed prefix, a shorter copy, a missing file, an entry with no log, and bytes after the last proof changed at the
+  same length (Stream B's probe of #214). A run whose progress file is gone gets no
   entry, and a proof that did not hold is written as it is.
 - `internal/relocation` (the fixture now binds both runs in a product repository moved with the runtime folder, and
   gives the first a progress file and two proofs): the manifest lists the proof and no object of it. `relocate`
   translates it, the moved root checks, the second run's log holds no proof, and the moved root's own manifest is
   accepted. Refused with the runtime folder unchanged object for object: a mismatching identity, a changed prefix, a
-  shorter copy, a progress file not copied, a version 1 manifest. A proof whose file is gone is not listed and comes
+  shorter copy, a progress file not copied, bytes after the last proof changed at the same length, a version 1
+  manifest. A proof whose file is gone is not listed and comes
   across as it was. The sheet lists exactly what the manifest lists. The one-off on a root relocated without proofs:
   it translates, only the log and its anchor change, the record is the second, its manifest is kept, nothing is left,
   the root's own manifest is accepted, and a second run changes nothing (exit 3). It refuses another digest, no
   digest, an edited sheet with its own digest, an unprotected sheet, a running ABCP, a file changed since, and a root
-  never relocated, each with nothing changed. A run whose file is gone since the move is counted, not refused. A crash
+  never relocated, each with nothing changed, and a tail after the last proof changed at the same length. A run whose file is gone since the move is counted, not refused. A crash
   at each of 11 steps, from its manifest written to the gate removed, is finished by the next run, recorded once.
   Every existing relocation test (14 crash steps included) now runs with a proof in the root.
 - `cmd/abcp`: `provider-proof-sheet` and `relocate-provider-proofs` exit codes (0, 1, 2, 3), the last after a real move.
+- The relocation fixture writes its provider proofs with `internal/activity/activitytest`, which only tests import: the
+  `abcp` binary holds no provider-proof writer but the collector's. Activity exports only what reads: a log's path, a
+  progress file's session digest and its identity.
 
 ## Running it on the new host (each step after the owner's word)
 

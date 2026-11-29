@@ -356,7 +356,8 @@ func checkProofEntries(proofs []activity.ProviderProofFile) error {
 	seen := map[string]bool{}
 	for _, entry := range proofs {
 		if runtimecatalog.ValidateIdentifier(entry.RunID) != nil || seen[entry.RunID] || !canonicalAbsolute(entry.Path) ||
-			!digestPattern.MatchString(entry.ProofFileIdentity) || !digestPattern.MatchString(entry.FileIdentity) || entry.Size < 0 {
+			!digestPattern.MatchString(entry.ProofFileIdentity) || !digestPattern.MatchString(entry.FileIdentity) ||
+			!digestPattern.MatchString(entry.SHA256) || entry.Size < 0 {
 			return refused("the provider proof listed for run %q is not one relocate-manifest records", entry.RunID)
 		}
 		seen[entry.RunID] = true

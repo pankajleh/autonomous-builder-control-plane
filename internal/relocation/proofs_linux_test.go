@@ -168,6 +168,22 @@ func TestRelocateRefusesAProofThatDoesNotMatchTheCopy(t *testing.T) {
 			}
 		})
 	}
+	// Stream B's probe of #214: bytes after the last proof, changed in the copy at the same length.
+	t.Run("bytes after the last proof changed", func(t *testing.T) {
+		f := buildFixture(t)
+		appendFile(t, f.progress, "twelve bytes")
+		f.writeManifest(t)
+		f.move(t)
+		data, _ := os.ReadFile(f.progress)
+		data[len(data)-1] ^= 1
+		writeFile(t, f.progress, string(data))
+		before := snapshot(t, f.runtime)
+		if _, err := Relocate(f.options()); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "does not begin here with the") ||
+			!strings.Contains(err.Error(), f.runs[0]) {
+			t.Fatal("relocate with a changed tail after the last proof:", err)
+		}
+		sameSnapshot(t, before, snapshot(t, f.runtime))
+	})
 	t.Run("a manifest from before proofs were listed", func(t *testing.T) {
 		f := buildFixture(t)
 		f.writeManifest(t)
@@ -216,7 +232,16 @@ func TestAProofWhoseFileIsGoneIsNotListedAndComesAcrossAsItIs(t *testing.T) {
 // proofs still name the old disk's progress file. The sheet was made where it was moved from, before the move.
 func relocatedWithoutProofs(t *testing.T) (*fixture, string, Summary) {
 	t.Helper()
+	return relocatedWithoutProofsAfter(t, nil)
+}
+
+// relocatedWithoutProofsAfter is relocatedWithoutProofs with prepare run on the old root before the sheet is made.
+func relocatedWithoutProofsAfter(t *testing.T, prepare func(*fixture)) (*fixture, string, Summary) {
+	t.Helper()
 	f := buildFixture(t)
+	if prepare != nil {
+		prepare(f)
+	}
 	sheet := filepath.Join(f.base, "sheet.json")
 	written, err := WriteProofSheet(Options{ServiceRoot: f.root, Out: sheet, Command: []string{"abcp", "provider-proof-sheet"}})
 	if err != nil {
@@ -420,6 +445,21 @@ func TestTheOneOffRefusesWithNothingChanged(t *testing.T) {
 			t.Fatal("a refused translation wrote relocation state")
 		}
 	})
+}
+
+// The sheet's size and digest of each progress file are checked, not trusted: a tail after the last proof that changed
+// at the same length is refused, with nothing changed.
+func TestTheOneOffRefusesAProgressFileWhoseBytesAfterTheLastProofChanged(t *testing.T) {
+	f, sheet, written := relocatedWithoutProofsAfter(t, func(f *fixture) { appendFile(t, f.progress, "twelve bytes") })
+	data, _ := os.ReadFile(f.progress)
+	data[len(data)-1] ^= 1
+	writeFile(t, f.progress, string(data))
+	before := snapshot(t, f.runtime)
+	if _, err := RelocateProviderProofs(f.proofOptions(sheet, written.SheetSHA256)); !errors.Is(err, ErrRefused) ||
+		!strings.Contains(err.Error(), "does not begin here with the") {
+		t.Fatal("the one-off with a changed tail after the last proof:", err)
+	}
+	sameSnapshot(t, before, snapshot(t, f.runtime))
 }
 
 // ABCP ran on the moved root before the one-off: a run forgotten since, or whose progress file is gone, has nothing to
