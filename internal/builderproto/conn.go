@@ -186,10 +186,13 @@ func (c *Conn) Err() error {
 
 // Window holds each stream to its credit window: a sender takes credit for every chunk before it sends it and waits
 // when there is none, and the receiver gives credit back as it consumes, so one slow stream never holds another or a
-// heartbeat.
+// heartbeat. A lease's window (NewLeaseWindow) also holds all its streams together to what serve lets one lease owe
+// its builder, so a run whose earlier streams are not yet credited back never goes past serve's cap and loses its relay.
 type Window struct {
 	mu     sync.Mutex
 	size   int64
+	total  int64
+	owed   int64
 	used   map[string]int64
 	notify chan struct{}
 	closed bool
@@ -200,9 +203,16 @@ func NewWindow(size int64) *Window {
 	return &Window{size: size, used: map[string]int64{}, notify: make(chan struct{})}
 }
 
+// NewLeaseWindow answers windows of size bytes per stream and of total bytes for every stream together.
+func NewLeaseWindow(size, total int64) *Window {
+	window := NewWindow(size)
+	window.total = total
+	return window
+}
+
 // Acquire waits until stream has n bytes of credit, and takes them.
 func (w *Window) Acquire(ctx context.Context, stream string, n int64) error {
-	if n > w.size {
+	if n > w.size || w.total > 0 && n > w.total {
 		return ErrFrame
 	}
 	for {
@@ -211,8 +221,9 @@ func (w *Window) Acquire(ctx context.Context, stream string, n int64) error {
 			w.mu.Unlock()
 			return ErrClosed
 		}
-		if w.used[stream]+n <= w.size {
+		if w.used[stream]+n <= w.size && (w.total == 0 || w.owed+n <= w.total) {
 			w.used[stream] += n
+			w.owed += n
 			w.mu.Unlock()
 			return nil
 		}
@@ -234,6 +245,10 @@ func (w *Window) Credit(stream string, n int64) error {
 		return ErrFrame
 	}
 	w.used[stream] -= n
+	w.owed -= n
+	if w.used[stream] == 0 {
+		delete(w.used, stream)
+	}
 	close(w.notify)
 	w.notify = make(chan struct{})
 	return nil

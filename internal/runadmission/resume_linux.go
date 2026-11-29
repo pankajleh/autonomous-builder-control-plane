@@ -2,8 +2,15 @@ package runadmission
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
 	"strings"
 
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/authority"
+	contextcapsule "github.com/pankajleh/autonomous-builder-control-plane/internal/context"
+	runctl "github.com/pankajleh/autonomous-builder-control-plane/internal/run"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/runtimecatalog"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/serviceapi"
 )
@@ -106,4 +113,60 @@ func (c *Controller) ResumeRun(ctx context.Context, runID string) error {
 		return serviceapi.ErrAdmissionUnavailable
 	}
 	return nil
+}
+
+// maxDispatchFactsBytes bounds the manifest and the plan read for a run's dispatch facts.
+const maxDispatchFactsBytes = 4 << 20
+
+// RunDispatchFacts answers whether a run could go to a builder, and as what (builder pool PR 3, GET /v1/capacity's
+// waiting_for_builder), by the same rules abcp run dispatches by (runctl.BuilderCandidateOf): from its admitted
+// manifest, its context capsule's policy and its plan's header. They never change for a run. A run that could not go
+// answers the reason.
+func (c *Controller) RunDispatchFacts(runID string) (runctl.BuilderCandidate, error) {
+	binding, err := c.bindingForRunID(runID)
+	if err != nil {
+		return runctl.BuilderCandidate{}, err
+	}
+	return dispatchFactsOf(binding)
+}
+
+// dispatchFactsOf is RunDispatchFacts for the run binding binds.
+func dispatchFactsOf(binding AdmissionBindingV1) (runctl.BuilderCandidate, error) {
+	read := func(path string) ([]byte, error) {
+		file, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer file.Close()
+		data, err := io.ReadAll(io.LimitReader(file, maxDispatchFactsBytes+1))
+		if err == nil && len(data) > maxDispatchFactsBytes {
+			err = errors.New("larger than its limit")
+		}
+		return data, err
+	}
+	manifestData, err := read(binding.ManifestPath)
+	if err != nil {
+		return runctl.BuilderCandidate{}, err
+	}
+	var manifest authority.Manifest
+	if err := json.Unmarshal(manifestData, &manifest); err != nil {
+		return runctl.BuilderCandidate{}, err
+	}
+	policy := ""
+	if binding.ContextCapsulePath != "" {
+		data, err := read(binding.ContextCapsulePath)
+		if err != nil {
+			return runctl.BuilderCandidate{}, err
+		}
+		capsule, err := contextcapsule.Parse(data)
+		if err != nil {
+			return runctl.BuilderCandidate{}, err
+		}
+		policy = capsule.PolicyVersion
+	}
+	plan, err := read(binding.PlanPath)
+	if err != nil {
+		return runctl.BuilderCandidate{}, err
+	}
+	return runctl.BuilderCandidateOf(manifest, policy, plan)
 }

@@ -16,6 +16,10 @@ const (
 	MaxCapacityRepositories = 64
 	// MaxCapacityLocalSlots is the most slots.local can be.
 	MaxCapacityLocalSlots = MaxCapacityRepositorySlots * MaxCapacityRepositories
+	// MaxCapacityBuilders and MaxCapacityBuilderSlots bound the builder pool's numbers: at most 200 builders of at most 8
+	// slots (the pool file's limits).
+	MaxCapacityBuilders     = 200
+	MaxCapacityBuilderSlots = MaxCapacityBuilders * 8
 )
 
 var errInvalidCapacity = errors.New("invalid capacity answer")
@@ -41,6 +45,14 @@ type CapacityV1 struct {
 	// Unknown counts the live runs without a slot, and the queue entries, whose state could not be read: they are
 	// never counted as waiting.
 	Unknown int `json:"unknown"`
+	// The builder pool's numbers (builder pool PR 3), present only while abcp serve runs the pool: WaitingForBuilder
+	// counts the new builds waiting for a slot that a builder could take now (dispatch is on, the run's lane is
+	// pooled, and dispatch_tasks or dispatch_accounts names it, or neither names anything), and
+	// OldestBuilderWaitSeconds the age of the oldest of them: Stream B's scaling signal. A run holding a builder slot is
+	// never waiting; Running stays this host's run slots held, which Builders.Running does not join.
+	WaitingForBuilder        *int                `json:"waiting_for_builder,omitempty"`
+	OldestBuilderWaitSeconds *int64              `json:"oldest_builder_wait_seconds,omitempty"`
+	Builders                 *CapacityBuildersV1 `json:"builders,omitempty"`
 	// Repositories is the same counts for each product repository the profiles build in, by key. Each repository's
 	// builds use only its own slots. The totals above also count what belongs to no repository of the profiles (a run
 	// registered for another one, a queue entry or an unreadable run whose repository is not known).
@@ -57,13 +69,28 @@ type CapacityRepositoryV1 struct {
 	QueuedForCause    int    `json:"queued_for_cause"`
 	OldestWaitSeconds int64  `json:"oldest_wait_seconds"`
 	Unknown           int    `json:"unknown"`
+	// WaitingForBuilder is the repository's share of the total's, present only while abcp serve runs the builder pool.
+	WaitingForBuilder *int `json:"waiting_for_builder,omitempty"`
+}
+
+// CapacityBuildersV1 is the builder pool's numbers (builder pool PR 3): the builders registered and those draining,
+// every registered builder's slots whatever dispatch's limit (Slots, which Stream B's metrics read), the builder slots
+// held by runs (Running) and the free slots of the builders not draining (Free).
+type CapacityBuildersV1 struct {
+	Registered int `json:"registered"`
+	Draining   int `json:"draining"`
+	Slots      int `json:"slots"`
+	Running    int `json:"running"`
+	Free       int `json:"free"`
 }
 
 // ValidCapacityRepositoryKey reports whether key is a lower-case SHA-256 in hexadecimal.
 func ValidCapacityRepositoryKey(key string) bool { return isLowerSHA256(key) }
 
 // CapacitySlotsV1 is how many builds may run at once: on this host (abcp serve's --parallel-runs for each product
-// repository), and on builder hosts (none yet).
+// repository), and on builder hosts. Builders is the slots of the registered builders not draining that ANY build may
+// use: 0 while the pool's dispatch is off or limited (its dispatch_tasks or dispatch_accounts names anything), so a
+// build's estimate never counts a builder slot it could not take (Repo C adds it to a repository's slots).
 type CapacitySlotsV1 struct {
 	Local    int `json:"local"`
 	Builders int `json:"builders"`
@@ -101,14 +128,15 @@ func (s *Server) capacity(writer http.ResponseWriter, request *http.Request, req
 	s.writeJSON(writer, http.StatusOK, answer)
 }
 
-// ValidateCapacityV1 checks an answer before it leaves: schema 1, a UTC time, local slots and no builder slots yet, no
-// negative count, no more slots running than there are, and repositories sorted by key that add up to the totals.
+// ValidateCapacityV1 checks an answer before it leaves: schema 1, a UTC time, local slots, builder slots only with the
+// pool's numbers and within them, no negative count, no more slots running than there are, and repositories sorted by
+// key that add up to the totals.
 func ValidateCapacityV1(answer CapacityV1) error {
 	at, err := time.Parse(time.RFC3339, answer.At)
 	if answer.SchemaVersion != CapacitySchemaV1 || err != nil || answer.At != at.UTC().Format(time.RFC3339) {
 		return errInvalidCapacity
 	}
-	if answer.Slots.Local < 1 || answer.Slots.Local > MaxCapacityLocalSlots || answer.Slots.Builders != 0 {
+	if answer.Slots.Local < 1 || answer.Slots.Local > MaxCapacityLocalSlots || validateCapacityBuilders(answer) != nil {
 		return errInvalidCapacity
 	}
 	if answer.Running < 0 || answer.Running > answer.Slots.Local || answer.WaitingForSlot < 0 || answer.QueuedForCause < 0 ||
@@ -120,13 +148,23 @@ func ValidateCapacityV1(answer CapacityV1) error {
 	if len(answer.Repositories) == 0 || len(answer.Repositories) > MaxCapacityRepositories {
 		return errInvalidCapacity
 	}
-	var sum CapacityRepositoryV1
+	var sum struct {
+		CapacityRepositoryV1
+		waitingForBuilder int
+	}
 	for index, repository := range answer.Repositories {
 		if !ValidCapacityRepositoryKey(repository.Key) || (index > 0 && repository.Key <= answer.Repositories[index-1].Key) ||
 			repository.Slots < 1 || repository.Running < 0 || repository.Running > repository.Slots || repository.WaitingForSlot < 0 ||
 			repository.QueuedForCause < 0 || repository.OldestWaitSeconds < 0 || repository.OldestWaitSeconds > answer.OldestWaitSeconds ||
 			repository.Unknown < 0 {
 			return errInvalidCapacity
+		}
+		if (repository.WaitingForBuilder == nil) != (answer.Builders == nil) || repository.WaitingForBuilder != nil &&
+			(*repository.WaitingForBuilder < 0 || *repository.WaitingForBuilder > repository.WaitingForSlot) {
+			return errInvalidCapacity
+		}
+		if repository.WaitingForBuilder != nil {
+			sum.waitingForBuilder += *repository.WaitingForBuilder
 		}
 		sum.Slots += repository.Slots
 		sum.Running += repository.Running
@@ -135,7 +173,35 @@ func ValidateCapacityV1(answer CapacityV1) error {
 		sum.Unknown += repository.Unknown
 	}
 	if sum.Slots != answer.Slots.Local || sum.Running != answer.Running || sum.WaitingForSlot > answer.WaitingForSlot ||
-		sum.QueuedForCause > answer.QueuedForCause || sum.Unknown > answer.Unknown {
+		sum.QueuedForCause > answer.QueuedForCause || sum.Unknown > answer.Unknown ||
+		answer.WaitingForBuilder != nil && sum.waitingForBuilder > *answer.WaitingForBuilder {
+		return errInvalidCapacity
+	}
+	return nil
+}
+
+// validateCapacityBuilders checks the builder pool's numbers: none at all without the pool (and no builder slots);
+// with it, the builders draining at most those registered, their slots at most 8 each, the slots held and free at
+// most their slots, the slots any build may use at most the registered builders' and at least the free ones when any,
+// and the builds waiting for a builder at most those waiting, the oldest of them at most the oldest wait.
+func validateCapacityBuilders(answer CapacityV1) error {
+	b := answer.Builders
+	if b == nil {
+		if answer.Slots.Builders != 0 || answer.WaitingForBuilder != nil || answer.OldestBuilderWaitSeconds != nil {
+			return errInvalidCapacity
+		}
+		return nil
+	}
+	if b.Registered < 0 || b.Registered > MaxCapacityBuilders || b.Draining < 0 || b.Draining > b.Registered || b.Slots < 0 ||
+		b.Slots > b.Registered*8 || b.Running < 0 || b.Running > b.Slots || b.Free < 0 || b.Free > b.Slots-b.Running {
+		return errInvalidCapacity
+	}
+	if answer.Slots.Builders < 0 || answer.Slots.Builders > b.Slots || answer.Slots.Builders > 0 && answer.Slots.Builders < b.Free {
+		return errInvalidCapacity
+	}
+	if answer.WaitingForBuilder == nil || answer.OldestBuilderWaitSeconds == nil || *answer.WaitingForBuilder < 0 ||
+		*answer.WaitingForBuilder > answer.WaitingForSlot || *answer.OldestBuilderWaitSeconds < 0 ||
+		*answer.OldestBuilderWaitSeconds > answer.OldestWaitSeconds {
 		return errInvalidCapacity
 	}
 	return nil

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/authority"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/enginelane"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/serviceapi"
@@ -51,21 +52,64 @@ type PoolFileV1 struct {
 	SlotsPerBuilder  int    `json:"slots_per_builder"`
 	// Lanes are the API-key engine lanes whose builds may go to a builder; never an account lane.
 	Lanes []string `json:"lanes"`
-	// Dispatch sends builds to builders. PR 2 refuses true: its builds would bring nothing back.
+	// Dispatch sends builds to builders (builder pool PR 3: their branch, progress and session logs come back).
 	Dispatch bool `json:"dispatch"`
+	// DispatchTasks and DispatchAccounts limit dispatch. With both absent or empty, any dispatchable run may go to a
+	// builder; otherwise only a run whose admission's product task ID is in DispatchTasks (as the admission plan's
+	// "Product task ID" line records it: Repo C's task, the live rollout's first limit, QA's own task), or whose
+	// delegated actor's subject ID is in DispatchAccounts (the plan's "Delegated actor" line). Repo C submits every
+	// customer build as its operator (operator-p1), so the delegated actor never names the person: DispatchAccounts
+	// serves direct admissions (a proof's own actor), and a development run, which has no product task, matches
+	// through it only.
+	DispatchTasks    []string `json:"dispatch_tasks,omitempty"`
+	DispatchAccounts []string `json:"dispatch_accounts,omitempty"`
+	// PreferBuilder (only with dispatch) makes a new run the pool takes ask for a builder slot before a local one, in
+	// the same 250 ms loop: with no builder slot free it takes a local slot as before, never waiting longer. Every
+	// other run stays local first. For the go-live, so a listed proof build reaches a builder although df-live-1's local
+	// slots are free.
+	PreferBuilder bool `json:"prefer_builder,omitempty"`
+	// BringBackBudgetBytes bounds what one dispatch may bring back to df-live-1, bundles and mirrored files together
+	// (builderproto.DefaultBringBackBudgetBytes, 8 GiB, when not given; 64 MiB to 64 GiB).
+	BringBackBudgetBytes int64 `json:"bring_back_budget_bytes,omitempty"`
+}
+
+// MaxDispatchAccounts bounds dispatch_accounts, MaxDispatchTasks dispatch_tasks.
+const (
+	MaxDispatchAccounts = 64
+	MaxDispatchTasks    = 64
+)
+
+// dispatchRefused answers why the pool file keeps a run of this delegated actor and product task off builders ("" when
+// it does not): ReasonTask when it limits by tasks and the run has one or it limits by tasks only, else ReasonAccount.
+func (f PoolFileV1) dispatchRefused(account, task string) string {
+	if len(f.DispatchTasks) == 0 && len(f.DispatchAccounts) == 0 {
+		return ""
+	}
+	for _, listed := range f.DispatchTasks {
+		if task != "" && listed == task {
+			return ""
+		}
+	}
+	for _, listed := range f.DispatchAccounts {
+		if account != "" && listed == account {
+			return ""
+		}
+	}
+	if len(f.DispatchTasks) > 0 && (task != "" || len(f.DispatchAccounts) == 0) {
+		return ReasonTask
+	}
+	return ReasonAccount
 }
 
 // Pool is a loaded, checked pool file with its key and credentials.
 type Pool struct {
+	// File is the pool file as it loaded.
 	File        PoolFileV1
 	Key         ed25519.PrivateKey
 	KeySHA256   string
 	Credentials [][]byte
 	Peers       builderproto.PeerCheck
 }
-
-// ErrDispatchNotYet says the pool file asks for dispatch, which PR 3 brings.
-var ErrDispatchNotYet = errors.New(`"dispatch": true is not accepted yet: a build on a builder brings nothing back until PR 3`)
 
 // Load reads and checks the pool file, its key and its credentials. accountLanes are refused in lanes.
 func Load(path string, accountLanes []string) (Pool, error) {
@@ -83,8 +127,34 @@ func Load(path string, accountLanes []string) (Pool, error) {
 	if file.SchemaVersion != 1 {
 		return Pool{}, errors.New("pool file schema_version must be 1")
 	}
-	if file.Dispatch {
-		return Pool{}, ErrDispatchNotYet
+	if len(file.DispatchAccounts) > MaxDispatchAccounts {
+		return Pool{}, fmt.Errorf("dispatch_accounts must name at most %d accounts", MaxDispatchAccounts)
+	}
+	accounts := map[string]bool{}
+	for _, account := range file.DispatchAccounts {
+		if serviceapi.ValidatePrincipalID(account) != nil || accounts[account] {
+			return Pool{}, errors.New("dispatch_accounts must name each account once, as an admission's delegated actor names it")
+		}
+		accounts[account] = true
+	}
+	if file.BringBackBudgetBytes == 0 {
+		file.BringBackBudgetBytes = builderproto.DefaultBringBackBudgetBytes
+	}
+	if file.BringBackBudgetBytes < 64<<20 || file.BringBackBudgetBytes > 64<<30 {
+		return Pool{}, errors.New("bring_back_budget_bytes must be between 64 MiB and 64 GiB")
+	}
+	if file.PreferBuilder && !file.Dispatch {
+		return Pool{}, errors.New("prefer_builder is only for a pool file with \"dispatch\": true")
+	}
+	if len(file.DispatchTasks) > MaxDispatchTasks {
+		return Pool{}, fmt.Errorf("dispatch_tasks must name at most %d tasks", MaxDispatchTasks)
+	}
+	tasks := map[string]bool{}
+	for _, task := range file.DispatchTasks {
+		if !authority.CanonicalUUID(task) || tasks[task] {
+			return Pool{}, errors.New("dispatch_tasks must name each product task once, as a lowercase UUID")
+		}
+		tasks[task] = true
 	}
 	if err := checkListen(file.Listen); err != nil {
 		return Pool{}, err

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/strictjson"
@@ -83,6 +85,9 @@ type Hello struct {
 	// Sync are the facts of the manifest the builder's boot sync extracted by: each folder's fingerprint, each packed
 	// file's digest, the wall file it was packed with.
 	Sync SyncFacts `json:"sync"`
+	// Draining says the builder takes no new dispatch (its notice file said terminating or spot_interruption before it
+	// connected, after a restart among others): serve leases it nothing from its registration on.
+	Draining bool `json:"draining,omitempty"`
 }
 
 type Welcome struct {
@@ -123,6 +128,14 @@ type Heartbeat struct {
 type HeartbeatAck struct {
 	Base
 	Seq uint64 `json:"seq"`
+}
+
+// Leases (serve): how many of this builder's slots serve holds leases on now, reserved or dispatched. Sent at once
+// on every change and after welcome, so the builder's state file counts a slot reserved before its dispatch arrives
+// and root's helper keeps scale-in protection on (Stream B's review of PR 3).
+type Leases struct {
+	Base
+	Count int `json:"count"`
 }
 
 type Drain struct {
@@ -180,6 +193,13 @@ type Reserve struct {
 	OwnerLeaseID             string `json:"owner_lease_id"`
 	Lane                     string `json:"lane"`
 	RepositoryIdentityDigest string `json:"repository_identity_digest"`
+	// Account is its admission's delegated actor (the subject ID its governed plan's "Delegated actor" line names),
+	// empty when the plan names none; ProductTaskID its admission's product task (the plan's "Product task ID" line),
+	// empty for a development run. Serve compares them with the pool file's dispatch_accounts and dispatch_tasks.
+	Account       string `json:"account,omitempty"`
+	ProductTaskID string `json:"product_task_id,omitempty"`
+	// Prefer says the run asks before taking a local slot (prefer_builder): serve logs its choice once.
+	Prefer bool `json:"prefer,omitempty"`
 }
 
 type Reserved struct {
@@ -189,6 +209,13 @@ type Reserved struct {
 	Slot       int       `json:"slot"`
 	AbcpSHA256 string    `json:"abcp_sha256"`
 	Wall       WallFacts `json:"wall"`
+	// LeaseWindowBytes is what serve lets this lease owe its builder in all, every stream together (half the
+	// builder's connection queue, shared by its slots): the run holds its streams to it, so an honest run on a builder
+	// of many slots is never cut off.
+	LeaseWindowBytes int64 `json:"lease_window_bytes"`
+	// BringBackBudgetBytes is what the dispatch may bring back to df-live-1 in all, its bundles and its mirrored files
+	// (the pool file's bring_back_budget_bytes): past it the run ends the lease.
+	BringBackBudgetBytes int64 `json:"bring_back_budget_bytes"`
 }
 
 type NoBuilder struct {
@@ -362,6 +389,10 @@ type StreamSummary struct {
 	Truncated bool   `json:"truncated"`
 }
 
+// UnreadHead is the head an exit names when the run's branch could not be read at exit: no commit, so abcp run never
+// takes it for what came back, and stops the run as its bring-back failing.
+const UnreadHead = "0000000000000000000000000000000000000000"
+
 type Exit struct {
 	Base
 	Ref
@@ -373,6 +404,9 @@ type Exit struct {
 	EndedAt   string        `json:"ended_at"`
 	Stdout    StreamSummary `json:"stdout"`
 	Stderr    StreamSummary `json:"stderr"`
+	// Head is the run's branch in the run's repository on the builder once its last fetch-back was answered (PR 3),
+	// empty when the build never made the branch: abcp run checks that it is what came back.
+	Head string `json:"head,omitempty"`
 }
 
 type Cancel struct {
@@ -412,6 +446,165 @@ type Stale struct {
 	Ref
 }
 
+// Bringing the work back (PR 3, docs/plans/builder-pool-protocol.md §5): the branch by bundle, the progress files and
+// the session logs by appends, and the worktree's state with each fetch.
+
+// Fetch-back streams: one bundle per fetch, fetch:<seq>.
+func FetchStream(seq uint64) string { return fmt.Sprintf("fetch:%d", seq) }
+
+// AppendStream names an append's credit: the file it is of.
+func AppendStream(kind, name string) string { return "append:" + kind + ":" + name }
+
+// Worktree states, as the collector's own checks find the run's worktree on the builder.
+const (
+	WorktreePresent     = "present"
+	WorktreeMissing     = "missing"
+	WorktreeIntegrity   = "integrity"
+	WorktreeUnavailable = "unavailable"
+)
+
+// MaxListedWorktrees bounds a worktree report's listed worktrees.
+const MaxListedWorktrees = 64
+
+// WorktreeReport is the run's worktree as the builder finds it, with the activity collector's own checks
+// (activity.ReportWorktree) run inside an observer wall there (§5.3): the worktree that holds the run's branch (Path,
+// "" when none does), the branch it holds, its HEAD and whether it is clean at it, every worktree Git lists, and the
+// branch's commit in the run's repository. Paths are the dispatch's (the run's folder on df-live-1).
+type WorktreeReport struct {
+	State      string   `json:"state"`
+	Path       string   `json:"path"`
+	Branch     string   `json:"branch"`
+	Head       string   `json:"head"`
+	Clean      bool     `json:"clean"`
+	Listed     []string `json:"listed"`
+	BranchHead string   `json:"branch_head"`
+}
+
+// WorktreeFileName is a remote run's worktree report in its local folder on df-live-1 (0600), written by abcp run as
+// its builder sends it and read by the activity collector, only for a run whose attempt runs on a builder.
+const WorktreeFileName = "abcp-builder-worktree.json"
+
+// WorktreeFileKind is WorktreeFileV1's kind.
+const WorktreeFileKind = "BuilderWorktreeV1"
+
+// WorktreeFileV1 is the file WorktreeFileName holds.
+type WorktreeFileV1 struct {
+	Kind          string         `json:"kind"`
+	SchemaVersion int            `json:"schema_version"`
+	RunID         string         `json:"run_id"`
+	Worktree      WorktreeReport `json:"worktree"`
+}
+
+// Fetch (builder): the run's branch moved, or its worktree's report changed. Head is the branch's commit now,
+// Previous the last one the run applied (the bundle's base); when Bundle, the bundle <head> ^<previous> follows as the
+// stream FetchStream(Seq). A fetch whose head is its previous carries no bundle, only the report. One fetch is in
+// flight at a time: the next waits for fetched.
+type Fetch struct {
+	Base
+	Ref
+	Seq      uint64          `json:"seq"`
+	Head     string          `json:"head"`
+	Previous string          `json:"previous"`
+	Bundle   bool            `json:"bundle"`
+	Worktree *WorktreeReport `json:"worktree,omitempty"`
+}
+
+// Fetch refusals, in fetched.
+const (
+	RefusedNonFastForward = "non_fast_forward"
+	RefusedStale          = "stale"
+	RefusedBundle         = "bundle"
+	RefusedPrevious       = "previous"
+	RefusedUnavailable    = "unavailable"
+)
+
+// Fetched (run): the fetch seq was applied (Refused empty) or refused, and Head is the run's branch in the product
+// repository after it. The builder then writes its brought-back mark at Head, so its rewrite guard works as on
+// df-live-1.
+type Fetched struct {
+	Base
+	Ref
+	Seq     uint64 `json:"seq"`
+	Head    string `json:"head"`
+	Refused string `json:"refused,omitempty"`
+}
+
+// MoveRef (run): the review base moved on df-live-1 after a fetch (moveReviewBase); the builder points its own there.
+type MoveRef struct {
+	Base
+	Ref
+	Branch string `json:"branch"`
+	SHA    string `json:"sha"`
+}
+
+// Append kinds: a progress file of <run folder>/repo/.ralphex/progress, a session log of the engine's session folder.
+const (
+	AppendProgress = "progress"
+	AppendSessions = "sessions"
+)
+
+// Mirror limits: the progress files and session logs one dispatch mirrors, and their sizes. A progress file is at most
+// what the activity collector reads (64 MiB).
+const (
+	MaxProgressFiles    = 64
+	MaxProgressBytes    = 64 << 20
+	MaxSessionFiles     = 1024
+	MaxSessionFileBytes = 1 << 30
+	MaxSessionDepth     = 4
+)
+
+// appendPart is one plain name of an append's file. It may start with "-": Claude Code names its project folders after
+// the working path with each "/" and "." made "-" (-home-devagent-builds-<run>-repo/<session>.jsonl). It never starts
+// with ".", so it is never "." or "..", and it holds no "/" and no NUL.
+var appendPart = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9._-]{0,254}$`)
+
+// ValidAppendName reports whether name can be an append's file: a progress file's plain name, or a session log's
+// path of at most MaxSessionDepth plain names under the session folder.
+func ValidAppendName(kind, name string) bool {
+	parts := strings.Split(name, "/")
+	switch kind {
+	case AppendProgress:
+		return len(parts) == 1 && appendPart.MatchString(name)
+	case AppendSessions:
+		if len(parts) > MaxSessionDepth {
+			return false
+		}
+		for _, part := range parts {
+			if !appendPart.MatchString(part) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// Append (builder): the bytes of the file Name from Offset, in its body. Size is the file's size on the builder now,
+// and PrefixSHA256 the SHA-256 of its bytes before Offset as the builder read them. abcp run takes only an append at
+// its own file's size whose prefix is its own file's bytes: a shorter file (Size below Offset, sent with no body), a
+// changed byte before the end, or another start of a progress session already mirrored under another name is refused.
+type Append struct {
+	Base
+	Ref
+	Kind         string `json:"kind"`
+	Name         string `json:"name"`
+	Offset       int64  `json:"offset"`
+	Size         int64  `json:"size"`
+	PrefixSHA256 string `json:"prefix_sha256"`
+}
+
+// Attempt (run): R3's fresh attempt in the same folder, through the same dispatch (§5.4). The builder removes the
+// run's worktree inside its wall, makes the attempt's own files (its plan copy, Ralphex's settings folder and files for
+// the attempt, in the streams file:<id> after it), builds its wall again and answers prepared; the second start
+// follows.
+type Attempt struct {
+	Base
+	Ref
+	Attempt int          `json:"attempt"`
+	Files   []FileSpec   `json:"files"`
+	Folders []FolderSpec `json:"folders"`
+}
+
 var messageTypes = map[string]reflect.Type{}
 var typeNames = map[reflect.Type]string{}
 
@@ -427,6 +620,7 @@ func init() {
 	register("heartbeat", &Heartbeat{})
 	register("heartbeat_ack", &HeartbeatAck{})
 	register("drain", &Drain{})
+	register("leases", &Leases{})
 	register("notice", &Notice{})
 	register("bye", &Bye{})
 	register("reserve", &Reserve{})
@@ -447,6 +641,11 @@ func init() {
 	register("released", &Released{})
 	register("lost", &Lost{})
 	register("stale", &Stale{})
+	register("fetch", &Fetch{})
+	register("fetched", &Fetched{})
+	register("move_ref", &MoveRef{})
+	register("append", &Append{})
+	register("attempt", &Attempt{})
 }
 
 // TypeOf answers a message's type name.
@@ -454,8 +653,8 @@ func TypeOf(message Message) string {
 	return typeNames[reflect.TypeOf(message).Elem()]
 }
 
-// carriesBody reports whether a type's frames may have a body: only data and output do.
-func carriesBody(name string) bool { return name == "data" || name == "output" }
+// carriesBody reports whether a type's frames may have a body: only data, output and append do.
+func carriesBody(name string) bool { return name == "data" || name == "output" || name == "append" }
 
 // Encode answers a message's header, its type set.
 func Encode(message Message) ([]byte, error) {

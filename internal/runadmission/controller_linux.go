@@ -614,6 +614,10 @@ func (c *Controller) launch(ctx context.Context, binding AdmissionBindingV1, loc
 		"--service-root", c.serviceRoot,
 		"--workflow-authority-config-file", binding.WorkflowAuthorityConfigPath,
 	})
+	if c.prefersBuilder(binding) {
+		// prefer_builder: a new run the pool takes asks for a builder slot before a local one.
+		args = append(args, "--builder-prefer")
+	}
 	if err := c.start(c.executable, args, lock); err != nil {
 		lock.Close()
 		if clearErr := c.clearAdmissionLaunchIntent(binding); clearErr != nil {

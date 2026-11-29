@@ -561,6 +561,7 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	buildWallFile := flags.String("build-wall-file", "", "protected build wall file every Ralphex run starts in (Repo C design note BUILD_ISOLATION.md); required")
 	buildWallSHA256 := flags.String("build-wall-sha256", "", "the SHA-256 of the wall file abcp serve probed; a run whose wall file is another is refused; required")
 	builderDispatchSocket := flags.String("builder-dispatch-socket", "", "optional: abcp serve's builder pool socket; a dispatchable run takes a builder slot there when no local one is free (docs/plans/builder-pool-protocol.md); needs --service-root")
+	builderPrefer := flags.Bool("builder-prefer", false, "optional, with --builder-dispatch-socket: ask for a builder slot before a local one (the pool file's prefer_builder; abcp serve gives it a new run its pool takes)")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
@@ -578,6 +579,10 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	}
 	if *builderDispatchSocket != "" && *serviceRoot == "" {
 		fmt.Fprintln(stderr, "abcp run --builder-dispatch-socket reserves a builder slot as the run's owner: --service-root is required")
+		return 2
+	}
+	if *builderPrefer && *builderDispatchSocket == "" {
+		fmt.Fprintln(stderr, "abcp run --builder-prefer asks for a builder slot first: --builder-dispatch-socket is required")
 		return 2
 	}
 	// Before anything is written: a run's owner lease, its takeover and its ledger are the root's and its ledgers'.
@@ -683,6 +688,9 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 			client, err := builderpool.NewClient(*builderDispatchSocket, owner.LeaseID)
 			if err == nil {
 				err = runner.SetBuilderDispatch(client)
+			}
+			if err == nil && *builderPrefer {
+				err = runner.SetBuilderPreferred()
 			}
 			if err != nil {
 				fmt.Fprintln(stderr, err)
@@ -1046,10 +1054,6 @@ func serveCommand(args []string, stderr io.Writer) int {
 	}
 	defer actions.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	// R7: admissions a profile queued are launched once their passing cause clears (docs/plans/build-recovery.md §6.3).
-	if admissions != nil {
-		go admissions.RunQueue(ctx)
-	}
 	defer stop()
 	activityService, err := activity.New(ctx, *serviceRoot, catalog, readService, cursors)
 	if err != nil {
@@ -1133,11 +1137,6 @@ func serveCommand(args []string, stderr io.Writer) int {
 	}
 	if *evictionInterval > 0 {
 		go sweeper.Run(ctx, *evictionInterval)
-	}
-	// R6's resume (docs/plans/build-recovery.md §6.2): at start and every 5 minutes, a registered run whose builder was
-	// interrupted and whose owner is gone is launched once more, as abcp run --resume-interrupted.
-	if admissions != nil {
-		go admissions.Resumer(interruptedRuns{catalog: catalog, states: readService}, stderr).Run(ctx)
 	}
 	nightly.Finished = sweeper.RunFinished
 	// The nightly clean-up (Repo C APP_DELETION.md §4, decision 11): git gc of the product repositories named, and engine
@@ -1291,18 +1290,28 @@ func serveCommand(args []string, stderr io.Writer) int {
 	// GET /v1/capacity (docs/plans/capacity-read.md): run slots taken and builds waiting, for a gauge. Only a controller
 	// that launches builds answers it; without one the route says it is unsupported. Nothing here runs Git: a
 	// repository's slots are found at the first count, and until they are the route answers 503.
+	// The builder pool (docs/plans/builder-pool-protocol.md): without --builder-pool-file nothing of it starts. It
+	// starts before the capacity read, which counts its builders and the builds waiting for one.
+	var pool *builderpool.Server
+	if *builderPoolFile != "" {
+		if pool = startBuilderPool(ctx, *builderPoolFile, *serviceRoot, wall, admissions, accountLaneNames, catalog, stderr); pool != nil {
+			defer pool.Close()
+		}
+	}
+	// What launches runs starts only now, after the pool, which gives every run launched its dispatch socket (Stream B's
+	// review of PR 3: a run launched at a restart before it was set never asked serve for a builder):
+	// - R7: admissions a profile queued are launched once their passing cause clears (docs/plans/build-recovery.md §6.3);
+	// - R6's resume (§6.2): at start and every 5 minutes, a registered run whose builder was interrupted and whose owner is
+	//   gone is launched once more, as abcp run --resume-interrupted.
+	if admissions != nil {
+		startLaunchers(ctx, admissions.RunQueue, admissions.Resumer(interruptedRuns{catalog: catalog, states: readService}, stderr).Run)
+	}
 	var capacityReader serviceapi.CapacityReader
 	if admissions != nil {
-		if reader, err := newCapacity(*parallelRuns, admissions.Repositories(), catalog, cursors, admissions); err != nil {
+		if reader, err := newCapacity(*parallelRuns, admissions.Repositories(), catalog, cursors, admissions, pool); err != nil {
 			fmt.Fprintf(stderr, "abcp capacity read ready=false reason=%q\n", err.Error())
 		} else {
 			capacityReader = reader
-		}
-	}
-	// The builder pool (docs/plans/builder-pool-protocol.md): without --builder-pool-file nothing of it starts.
-	if *builderPoolFile != "" {
-		if pool := startBuilderPool(ctx, *builderPoolFile, *serviceRoot, wall, admissions, accountLaneNames, catalog, stderr); pool != nil {
-			defer pool.Close()
 		}
 	}
 	server, err := serviceapi.NewServer(serviceapi.ServerConfig{

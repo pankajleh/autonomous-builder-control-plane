@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/authority"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/gitexec"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/runadmission"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/runtimecatalog"
@@ -47,6 +48,12 @@ type Scope struct {
 	// Inputs is the run's admitted input folder in Repository (<input directory>/<run>: its plan, capsule and
 	// manifest), which a forgotten run's binding loses with it.
 	Inputs string
+	// OnBuilder says the run's current attempt runs on a builder (builder pool PR 3): its last EXECUTION_STARTING
+	// names runs_on builder. Its worktree is then the one the builder reports (builderproto.WorktreeFileName in its
+	// folder), never one on this host. It is not part of the scope's identity: a run's attempts may differ.
+	OnBuilder bool `json:"-"`
+	// observer, when set, walls this scope's reads instead of the wall UseObserverWall set (abcp builder's report).
+	observer ObserverWall
 }
 
 // worktreeRepository is the repository that holds the run's worktree, branch as
@@ -80,11 +87,16 @@ func (s Scope) observed(path string, writable []string, network bool, argv []str
 	if s.RunFolder == "" || !inside(s.RunFolder, path) {
 		return argv, nil
 	}
-	holder := observerWall.Load()
-	if holder == nil || holder.wall == nil {
+	wall := s.observer
+	if wall == nil {
+		if holder := observerWall.Load(); holder != nil {
+			wall = holder.wall
+		}
+	}
+	if wall == nil {
 		return nil, atStep("observer-wall", ErrUnavailable)
 	}
-	prefix, err := holder.wall.ObserverArgs([]string{s.RunFolder}, writable, network)
+	prefix, err := wall.ObserverArgs([]string{s.RunFolder}, writable, network)
 	if err != nil {
 		return nil, atStep("observer-wall", ErrUnavailable)
 	}
@@ -244,6 +256,10 @@ func (r Resolver) resolveBinding(ctx context.Context, run string) (Scope, error)
 		// unavailable and its version could never be previewed or listed (Repo C PREVIEW_EDITOR.md, F1).
 		if !scope.ExactEdit {
 			scope.RunFolder, scope.RunRepository = isolation.RunFolder, filepath.Join(isolation.RunFolder, "repo")
+			// Only a run with a builder's report in its folder has its ledger read: a local run never pays for it.
+			if _, err := os.Lstat(filepath.Join(scope.RunFolder, builderproto.WorktreeFileName)); err == nil {
+				scope.OnBuilder = attemptOnBuilder(b.CanonicalLedgerPath)
+			}
 		}
 	}
 	return scope, nil
@@ -267,6 +283,15 @@ func WorktreePath(ctx context.Context, scope Scope) (string, error) {
 func worktreeOffBranch(ctx context.Context, scope Scope, path string) bool {
 	if path == "" {
 		return false
+	}
+	if report, ok, err := scope.builderWorktree(); err != nil {
+		return false
+	} else if ok {
+		listed := false
+		for _, entry := range report.Listed {
+			listed = listed || entry == path
+		}
+		return report.State == builderproto.WorktreeMissing && listed && report.BranchHead != ""
 	}
 	text, err := scope.git(ctx, scope.worktreeRepository(), "worktree", "list", "--porcelain", "-z")
 	if err != nil {
@@ -293,9 +318,14 @@ func worktreeOffBranch(ctx context.Context, scope Scope, path string) bool {
 // cannot show to be, means the history was rewritten. An interrupted check
 // returns an error so the caller tries again without deciding.
 func historyKept(ctx context.Context, scope Scope, checkpoints []string) (bool, error) {
+	// A remote run's branch is read where it is brought back, fast-forward only: the product repository.
+	repository := scope.worktreeRepository()
+	if _, ok, _ := scope.builderWorktree(); ok {
+		repository = scope.Repository
+	}
 	for _, sha := range checkpoints {
 		check, cancel := context.WithTimeout(ctx, 5*time.Second)
-		argv, err := scope.observed(scope.worktreeRepository(), nil, false, []string{"git", "-C", scope.worktreeRepository(), "merge-base", "--is-ancestor", sha, "refs/heads/" + scope.Branch})
+		argv, err := scope.observed(repository, nil, false, []string{"git", "-C", repository, "merge-base", "--is-ancestor", sha, "refs/heads/" + scope.Branch})
 		if err != nil {
 			cancel()
 			return false, err
@@ -411,6 +441,21 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 }
 
 func resolveWorktree(ctx context.Context, scope Scope) (string, error) {
+	if report, ok, err := scope.builderWorktree(); err != nil {
+		return "", err
+	} else if ok {
+		// The builder ran these same checks inside an observer wall there.
+		switch report.State {
+		case builderproto.WorktreePresent:
+			return report.Path, nil
+		case builderproto.WorktreeMissing:
+			return "", atStep("branch-missing", errWorktreeMissing)
+		case builderproto.WorktreeIntegrity:
+			return "", atStep("builder-worktree", ErrIntegrity)
+		default:
+			return "", atStep("builder-worktree", ErrUnavailable)
+		}
+	}
 	text, err := scope.git(ctx, scope.worktreeRepository(), "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return "", annotate("list", err, ErrUnavailable)
@@ -469,6 +514,11 @@ func resolveWorktree(ctx context.Context, scope Scope) (string, error) {
 func checkpoint(ctx context.Context, scope Scope, now time.Time) (Event, bool) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	if report, ok, err := scope.builderWorktree(); err != nil {
+		return Event{}, false
+	} else if ok {
+		return builderCheckpoint(ctx, scope, report, now)
+	}
 	path, err := resolveWorktree(ctx, scope)
 	if err != nil || path != scope.Worktree {
 		return Event{}, false

@@ -30,13 +30,18 @@ func within(root, path string) bool { return path == root || inside(root, path) 
 // folder, the governed plan's or capsule's place, Ralphex's settings folder in /tmp or one of the app's read paths, its
 // Ralphex and wall file are this builder's, and its sizes are within the limits.
 func (b *Builder) validate(spec *builderproto.Dispatch) error {
+	return b.validateSpec(spec, true)
+}
+
+// validateSpec is validate; a fresh dispatch's folder must not be there yet, an attempt's (fresh false) is its own.
+func (b *Builder) validateSpec(spec *builderproto.Dispatch, fresh bool) error {
 	if runtimecatalog.ValidateIdentifier(spec.RunID) != nil || strings.ContainsAny(spec.RunID, "/\x00") || spec.RunID == "." || spec.RunID == ".." {
 		return errors.New("the run ID")
 	}
 	if spec.RunFolder != b.wall.RunFolder(spec.RunID) {
 		return fmt.Errorf("the run folder %s is not <builds_root>/<run>", spec.RunFolder)
 	}
-	if _, err := os.Lstat(b.workspace.Folder(*spec)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(b.workspace.Folder(*spec)); fresh && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("the run folder %s is there already; a run starts in a folder of its own", spec.RunFolder)
 	}
 	if spec.Slot < 0 || spec.Slot >= b.cfg.Slots {

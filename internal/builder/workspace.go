@@ -9,13 +9,17 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/activity"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
 	runctl "github.com/pankajleh/autonomous-builder-control-plane/internal/run"
 )
 
-// Staged is a dispatch whose streams have all arrived, each checked against its end: where each one is.
+// Staged is a dispatch whose streams have all arrived, each checked against its end: where each one is. Attempt is 1
+// for the dispatch, and R3's fresh attempt's number for an attempt (the folder is there: only the attempt's own files
+// are made, and the wall built again).
 type Staged struct {
 	Spec    builderproto.Dispatch
+	Attempt int
 	Staging string
 	Secrets string
 	Bundle  string
@@ -32,9 +36,11 @@ type Workspace interface {
 	// starts it once, and answers the wall's arguments up to "--" and its evidence.
 	Prepare(ctx context.Context, staged Staged) ([]string, map[string]any, error)
 	// Command answers the command as it runs here; the wall's workspace runs it as it came.
-	Command(spec builderproto.Dispatch, argv []string, cwd string) ([]string, string)
+	Command(spec builderproto.Dispatch, argv []string, cwd string, env []string) ([]string, string, []string)
 	// Remove removes the run's folder.
 	Remove(spec builderproto.Dispatch) error
+	// Observer walls the builder's own reads of the run's folder (the worktree report's Git reads).
+	Observer() activity.ObserverWall
 }
 
 // WallWorkspace makes the run's folder at its own path, <builds_root>/<run>, and walls the build with the builder's
@@ -47,7 +53,7 @@ func (w WallWorkspace) Folder(spec builderproto.Dispatch) string { return spec.R
 
 func (w WallWorkspace) Prepare(ctx context.Context, staged Staged) ([]string, map[string]any, error) {
 	spec := staged.Spec
-	if err := MakeFolder(ctx, spec.RunFolder, staged); err != nil {
+	if err := PrepareFolder(ctx, spec.RunFolder, staged); err != nil {
 		return nil, nil, err
 	}
 	mounts, err := StageMounts(staged)
@@ -65,8 +71,35 @@ func (w WallWorkspace) Prepare(ctx context.Context, staged Staged) ([]string, ma
 	return args, w.Wall.Evidence(args), nil
 }
 
-func (w WallWorkspace) Command(_ builderproto.Dispatch, argv []string, cwd string) ([]string, string) {
-	return argv, cwd
+func (w WallWorkspace) Command(_ builderproto.Dispatch, argv []string, cwd string, env []string) ([]string, string, []string) {
+	return argv, cwd, env
+}
+
+func (w WallWorkspace) Observer() activity.ObserverWall { return w.Wall }
+
+// PrepareFolder makes the run's folder for the dispatch (MakeFolder), or, for R3's fresh attempt, writes the attempt's
+// plan copy in the folder that is there, new and never through a link.
+func PrepareFolder(ctx context.Context, folder string, staged Staged) error {
+	if staged.Attempt <= 1 {
+		return MakeFolder(ctx, folder, staged)
+	}
+	spec := staged.Spec
+	if err := runctl.RealFolder(filepath.Join(folder, "repo")); err != nil {
+		return fmt.Errorf("%w: the run's repository: %v", runctl.ErrBuildWallUnavailable, err)
+	}
+	for _, file := range spec.Files {
+		if file.Role != builderproto.RolePlanCopy {
+			continue
+		}
+		rel, err := filepath.Rel(spec.RunFolder, file.Target)
+		if err != nil {
+			return err
+		}
+		if err := copyNew(staged.Files[file.ID], folder, rel); err != nil {
+			return fmt.Errorf("%w: write the attempt's plan copy: %v", runctl.ErrBuildWallUnavailable, err)
+		}
+	}
+	return nil
 }
 
 func (w WallWorkspace) Remove(spec builderproto.Dispatch) error {
@@ -114,12 +147,22 @@ func StageMounts(staged Staged) ([]runctl.WallMount, error) {
 			mounts = append(mounts, runctl.WallMount{Source: staged.Files[file.ID], Target: file.Target})
 		}
 	}
+	// An attempt shows what the dispatch showed (its read paths extracted once, its sign-in, its session folder) and
+	// Ralphex's settings folder of its own, staged beside the first's.
+	again := staged.Attempt > 1
 	reads := filepath.Join(staged.Staging, "reads")
-	if err := os.Mkdir(reads, 0o700); err != nil {
+	if err := os.Mkdir(reads, 0o700); err != nil && !(again && errors.Is(err, os.ErrExist)) {
 		return nil, err
 	}
 	for _, read := range spec.ReadPaths {
 		tree := filepath.Join(reads, read.ID)
+		if again {
+			if err := runctl.RealFolder(tree); err != nil {
+				return nil, err
+			}
+			mounts = append(mounts, runctl.WallMount{Source: tree, Target: read.Target})
+			continue
+		}
 		if err := os.Mkdir(tree, 0o700); err != nil {
 			return nil, err
 		}
@@ -139,19 +182,26 @@ func StageMounts(staged Staged) ([]runctl.WallMount, error) {
 	}
 	if signIn := spec.SignIn; signIn != nil {
 		path := filepath.Join(staged.Secrets, "auth.json")
-		if err := writeNew(path, nil); err != nil {
+		if err := writeNew(path, nil); err != nil && !(again && errors.Is(err, os.ErrExist)) {
 			return nil, err
 		}
 		mounts = append(mounts, runctl.WallMount{Source: path, Target: signIn.Target, Writable: true})
 	}
 	folders := filepath.Join(staged.Staging, "folders")
-	if err := os.Mkdir(folders, 0o700); err != nil {
+	if err := os.Mkdir(folders, 0o700); err != nil && !(again && errors.Is(err, os.ErrExist)) {
 		return nil, err
+	}
+	configName := builderproto.RoleRalphexConfig
+	if again {
+		configName = fmt.Sprintf("%s-%d", builderproto.RoleRalphexConfig, staged.Attempt)
 	}
 	config := ""
 	for _, folder := range spec.Folders {
 		source := filepath.Join(folders, folder.Role)
-		if err := os.Mkdir(source, 0o700); err != nil {
+		if folder.Role == builderproto.RoleRalphexConfig {
+			source = filepath.Join(folders, configName)
+		}
+		if err := os.Mkdir(source, 0o700); err != nil && !(again && folder.Role != builderproto.RoleRalphexConfig && errors.Is(err, os.ErrExist)) {
 			return nil, err
 		}
 		if folder.Role == builderproto.RoleRalphexConfig {
@@ -161,7 +211,7 @@ func StageMounts(staged Staged) ([]runctl.WallMount, error) {
 		mounts = append(mounts, runctl.WallMount{Source: source, Target: folder.Target, Writable: true})
 	}
 	if config != "" {
-		source := filepath.Join(folders, builderproto.RoleRalphexConfig)
+		source := filepath.Join(folders, configName)
 		mounts = append(mounts, runctl.WallMount{Source: source, Target: config, Writable: true})
 		for _, file := range spec.Files {
 			if file.Role != builderproto.RoleRalphexConfig {

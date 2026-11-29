@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -82,10 +83,15 @@ type Timing struct {
 	BackoffMin, BackoffMax, NoticeEvery time.Duration
 	// Heartbeat overrides welcome's heartbeat_seconds (tests).
 	Heartbeat time.Duration
+	// FetchEvery is how often a running build's work is brought back (§5.1); ReportEvery how often its worktree is
+	// reported when its branch has not moved; FinalWait how long the last fetch-back waits for an answer before it says
+	// so (it waits on, for as long as the dispatch lasts).
+	FetchEvery, ReportEvery, FinalWait time.Duration
 }
 
-// DefaultTiming is §3.3 and §3.5's.
-var DefaultTiming = Timing{ControllerGone: 60 * time.Second, BackoffMin: time.Second, BackoffMax: 30 * time.Second, NoticeEvery: time.Second}
+// DefaultTiming is §3.3, §3.5 and §5.1's.
+var DefaultTiming = Timing{ControllerGone: 60 * time.Second, BackoffMin: time.Second, BackoffMax: 30 * time.Second, NoticeEvery: time.Second,
+	FetchEvery: 2 * time.Second, ReportEvery: 10 * time.Second, FinalWait: 2 * time.Minute}
 
 // InstanceV1 is root's instance file, /run/abcp-builder/instance.json: {instance_id, private_ip, market}, with
 // schema_version 1 or none.
@@ -123,6 +129,21 @@ type Builder struct {
 
 	stateMu sync.Mutex
 	state   StateV1
+	// drained says the drained line was logged; draining, that this builder takes no new dispatch until it exits (a
+	// notice of termination or Spot's interruption, or serve's drain). exitReason is Serve's, for the exit line.
+	drained    bool
+	draining   atomic.Bool
+	exitReason string
+}
+
+// startDraining makes the builder take no new dispatch until it exits, says so in the state file and in every
+// heartbeat, and logs it once.
+func (b *Builder) startDraining(why string) {
+	if !b.draining.CompareAndSwap(false, true) {
+		return
+	}
+	fmt.Fprintf(b.cfg.Log, "abcp builder draining reason=%s\n", why)
+	b.writeState(func(state *StateV1) { state.Draining = true })
 }
 
 func (c *Config) defaults() {
@@ -151,17 +172,30 @@ func (c *Config) defaults() {
 	if c.Timing == (Timing{}) {
 		c.Timing = DefaultTiming
 	}
+	if c.Timing.FetchEvery <= 0 {
+		c.Timing.FetchEvery = DefaultTiming.FetchEvery
+	}
+	if c.Timing.ReportEvery <= 0 {
+		c.Timing.ReportEvery = DefaultTiming.ReportEvery
+	}
+	if c.Timing.FinalWait <= 0 {
+		c.Timing.FinalWait = DefaultTiming.FinalWait
+	}
 }
 
-// Run starts abcp builder and keeps it connected until ctx ends; it answers its exit code.
+// Run starts abcp builder and keeps it connected until ctx ends; it answers its exit code, and logs it in one line
+// with its reason.
 func Run(ctx context.Context, cfg Config) int {
 	cfg.defaults()
 	b, err := Start(ctx, cfg)
 	if err != nil {
 		fmt.Fprintf(cfg.Log, "abcp builder refused at start: %v\n", err)
+		fmt.Fprintf(cfg.Log, "abcp builder exit code=%d reason=%q\n", ExitRefusedAtStart, "refused at start")
 		return ExitRefusedAtStart
 	}
-	return b.Serve(ctx)
+	code := b.Serve(ctx)
+	fmt.Fprintf(cfg.Log, "abcp builder exit code=%d reason=%q\n", code, b.exitReason)
+	return code
 }
 
 // Start runs the start checks of §3.4 and answers a builder ready to connect.
@@ -246,8 +280,19 @@ func Start(ctx context.Context, cfg Config) (*Builder, error) {
 	if b.workspace = cfg.Workspace; b.workspace == nil {
 		b.workspace = WallWorkspace{Wall: wall}
 	}
+	// A notice of termination read before anything else: a builder started again after one (an exit 3 among others)
+	// drains from its first state file and its hello on.
+	b.readNoticeAtStart()
 	b.writeState(func(*StateV1) {})
 	return b, nil
+}
+
+// readNoticeAtStart drains the builder when its notice file already says the machine is going.
+func (b *Builder) readNoticeAtStart() {
+	notice, _, err := readNotice(b.cfg.NoticeFile)
+	if err == nil && (notice.Kind == "terminating" || notice.Kind == "spot_interruption") {
+		b.startDraining(notice.Kind)
+	}
 }
 
 // clearBuildsRoot removes the run folders this builder made (each marked in its staging), their staging and a probe's
@@ -332,27 +377,59 @@ func privateFolder(path string) error {
 	return nil
 }
 
-// readSmall reads a regular file of root's or this user's, with no link in its path, written by its owner alone.
+// readSmall reads a regular file of root's or this user's, with no link in its path, written by its owner alone, and
+// decodes it strictly.
 func readSmall(path string, target any) error {
-	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
-		return fmt.Errorf("%s is not an absolute clean path", path)
-	}
-	if resolved, err := filepath.EvalSymlinks(path); err != nil || resolved != path {
-		return fmt.Errorf("%s is not there or has a link in its path", path)
-	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !info.Mode().IsRegular() || !ok || (stat.Uid != 0 && int(stat.Uid) != os.Getuid()) || info.Mode().Perm()&0o022 != 0 || info.Size() > maxSmallFileBytes {
-		return fmt.Errorf("%s is not a small regular file of root's or this user's, written by its owner alone", path)
-	}
-	data, err := os.ReadFile(path)
+	data, err := readSmallBytes(path)
 	if err != nil {
 		return err
 	}
 	return strictjson.Decode(data, target)
+}
+
+// errNoFile says a small file is not there (a notice file before any notice).
+var errNoFile = errors.New("not there")
+
+func readSmallBytes(path string) ([]byte, error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return nil, fmt.Errorf("%s is not an absolute clean path", path)
+	}
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return nil, errNoFile
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err != nil || resolved != path {
+		return nil, fmt.Errorf("%s is not there or has a link in its path", path)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !info.Mode().IsRegular() || !ok || (stat.Uid != 0 && int(stat.Uid) != os.Getuid()) || info.Mode().Perm()&0o022 != 0 || info.Size() > maxSmallFileBytes {
+		return nil, fmt.Errorf("%s is not a small regular file of root's or this user's, written by its owner alone", path)
+	}
+	return os.ReadFile(path)
+}
+
+// readNotice reads root's helper's notice file. Unknown fields are accepted (decision, Stream B's review of PR 3): a
+// field the helper adds must never drop a notice of termination, and a notice only ever makes the builder drain. Its
+// kind must be one of the three. It answers the file's digest too, so a refusal is logged once per change of the file.
+func readNotice(path string) (NoticeV1, string, error) {
+	data, err := readSmallBytes(path)
+	if err != nil {
+		return NoticeV1{}, "", err
+	}
+	sum := sha256.Sum256(data)
+	digest := hex.EncodeToString(sum[:])
+	var notice NoticeV1
+	if err := json.Unmarshal(data, &notice); err != nil {
+		return NoticeV1{}, digest, errors.New("it does not decode as {kind, action_at}")
+	}
+	switch notice.Kind {
+	case "spot_interruption", "rebalance", "terminating":
+		return notice, digest, nil
+	}
+	return NoticeV1{}, digest, fmt.Errorf("its kind %q is not spot_interruption, rebalance or terminating", bounded(notice.Kind))
 }
 
 func readInstance(path string) (InstanceV1, error) {
@@ -392,6 +469,14 @@ func (b *Builder) writeState(change func(*StateV1)) {
 	b.stateMu.Lock()
 	defer b.stateMu.Unlock()
 	change(&b.state)
+	if b.draining.Load() {
+		// A draining builder stays draining in the state file until it exits.
+		b.state.Draining = true
+		if b.state.Dispatches == 0 && !b.drained {
+			b.drained = true
+			fmt.Fprintf(b.cfg.Log, "abcp builder drained\n")
+		}
+	}
 	b.state.UpdatedAt = builderproto.FormatTime(time.Now())
 	data, _ := json.Marshal(b.state)
 	dir := filepath.Dir(b.cfg.StateFile)
@@ -414,14 +499,15 @@ func (b *Builder) Serve(ctx context.Context) int {
 	for {
 		code, registered := b.connect(ctx)
 		if ctx.Err() != nil {
+			b.exitReason = "stopped by a signal"
 			return ExitStopped
 		}
 		switch {
 		case builderproto.ResyncFixes[code]:
-			fmt.Fprintf(b.cfg.Log, "abcp builder exits %d: refused %s, which a re-sync from df-live-1 fixes\n", ExitResync, code)
+			b.exitReason = "refused " + code + ", which a re-sync from df-live-1 fixes"
 			return ExitResync
 		case builderproto.ImageFixes[code]:
-			fmt.Fprintf(b.cfg.Log, "abcp builder exits %d: refused %s, which only a new image fixes\n", ExitImage, code)
+			b.exitReason = "refused " + code + ", which only a new image fixes"
 			return ExitImage
 		}
 		if registered {
@@ -430,6 +516,7 @@ func (b *Builder) Serve(ctx context.Context) int {
 		wait := backoff/2 + rand.N(backoff/2+1)
 		select {
 		case <-ctx.Done():
+			b.exitReason = "stopped by a signal"
 			return ExitStopped
 		case <-time.After(wait):
 		}
@@ -463,7 +550,9 @@ func (b *Builder) connect(ctx context.Context) (string, bool) {
 		fmt.Fprintf(b.cfg.Log, "abcp builder cannot reach the controller: %v\n", err)
 		return "", false
 	}
-	header, err := builderproto.Encode(&b.hello)
+	hello := b.hello
+	hello.Draining = b.draining.Load()
+	header, err := builderproto.Encode(&hello)
 	if err != nil {
 		raw.Close()
 		return "", false

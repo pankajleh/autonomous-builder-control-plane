@@ -121,6 +121,11 @@ func ReadSyncManifest(path string) (SyncFacts, error) {
 		if !cleanPath(file.Path) || !fileRoles[file.Role] || !ValidDigest(file.SHA256) || !filepath.IsAbs(target) || filepath.Clean(target) != target {
 			return SyncFacts{}, fmt.Errorf("the sync manifest %s names a file badly or twice", path)
 		}
+		// A dispatch names Ralphex at its path on df-live-1, and a builder runs it at that same path: a Ralphex packed to
+		// another target would be one the builder's dispatches never find (Stream B's review of PR 2).
+		if file.Role == "ralphex" && target != file.Path {
+			return SyncFacts{}, fmt.Errorf("the sync manifest %s packs Ralphex %s to another target, %s", path, file.Path, target)
+		}
 		// The wall file it packed must be the one its wall_file_sha256 names.
 		if file.Role == "wall" && file.SHA256 != manifest.WallFileSHA256 {
 			return SyncFacts{}, fmt.Errorf("the sync manifest %s packed a wall file (sha256 %s) other than its wall_file_sha256 %s", path, file.SHA256, manifest.WallFileSHA256)

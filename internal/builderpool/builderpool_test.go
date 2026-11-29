@@ -10,17 +10,22 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/ledger"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/supervisor"
 )
 
 const testCredential = "pool-credential-0123456789-abcdefghijklmnop"
@@ -147,6 +152,8 @@ type fakeBuilder struct {
 	conn    *builderproto.Conn
 	welcome *builderproto.Welcome
 	frames  chan builderproto.Frame
+	// leases is the last leases frame's count (-1 before one came); those frames are not queued.
+	leases atomic.Int32
 }
 
 // connect sends hello and answers the first frame: welcome or refused.
@@ -175,6 +182,7 @@ func (h *harness) connect(hello builderproto.Message) (*fakeBuilder, builderprot
 		return nil, frame.Message
 	}
 	b := &fakeBuilder{conn: builderproto.NewConn(raw), welcome: welcome, frames: make(chan builderproto.Frame, 64)}
+	b.leases.Store(-1)
 	go func() {
 		defer close(b.frames)
 		for {
@@ -183,6 +191,10 @@ func (h *harness) connect(hello builderproto.Message) (*fakeBuilder, builderprot
 				return
 			}
 			if _, ack := frame.Message.(*builderproto.HeartbeatAck); ack {
+				continue
+			}
+			if leases, ok := frame.Message.(*builderproto.Leases); ok {
+				b.leases.Store(int32(leases.Count))
 				continue
 			}
 			b.frames <- frame
@@ -366,9 +378,9 @@ func TestABuilderSilentPastItsTimeIsLostAndItsDispatchGetsLost(t *testing.T) {
 		t.Fatalf("prepare on a lost builder = %v", err)
 	}
 	waitFor(t, func() bool {
-		return strings.Contains(h.log.String(), "abcp builder lost instance=i-0123456789abcdef0 after=")
+		return strings.Contains(h.log.String(), "abcp builder lost instance=i-0123456789abcdef0 reason=heartbeat after=")
 	})
-	if !strings.Contains(h.log.String(), "dispatches=1") {
+	if !strings.Contains(h.log.String(), "dispatches=1 draining=false") {
 		t.Fatalf("log:\n%s", h.log)
 	}
 	if entries, _ := os.ReadDir(filepath.Join(h.config.Root, leasesName)); len(entries) != 0 {
@@ -480,7 +492,8 @@ func TestReservationsPackTheBusiestBuilderAndAnswerNoBuilderWhenAllAreBusy(t *te
 	if _, err := h.reserve("run-5"); noBuilderReason(err) != ReasonAllBusy {
 		t.Fatalf("all busy: %v", err)
 	}
-	if !strings.Contains(h.log.String(), "no_builder run=run-5 reason=all_busy free=0") {
+	// A waiting run asks every 250 ms: all_busy is answered, never logged.
+	if strings.Contains(h.log.String(), "no_builder run=run-5") {
 		t.Fatalf("log:\n%s", h.log)
 	}
 }
@@ -753,7 +766,7 @@ func writePoolFile(t *testing.T, edit func(map[string]any)) (string, string) {
 	return path, pin
 }
 
-func TestThePoolFileLoadsAndRefusesWhatPR2CannotDo(t *testing.T) {
+func TestThePoolFileLoadsAndRefusesWhatItMustNot(t *testing.T) {
 	path, pin := writePoolFile(t, nil)
 	pool, err := Load(path, []string{"claude-own"})
 	if err != nil {
@@ -766,7 +779,16 @@ func TestThePoolFileLoadsAndRefusesWhatPR2CannotDo(t *testing.T) {
 		t.Fatal("allowed_peers")
 	}
 	refused := map[string]func(map[string]any){
-		"dispatch true":    func(f map[string]any) { f["dispatch"] = true },
+		"a bad account":                   func(f map[string]any) { f["dispatch_accounts"] = []string{"qa user"} },
+		"an account twice":                func(f map[string]any) { f["dispatch_accounts"] = []string{"qa-user-1", "qa-user-1"} },
+		"a task not a UUID":               func(f map[string]any) { f["dispatch_tasks"] = []string{"qa-task"} },
+		"an uppercase task":               func(f map[string]any) { f["dispatch_tasks"] = []string{"0F8E2C1A-6B7D-4E3F-9A1B-2C3D4E5F6A7B"} },
+		"prefer_builder without dispatch": func(f map[string]any) { f["prefer_builder"] = true },
+		"a bring-back budget too small":   func(f map[string]any) { f["bring_back_budget_bytes"] = 1 << 20 },
+		"a bring-back budget too large":   func(f map[string]any) { f["bring_back_budget_bytes"] = int64(65) << 30 },
+		"a task twice": func(f map[string]any) {
+			f["dispatch_tasks"] = []string{"0f8e2c1a-6b7d-4e3f-9a1b-2c3d4e5f6a7b", "0f8e2c1a-6b7d-4e3f-9a1b-2c3d4e5f6a7b"}
+		},
 		"a wildcard":       func(f map[string]any) { f["listen"] = "0.0.0.0:18890" },
 		"a public address": func(f map[string]any) { f["listen"] = "8.8.8.8:18890" },
 		"no port":          func(f map[string]any) { f["listen"] = "10.40.0.5" },
@@ -788,13 +810,74 @@ func TestThePoolFileLoadsAndRefusesWhatPR2CannotDo(t *testing.T) {
 		if err == nil {
 			t.Errorf("%s was accepted", name)
 		}
-		if name == "dispatch true" && !errors.Is(err, ErrDispatchNotYet) {
-			t.Errorf("dispatch true: %v", err)
-		}
 	}
 	os.Chmod(path, 0o644)
 	if _, err := Load(path, nil); err == nil {
 		t.Error("a pool file others can read was accepted")
+	}
+	// PR 3 accepts dispatch, limited to the accounts dispatch_accounts names or not.
+	dispatching, _ := writePoolFile(t, func(f map[string]any) {
+		f["dispatch"], f["dispatch_accounts"], f["dispatch_tasks"] = true, []string{"stream-a-proof"}, []string{"0f8e2c1a-6b7d-4e3f-9a1b-2c3d4e5f6a7b"}
+	})
+	if pool, err := Load(dispatching, nil); err != nil || !pool.File.Dispatch || len(pool.File.DispatchAccounts) != 1 || len(pool.File.DispatchTasks) != 1 ||
+		pool.File.BringBackBudgetBytes != builderproto.DefaultBringBackBudgetBytes {
+		t.Fatalf("dispatch true: %+v %v", pool.File, err)
+	}
+	many := make([]string, MaxDispatchAccounts+1)
+	for index := range many {
+		many[index] = fmt.Sprintf("account-%d", index)
+	}
+	tooMany, _ := writePoolFile(t, func(f map[string]any) { f["dispatch"], f["dispatch_accounts"] = true, many })
+	if _, err := Load(tooMany, nil); err == nil {
+		t.Error("more accounts than dispatch_accounts may name were accepted")
+	}
+}
+
+// dispatch_accounts, when it names any, limits builders to the runs made for those accounts; without it any
+// dispatchable run may take one.
+func TestOnlyTheRunsOfTheAccountsDispatchAccountsNamesTakeABuilder(t *testing.T) {
+	h := start(t, func(c *Config) { c.Pool.File.DispatchAccounts = []string{"repo-c-user-qa"} })
+	if b, _ := h.connect(goodHello("i-0123456789abcdef0")); b == nil {
+		t.Fatalf("refused:\n%s", h.log)
+	}
+	reserve := func(runID, account string) (builderproto.Lease, error) {
+		client, _ := NewClient(h.socket(), strings.Repeat("1", 64))
+		return client.Reserve(context.Background(), builderproto.Reserve{RunID: runID, Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("2", 64), Account: account})
+	}
+	for _, account := range []string{"repo-c-user-other", ""} {
+		if _, err := reserve("run-other-"+fmt.Sprint(len(account)), account); noBuilderReason(err) != ReasonAccount {
+			t.Fatalf("account %q: %v", account, err)
+		}
+	}
+	if !builderproto.PermanentNoBuilder[ReasonAccount] || builderproto.PermanentNoBuilder[ReasonAllBusy] {
+		t.Fatal("an account not named holds for the run's whole life; all builders busy does not")
+	}
+	lease, err := reserve("run-qa", "repo-c-user-qa")
+	if err != nil {
+		t.Fatalf("the named account's run: %v", err)
+	}
+	lease.Release(context.Background())
+	if !strings.Contains(h.log.String(), "reason=account") || !strings.Contains(h.log.String(), "dispatch_accounts=1") {
+		t.Fatalf("log:\n%s", h.log)
+	}
+	// Without the list, any account's run takes one.
+	open := start(t, nil)
+	if b, _ := open.connect(goodHello("i-0123456789abcdef1")); b == nil {
+		t.Fatalf("refused:\n%s", open.log)
+	}
+	client, _ := NewClient(open.socket(), strings.Repeat("1", 64))
+	if _, err := client.Reserve(context.Background(), builderproto.Reserve{RunID: "run-any", Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("2", 64), Account: "repo-c-user-other"}); err != nil {
+		t.Fatalf("without dispatch_accounts: %v", err)
+	}
+	// All builders busy is not logged at every ask.
+	if _, err := open.reserve("run-busy-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := open.reserve("run-busy-2"); noBuilderReason(err) != ReasonAllBusy {
+		t.Fatalf("a full pool: %v", err)
+	}
+	if strings.Contains(open.log.String(), "reason=all_busy") {
+		t.Fatalf("all_busy was logged:\n%s", open.log)
 	}
 }
 
@@ -1155,11 +1238,573 @@ func TestThePreviousStartsLeasesAreKeptAside(t *testing.T) {
 	if info, err := os.Stat(filepath.Join(config.Root, previousLeasesName)); err != nil || info.Mode().Perm() != 0o700 {
 		t.Fatalf("leases.previous: %v", err)
 	}
+	// A start that finds no lease file keeps the set an earlier start kept aside (Stream B's review of PR 2), and removes
+	// only a write's leftovers.
 	second.server.Close()
+	if err := os.WriteFile(filepath.Join(config.Root, leasesName, ".lease.json.tmp-1"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config.Listener = nil
+	third := startWith(t, config)
+	if strings.Contains(third.log.String(), "stale_leases=") {
+		t.Fatalf("a start with nothing leased logged stale leases:\n%s", third.log)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(config.Root, previousLeasesName)); len(entries) != 1 {
+		t.Fatalf("leases.previous lost the set kept aside: %v", entries)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(config.Root, leasesName)); len(entries) != 0 {
+		t.Fatalf("a write's leftover was kept: %v", entries)
+	}
+	// Only the last set is kept: a start that finds lease files replaces it.
+	third.server.Close()
+	lease.RunID = "run-2"
+	if err := writeLease(config.Root, lease); err != nil {
+		t.Fatal(err)
+	}
 	config.Listener = nil
 	startWith(t, config)
-	// Only the last set is kept: the second start left none.
-	if entries, _ := os.ReadDir(filepath.Join(config.Root, previousLeasesName)); len(entries) != 0 {
-		t.Fatalf("leases.previous holds an older start's: %v", entries)
+	entries, _ := os.ReadDir(filepath.Join(config.Root, previousLeasesName))
+	if len(entries) != 1 || entries[0].Name() != leaseName("run-2") {
+		t.Fatalf("leases.previous = %v, want only run-2's", entries)
+	}
+}
+
+// Stream B's review of PR 2: the run's client held each stream to its window but not the lease's streams together, so
+// an honest run on a builder of many slots (serve's per-lease cap is then small) could go past serve's cap while its
+// earlier streams waited for credit, and lose its relay. The client now holds them to the cap serve answers.
+func TestAnHonestRunOnABuilderOfManySlotsIsNeverCutOff(t *testing.T) {
+	h := start(t, func(c *Config) {
+		c.Pool.File.SlotsPerBuilder = 8
+		c.Timing.LostAfter = time.Minute
+	})
+	hello := goodHello("i-0123456789abcdef0")
+	hello.Slots = 8
+	b, _ := h.connect(hello)
+	if b == nil {
+		t.Fatalf("refused:\n%s", h.log)
+	}
+	lease, err := h.reserve("run-many-slots")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lease.Reserved().LeaseWindowBytes; got != maxOwed(8) || got >= 6*builderproto.WindowBytes {
+		t.Fatalf("lease window = %d", got)
+	}
+	// Six declared files of 1 MiB each: their windows together are three times what the lease may owe.
+	var files []builderproto.FileSpec
+	var streams []builderproto.StreamSource
+	data := bytes.Repeat([]byte("x"), builderproto.WindowBytes)
+	for i := 0; i < 6; i++ {
+		id := fmt.Sprintf("f%d", i)
+		files = append(files, builderproto.FileSpec{ID: id})
+		streams = append(streams, builderproto.StreamSource{Name: builderproto.FileStream(id), Limit: int64(len(data)),
+			Open: func(context.Context) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil }})
+	}
+	// The builder gives credit back late, as a slow disk does.
+	go func() {
+		ended := 0
+		for frame := range b.frames {
+			switch message := frame.Message.(type) {
+			case *builderproto.Data:
+				go func(message *builderproto.Data, n int) {
+					time.Sleep(30 * time.Millisecond)
+					_ = b.conn.Send(&builderproto.Credit{Ref: message.Ref, Stream: message.Stream, Bytes: int64(n)}, nil)
+				}(message, len(frame.Body))
+			case *builderproto.End:
+				if ended++; ended == len(files) {
+					_ = b.conn.Send(&builderproto.Prepared{Ref: message.Ref, ArgvPrefix: []string{"--"}, Isolation: map[string]any{}}, nil)
+				}
+			}
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := lease.Prepare(ctx, builderproto.Dispatch{RunID: "run-many-slots", Files: files}, streams); err != nil {
+		t.Fatalf("an honest dispatch: %v\n%s", err, h.log)
+	}
+	if strings.Contains(h.log.String(), "closed") {
+		t.Fatalf("serve cut the run off:\n%s", h.log)
+	}
+}
+
+// From live (2026-11-29, 18:27Z): a builder that sent its notice and then stopped was logged "lost ... after=0s" with no
+// reason, so its bye could not be told from a dropped connection. The log names the reason and whether it was draining,
+// and says once when a builder starts draining; a run's lost frame keeps the protocol's reasons.
+func TestServesLogSaysWhyABuilderWasLostAndWhenItStartedDraining(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = time.Minute })
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	if b == nil {
+		t.Fatalf("refused:\n%s", h.log)
+	}
+	lease, err := h.reserve("run-bye")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for seq := uint64(1); seq <= 4; seq++ {
+		_ = b.conn.Send(&builderproto.Heartbeat{Seq: seq, Draining: seq > 1, Dispatches: []builderproto.DispatchState{}}, nil)
+	}
+	waitFor(t, func() bool {
+		return strings.Contains(h.log.String(), "abcp builder draining instance=i-0123456789abcdef0")
+	})
+	_ = b.conn.Send(&builderproto.Bye{Reason: "stopping"}, nil)
+	waitFor(t, func() bool {
+		return strings.Contains(h.log.String(), "abcp builder lost instance=i-0123456789abcdef0 reason=bye after=")
+	})
+	if !strings.Contains(h.log.String(), "dispatches=1 draining=true") || strings.Count(h.log.String(), "abcp builder draining") != 1 {
+		t.Fatalf("log:\n%s", h.log)
+	}
+	// The run is told connection, one of the lost frame's reasons.
+	if _, err := lease.Prepare(context.Background(), builderproto.Dispatch{RunID: "run-bye"}, nil); !errors.Is(err, builderproto.ErrBuilderLost) || !strings.Contains(err.Error(), "connection") {
+		t.Fatalf("the run of a builder that said bye = %v", err)
+	}
+	// A connection that drops is lost as connection, not draining.
+	other, _ := h.connect(goodHello("i-0123456789abcdef1"))
+	other.conn.Close()
+	waitFor(t, func() bool {
+		return strings.Contains(h.log.String(), "abcp builder lost instance=i-0123456789abcdef1 reason=connection after=")
+	})
+	if !strings.Contains(h.log.String(), "reason=connection after=0s dispatches=0 draining=false") {
+		t.Fatalf("log:\n%s", h.log)
+	}
+}
+
+// serve says once when a builder starts draining, never at every heartbeat; a builder that drains drains until it
+// goes (Stream B's review of PR 3): a later heartbeat cannot undo it.
+func TestServeLogsABuilderStartingToDrainOnlyOnTheChange(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = time.Minute })
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	if b == nil {
+		t.Fatalf("refused:\n%s", h.log)
+	}
+	for seq, draining := range []bool{false, true, true, true, false, true, true} {
+		_ = b.conn.Send(&builderproto.Heartbeat{Seq: uint64(seq + 1), Draining: draining, Dispatches: []builderproto.DispatchState{}}, nil)
+	}
+	count := func() int {
+		return strings.Count(h.log.String(), "abcp builder draining instance=i-0123456789abcdef0\n")
+	}
+	waitFor(t, func() bool { return count() >= 1 })
+	time.Sleep(200 * time.Millisecond)
+	if got := count(); got != 1 || h.server.Capacity().Draining != 1 {
+		t.Fatalf("draining logged %d times:\n%s", got, h.log)
+	}
+}
+
+const qaTask = "0f8e2c1a-6b7d-4e3f-9a1b-2c3d4e5f6a7b"
+
+// From live (2026-11-29): Repo C submits every customer build as its operator (operator-p1), so the delegated actor
+// never names the person. dispatch_tasks names the product tasks that may go to builders; dispatch_accounts still
+// names delegated actors (a proof's own admissions), and a run named by either may go. With both empty any may.
+func TestOnlyTheRunsOfTheTasksOrActorsThePoolFileNamesTakeABuilder(t *testing.T) {
+	h := start(t, func(c *Config) {
+		c.Pool.File.DispatchTasks, c.Pool.File.DispatchAccounts = []string{qaTask}, []string{"stream-a-proof"}
+	})
+	if b, _ := h.connect(goodHello("i-0123456789abcdef0")); b == nil {
+		t.Fatalf("refused:\n%s", h.log)
+	}
+	if !strings.Contains(h.log.String(), "dispatch_accounts=1 dispatch_tasks=1") {
+		t.Fatalf("ready line:\n%s", h.log)
+	}
+	reserve := func(runID, account, task string) (builderproto.Lease, error) {
+		client, _ := NewClient(h.socket(), strings.Repeat("1", 64))
+		return client.Reserve(context.Background(), builderproto.Reserve{RunID: runID, Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("2", 64),
+			Account: account, ProductTaskID: task})
+	}
+	// An unlisted task of the operator stays local, as task; a development run (no task) of another actor, as account.
+	if _, err := reserve("run-other-task", "operator-p1", "11111111-2222-4333-8444-555555555555"); noBuilderReason(err) != ReasonTask {
+		t.Fatalf("an unlisted task: %v", err)
+	}
+	if _, err := reserve("run-development", "operator-p1", ""); noBuilderReason(err) != ReasonAccount {
+		t.Fatalf("a development run of another actor: %v", err)
+	}
+	if !builderproto.PermanentNoBuilder[ReasonTask] || !strings.Contains(h.log.String(), "reason=task") || !strings.Contains(h.log.String(), "reason=account") {
+		t.Fatalf("log:\n%s", h.log)
+	}
+	// QA's task goes, whoever the actor; so does a run of a listed actor without a listed task.
+	lease, err := reserve("run-qa", "operator-p1", qaTask)
+	if err != nil {
+		t.Fatalf("the listed task's run: %v", err)
+	}
+	lease.Release(context.Background())
+	waitFor(t, func() bool { return h.server.Builders()[0].Used == 0 })
+	lease, err = reserve("run-proof", "stream-a-proof", "")
+	if err != nil {
+		t.Fatalf("the listed actor's run: %v", err)
+	}
+	lease.Release(context.Background())
+	// Tasks only: a development run has no task to match.
+	tasksOnly := start(t, func(c *Config) { c.Pool.File.DispatchTasks = []string{qaTask} })
+	tasksOnly.connect(goodHello("i-0123456789abcdef1"))
+	client, _ := NewClient(tasksOnly.socket(), strings.Repeat("1", 64))
+	if _, err := client.Reserve(context.Background(), builderproto.Reserve{RunID: "run-dev", Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("2", 64), Account: "stream-a-proof"}); noBuilderReason(err) != ReasonTask {
+		t.Fatalf("a development run with tasks only: %v", err)
+	}
+	// Both lists empty: anything dispatchable goes.
+	open := start(t, nil)
+	open.connect(goodHello("i-0123456789abcdef2"))
+	client, _ = NewClient(open.socket(), strings.Repeat("1", 64))
+	if _, err := client.Reserve(context.Background(), builderproto.Reserve{RunID: "run-any", Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("2", 64), Account: "operator-p1", ProductTaskID: "11111111-2222-4333-8444-555555555555"}); err != nil {
+		t.Fatalf("with both lists empty: %v", err)
+	}
+}
+
+// GET /v1/capacity's builder numbers (PR 3): every registered builder's slots, the held and free ones, and the slots
+// any build may use, which are 0 while dispatch is limited by dispatch_tasks or dispatch_accounts.
+func TestThePoolsCapacityNumbersKnowWhetherDispatchIsLimited(t *testing.T) {
+	for _, limited := range []bool{true, false} {
+		h := start(t, func(c *Config) {
+			if limited {
+				c.Pool.File.DispatchTasks = []string{qaTask}
+			}
+		})
+		first, _ := h.connect(goodHello("i-0123456789abcdef0"))
+		second, _ := h.connect(goodHello("i-0123456789abcdef1"))
+		if first == nil || second == nil {
+			t.Fatalf("refused:\n%s", h.log)
+		}
+		client, _ := NewClient(h.socket(), strings.Repeat("1", 64))
+		if _, err := client.Reserve(context.Background(), builderproto.Reserve{RunID: "run-qa", Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("2", 64), ProductTaskID: qaTask}); err != nil {
+			t.Fatal(err)
+		}
+		_ = second.conn.Send(&builderproto.Heartbeat{Seq: 1, Draining: true, Dispatches: []builderproto.DispatchState{}}, nil)
+		waitFor(t, func() bool { return h.server.Capacity().Draining == 1 })
+		numbers := h.server.Capacity()
+		want := Capacity{Registered: 2, Draining: 1, Slots: 4, Running: 1, Free: 1, OpenSlots: 2}
+		if limited {
+			want.OpenSlots = 0
+		}
+		leased := numbers.Leased
+		numbers.Leased, numbers.Asking = nil, nil
+		if !reflect.DeepEqual(numbers, want) || !leased["run-qa"] || len(leased) != 1 {
+			t.Fatalf("limited %t: %+v, want %+v", limited, numbers, want)
+		}
+		if h.server.Dispatches("codex-api", "operator-p1", qaTask) != true || h.server.Dispatches("claude-own", "operator-p1", qaTask) ||
+			h.server.Dispatches("codex-api", "operator-p1", "11111111-2222-4333-8444-555555555555") == limited {
+			t.Fatalf("limited %t: who a builder could take", limited)
+		}
+	}
+}
+
+// memorySink keeps a command's output for the client's tests.
+type memorySink struct{}
+
+func (memorySink) WriteBytes(name, kind string, data []byte) (ledger.EvidenceRef, error) {
+	return ledger.EvidenceRef{URI: "memory:" + name, Kind: kind}, nil
+}
+
+// waitingBringBack is a run whose fetches wait for the setup lease another run holds: until their context ends.
+type waitingBringBack struct{ started chan struct{} }
+
+func (b *waitingBringBack) Fetch(ctx context.Context, fetch builderproto.Fetch, _ string, _ func() bool) (string, string, *builderproto.MoveRef) {
+	close(b.started)
+	<-ctx.Done()
+	return fetch.Previous, builderproto.RefusedUnavailable, nil
+}
+
+func (b *waitingBringBack) Append(builderproto.Append, []byte) error { return errors.New("refused") }
+
+func (b *waitingBringBack) BundleDir() (string, error) {
+	return os.MkdirTemp("", "abcp-test-fetch-back-")
+}
+
+// runOnFakeBuilder reserves, prepares and starts a command on a fake builder, and answers the lease, the builder and
+// the command's result when Run returns.
+func runOnFakeBuilder(t *testing.T, h *harness, b *fakeBuilder, bringBack builderproto.BringBack, ctx context.Context) (builderproto.Lease, chan error) {
+	t.Helper()
+	client, _ := NewClient(h.socket(), strings.Repeat("1", 64))
+	client.CancelGrace = 200 * time.Millisecond
+	lease, err := client.Reserve(context.Background(), builderproto.Reserve{RunID: "run-1", Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("2", 64)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.SetBringBack(bringBack)
+	prepared := make(chan error, 1)
+	go func() {
+		_, err := lease.Prepare(context.Background(), builderproto.Dispatch{RunID: "run-1"}, nil)
+		prepared <- err
+	}()
+	dispatch := b.next(t).Message.(*builderproto.Dispatch)
+	_ = b.conn.Send(&builderproto.Prepared{Ref: dispatch.Ref, ArgvPrefix: []string{"--"}, Isolation: map[string]any{}}, nil)
+	if err := <-prepared; err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := lease.Run(ctx, supervisor.Command{Argv: []string{"/r"}, Cwd: "/b/run-1/repo", Timeout: time.Minute,
+			Stdout: supervisor.EvidenceSink{Writer: memorySink{}, Name: "stdout"}, Stderr: supervisor.EvidenceSink{Writer: memorySink{}, Name: "stderr"}})
+		done <- err
+	}()
+	return lease, done
+}
+
+func emptyExit(ref builderproto.Ref, command string) *builderproto.Exit {
+	empty := builderproto.StreamSummary{SHA256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
+	now := builderproto.FormatTime(time.Now())
+	return &builderproto.Exit{Ref: ref, CommandID: command, Outcome: "canceled", ExitCode: -1, StartedAt: now, EndedAt: now, Stdout: empty, Stderr: empty}
+}
+
+// From PR 3's review: at exit the run waited for the fetch being applied, which waits for the setup lease, with no way
+// to stop: a cancel could wait minutes behind another run's setup. A run being stopped waits CancelGrace at most.
+func TestACancelledRunDoesNotWaitForeverForAFetchBeingApplied(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = time.Minute })
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	waiting := &waitingBringBack{started: make(chan struct{})}
+	_, done := runOnFakeBuilder(t, h, b, waiting, ctx)
+	start := b.next(t).Message.(*builderproto.Start)
+	head := strings.Repeat("a", 40)
+	_ = b.conn.Send(&builderproto.Fetch{Ref: start.Ref, Seq: 1, Head: head, Previous: head}, nil)
+	<-waiting.started
+	cancel()
+	b.next(t) // the cancel
+	_ = b.conn.Send(emptyExit(start.Ref, start.CommandID), nil)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a cancelled run waited for its fetch's setup lease")
+	}
+}
+
+// From PR 3's review: the builder's notice that a mirrored file is no longer appended to has no body; the run refuses
+// it, owes no credit for it, and keeps its lease.
+func TestANoticeWithNoBodyIsRefusedAndTheLeaseKept(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = time.Minute })
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lease, done := runOnFakeBuilder(t, h, b, &waitingBringBack{started: make(chan struct{})}, ctx)
+	start := b.next(t).Message.(*builderproto.Start)
+	for _, notice := range []*builderproto.Append{
+		{Ref: start.Ref, Kind: builderproto.AppendProgress, Name: "progress-plan.txt", Offset: 20, Size: 31, PrefixSHA256: strings.Repeat("c", 64)},
+		{Ref: start.Ref, Kind: builderproto.AppendProgress, Name: "progress-other.txt", Offset: 20, Size: 4},
+	} {
+		_ = b.conn.Send(notice, nil)
+	}
+	_ = b.conn.Send(emptyExit(start.Ref, start.CommandID), nil)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("a run told of a mirror's notices = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no exit")
+	}
+	b.quiet(t)
+	if refused := lease.(interface{ Refused() int }).Refused(); refused != 2 {
+		t.Fatalf("refused %d", refused)
+	}
+}
+
+// prefer_builder loads only with dispatch, shows in the ready line, and a preferring run's choice is logged once.
+func TestAPoolPreferringBuildersSaysSoAndLogsEachRunsChoiceOnce(t *testing.T) {
+	preferring, _ := writePoolFile(t, func(f map[string]any) { f["dispatch"], f["prefer_builder"] = true, true })
+	if pool, err := Load(preferring, nil); err != nil || !pool.File.PreferBuilder {
+		t.Fatalf("prefer_builder with dispatch: %+v %v", pool.File, err)
+	}
+	h := start(t, func(c *Config) { c.Pool.File.PreferBuilder = true })
+	if !strings.Contains(h.log.String(), "prefer_builder=true") {
+		t.Fatalf("ready line:\n%s", h.log)
+	}
+	client, _ := NewClient(h.socket(), strings.Repeat("1", 64))
+	reserve := func(runID string) error {
+		_, err := client.Reserve(context.Background(), builderproto.Reserve{RunID: runID, Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("2", 64), Prefer: true})
+		return err
+	}
+	for i := 0; i < 3; i++ {
+		if err := reserve("run-early"); noBuilderReason(err) != ReasonNoneRegistered {
+			t.Fatalf("no builder yet: %v", err)
+		}
+	}
+	h.connect(goodHello("i-0123456789abcdef0"))
+	if err := reserve("run-late"); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(h.log.String(), "builder preferred: none free, local run=run-early reason=none_registered") != 1 ||
+		!strings.Contains(h.log.String(), "builder preferred: reserved run=run-late instance=i-0123456789abcdef0") {
+		t.Fatalf("log:\n%s", h.log)
+	}
+	// Without prefer_builder the ready line says so.
+	if plain := start(t, nil); !strings.Contains(plain.log.String(), "prefer_builder=false") {
+		t.Fatalf("ready line:\n%s", plain.log)
+	}
+}
+
+// Stream B's review of PR 3: a slot serve reserves is a build about to come, but the builder counted a dispatch only
+// once its frame arrived, so its state file said 0 and scale-in could take it. serve tells each builder its leases at
+// once: after welcome, on every reservation and every release.
+func TestServeTellsEachBuilderItsLeasesAtOnce(t *testing.T) {
+	h := start(t, nil)
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	waitFor(t, func() bool { return b.leases.Load() == 0 })
+	lease, err := h.reserve("run-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return b.leases.Load() == 1 })
+	if _, err := h.reserve("run-2"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return b.leases.Load() == 2 })
+	// A release before anything reached the builder frees the slot at once.
+	if err := lease.Release(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return b.leases.Load() == 1 })
+}
+
+// Stream B's review of PR 3 at d137938: tellLeases read the count under the lock and sent it after, so a reserve's 1
+// could reach the builder after a later release's 0, leaving a held lease unprotected or, here, a free builder counted
+// busy. Reserves and releases racing on two goroutines must always leave the builder told the count serve holds.
+func TestTheLastLeaseCountABuilderGetsIsServesOwn(t *testing.T) {
+	h := start(t, nil)
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	waitFor(t, func() bool { return b.leases.Load() == 0 })
+	for i := 0; i < 50; i++ {
+		var wg sync.WaitGroup
+		for g := 0; g < 2; g++ {
+			wg.Add(1)
+			go func(run string) {
+				defer wg.Done()
+				lease, err := h.reserve(run)
+				if err != nil {
+					return
+				}
+				_ = lease.Release(context.Background())
+			}(fmt.Sprintf("run-%d-%d", i, g))
+		}
+		wg.Wait()
+		waitFor(t, func() bool { return b.leases.Load() == 0 })
+	}
+}
+
+// Stream B's review of PR 3: serve learned a builder drains only from its next heartbeat, and a builder started again
+// after a notice was taken as not draining. A notice of termination or Spot's interruption drains it at once, and so
+// does its hello saying it drains; a rebalance does not.
+func TestServeTakesABuildersDrainFromItsNoticeAndItsHello(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = time.Minute })
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	_ = b.conn.Send(&builderproto.Notice{Kind: "rebalance", ActionAt: "2026-11-29T20:00:00Z"}, nil)
+	waitFor(t, func() bool { return strings.Contains(h.log.String(), `kind="rebalance"`) })
+	if h.server.Capacity().Draining != 0 {
+		t.Fatal("a rebalance drained the builder")
+	}
+	_ = b.conn.Send(&builderproto.Notice{Kind: "terminating", ActionAt: "2026-11-29T20:02:00Z"}, nil)
+	waitFor(t, func() bool { return h.server.Capacity().Draining == 1 })
+	if _, err := h.reserve("run-1"); noBuilderReason(err) != ReasonAllBusy {
+		t.Fatalf("a draining builder was leased: %v", err)
+	}
+	hello := goodHello("i-0123456789abcdef1")
+	hello.Draining = true
+	if again, _ := h.connect(hello); again == nil {
+		t.Fatalf("refused:\n%s", h.log)
+	}
+	waitFor(t, func() bool { return h.server.Capacity().Draining == 2 })
+}
+
+// Stream B's review of PR 3: waiting_for_builder counted runs that would never take a builder. serve keeps the runs
+// that asked in the last seconds and were told no builder slot is free; a run refused for good (its task, its owner)
+// or reserved one is not among them.
+func TestServeKnowsWhichRunsAskedAndFoundNoBuilderFree(t *testing.T) {
+	h := start(t, func(c *Config) { c.Pool.File.DispatchTasks = []string{qaTask} })
+	client, _ := NewClient(h.socket(), strings.Repeat("1", 64))
+	ask := func(runID, task string) error {
+		_, err := client.Reserve(context.Background(), builderproto.Reserve{RunID: runID, Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("2", 64), ProductTaskID: task})
+		return err
+	}
+	if err := ask("run-qa", qaTask); noBuilderReason(err) != ReasonNoneRegistered {
+		t.Fatalf("no builder yet: %v", err)
+	}
+	if err := ask("run-customer", "11111111-2222-4333-8444-555555555555"); noBuilderReason(err) != ReasonTask {
+		t.Fatalf("an unlisted task: %v", err)
+	}
+	if err := ask("run-not-owned", qaTask); noBuilderReason(err) != ReasonNotOwner {
+		t.Fatalf("not the owner: %v", err)
+	}
+	asking := h.server.Capacity().Asking
+	if !asking["run-qa"] || asking["run-customer"] || asking["run-not-owned"] || len(asking) != 1 {
+		t.Fatalf("asking = %v", asking)
+	}
+	h.connect(goodHello("i-0123456789abcdef0"))
+	if err := ask("run-qa", qaTask); err != nil {
+		t.Fatal(err)
+	}
+	if asking := h.server.Capacity().Asking; asking["run-qa"] {
+		t.Fatalf("a run reserved a slot is still asking: %v", asking)
+	}
+}
+
+// stagingBringBack stages bundles in its own folder and records where each arrived.
+type stagingBringBack struct {
+	dir     string
+	bundles chan string
+	refuse  error
+}
+
+func (b *stagingBringBack) Fetch(_ context.Context, fetch builderproto.Fetch, bundle string, _ func() bool) (string, string, *builderproto.MoveRef) {
+	b.bundles <- bundle
+	return fetch.Head, "", nil
+}
+
+func (b *stagingBringBack) Append(builderproto.Append, []byte) error { return b.refuse }
+
+func (b *stagingBringBack) BundleDir() (string, error) { return os.MkdirTemp(b.dir, "fetch-") }
+
+// Stream B's review of PR 3: a lease's bundles arrive where its run stages them (on the product repository's own
+// filesystem), never in the host's /tmp; past the dispatch's bring-back budget, or too many refused appends, the lease
+// ends and the run stops as its bring-back failing.
+func TestALeaseStagesBundlesWhereItsRunSaysAndHoldsItsBudget(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter, c.Pool.File.BringBackBudgetBytes = time.Minute, 64<<10 })
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	staging := &stagingBringBack{dir: t.TempDir(), bundles: make(chan string, 1)}
+	lease, done := runOnFakeBuilder(t, h, b, staging, context.Background())
+	if got := lease.Reserved().BringBackBudgetBytes; got != 64<<10 {
+		t.Fatalf("the budget serve answered = %d", got)
+	}
+	start := b.next(t).Message.(*builderproto.Start)
+	previous, head := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	_ = b.conn.Send(&builderproto.Fetch{Ref: start.Ref, Seq: 1, Head: head, Previous: previous, Bundle: true}, nil)
+	window := builderproto.NewWindow(builderproto.WindowBytes)
+	go func() {
+		for frame := range b.frames {
+			if credit, ok := frame.Message.(*builderproto.Credit); ok {
+				window.Credit(credit.Stream, credit.Bytes)
+			}
+		}
+	}()
+	bundle := bytes.Repeat([]byte("x"), 1000)
+	if _, _, err := builderproto.SendStream(context.Background(), b.conn, window, start.Ref, builderproto.FetchStream(1), bytes.NewReader(bundle), 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	if path := <-staging.bundles; !strings.HasPrefix(path, staging.dir+"/") {
+		t.Fatalf("the bundle arrived at %s", path)
+	}
+	// Past the budget: the lease ends.
+	for offset := int64(0); offset < 80<<10; offset += 16 << 10 {
+		_ = b.conn.Send(&builderproto.Append{Ref: start.Ref, Kind: builderproto.AppendSessions, Name: "a.jsonl", Offset: offset, Size: 1 << 20}, make([]byte, 16<<10))
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, builderproto.ErrBringBackFailed) {
+			t.Fatalf("past the budget = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the lease went past its budget")
+	}
+}
+
+func TestTooManyRefusedAppendsEndTheLease(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = time.Minute })
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	staging := &stagingBringBack{dir: t.TempDir(), bundles: make(chan string, 1), refuse: builderproto.ErrMirrorRefusedOften}
+	_, done := runOnFakeBuilder(t, h, b, staging, context.Background())
+	start := b.next(t).Message.(*builderproto.Start)
+	_ = b.conn.Send(&builderproto.Append{Ref: start.Ref, Kind: builderproto.AppendSessions, Name: "a.jsonl", Size: 1}, nil)
+	select {
+	case err := <-done:
+		if !errors.Is(err, builderproto.ErrBringBackFailed) {
+			t.Fatalf("too many refusals = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the lease went on")
 	}
 }

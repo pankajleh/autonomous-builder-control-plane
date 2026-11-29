@@ -20,6 +20,7 @@ import (
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/enginelane"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/runtimecatalog"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/serviceapi"
 )
 
 // No-builder reasons (§3.7).
@@ -30,6 +31,11 @@ const (
 	ReasonAllBusy        = "all_busy"
 	ReasonNotOwner       = "not_owner"
 	ReasonHeld           = "held"
+	// ReasonAccount and ReasonTask: the pool file limits dispatch to dispatch_accounts and dispatch_tasks, and names
+	// neither the run's delegated actor nor its product task (ReasonTask when it limits by tasks and the run has one,
+	// or limits by tasks only).
+	ReasonAccount = "account"
+	ReasonTask    = "task"
 )
 
 var instancePattern = regexp.MustCompile(`^i-([0-9a-f]{8}|[0-9a-f]{17})$`)
@@ -77,7 +83,15 @@ type Server struct {
 	leases   map[string]*lease
 	byRun    map[string]*lease
 	runs     map[*builderproto.Conn]bool
+	// preferred are the runs whose builder preference was logged; asked, when each run last asked and was told no
+	// builder slot is free now (none registered, all busy): what GET /v1/capacity's waiting_for_builder counts.
+	preferred map[string]bool
+	asked     map[string]time.Time
 }
+
+// AskedWithin is how recent a run's ask, answered no builder free, must be to count as waiting for a builder: a waiting
+// run asks every 250 ms, so one that stopped asking (it took a slot, or was refused for good) is soon not counted.
+const AskedWithin = 5 * time.Second
 
 type session struct {
 	hello      builderproto.Hello
@@ -90,6 +104,9 @@ type session struct {
 	lastMu     sync.Mutex
 	lastSeen   time.Time
 	registered time.Time
+	// leaseSend orders tellLeases' reads and sends, so the last count the builder gets is never older than the
+	// last change: a reserve's 1 can't overtake a later release's 0 on the way.
+	leaseSend sync.Mutex
 }
 
 func (b *session) touch() {
@@ -122,6 +139,64 @@ type lease struct {
 // every slot's run together never fills it.
 func maxOwed(slots int) int64 {
 	return int64(builderproto.DefaultMaxQueued / 2 / max(slots, 1))
+}
+
+// Capacity is the pool's numbers for GET /v1/capacity (PR 3): the builders registered, those draining, every
+// registered builder's slots whatever dispatch's limit (Slots), the leases held (Running) and the free slots of the
+// builders not draining (Free); OpenSlots, the slots of the builders not draining that any build may use (0 while
+// dispatch is off or limited by dispatch_tasks or dispatch_accounts); and the runs holding a lease.
+type Capacity struct {
+	Registered, Draining, Slots, Running, Free, OpenSlots int
+	Leased                                                map[string]bool
+	// Asking are the runs that asked within AskedWithin and were told no builder slot is free.
+	Asking map[string]bool
+}
+
+// Capacity answers the pool's numbers now.
+func (s *Server) Capacity() Capacity {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	open := s.cfg.Dispatch && len(s.cfg.Pool.File.DispatchTasks) == 0 && len(s.cfg.Pool.File.DispatchAccounts) == 0
+	out := Capacity{Leased: map[string]bool{}}
+	for _, b := range s.builders {
+		if b.lost {
+			continue
+		}
+		out.Registered++
+		out.Slots += b.hello.Slots
+		out.Running += len(b.used)
+		if b.draining {
+			out.Draining++
+			continue
+		}
+		out.Free += b.hello.Slots - len(b.used)
+		if open {
+			out.OpenSlots += b.hello.Slots
+		}
+	}
+	for run := range s.byRun {
+		out.Leased[run] = true
+	}
+	out.Asking = map[string]bool{}
+	for run, at := range s.asked {
+		if time.Since(at) <= AskedWithin {
+			out.Asking[run] = true
+		}
+	}
+	return out
+}
+
+// Dispatches reports whether a run of this lane, delegated actor and product task could take a builder slot: dispatch
+// is on, its lane is pooled, and dispatch_tasks or dispatch_accounts names it, or neither names anything.
+func (s *Server) Dispatches(lane, account, task string) bool {
+	if !s.cfg.Dispatch {
+		return false
+	}
+	pooled := false
+	for _, pooledLane := range s.cfg.Pool.File.Lanes {
+		pooled = pooled || pooledLane == lane
+	}
+	return pooled && s.cfg.Pool.File.dispatchRefused(account, task) == ""
 }
 
 // BuilderInfo is one registered builder, for tests and the capacity read (PR 3).
@@ -160,7 +235,8 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("serve's own facts: %w", err)
 	}
-	s := &Server{cfg: cfg, generation: generation, facts: facts, builders: map[string]*session{}, leases: map[string]*lease{}, byRun: map[string]*lease{}, runs: map[*builderproto.Conn]bool{}}
+	s := &Server{cfg: cfg, generation: generation, facts: facts, builders: map[string]*session{}, leases: map[string]*lease{}, byRun: map[string]*lease{}, runs: map[*builderproto.Conn]bool{},
+		preferred: map[string]bool{}, asked: map[string]time.Time{}}
 	s.ctx, s.cancel = context.WithCancel(ctx)
 	if cfg.Dispatch {
 		if s.socket, err = listenSocket(cfg.Root); err != nil {
@@ -178,8 +254,9 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	if stale > 0 {
 		fmt.Fprintf(cfg.Log, "abcp builder pool stale_leases=%d kept in %s (generation %d fences them)\n", stale, filepath.Join(FolderName, previousLeasesName), generation-1)
 	}
-	fmt.Fprintf(cfg.Log, "abcp builder pool ready=true listen=%s key_sha256=%s max_builders=%d dispatch=%t generation=%d\n",
-		s.listener.Addr(), cfg.Pool.KeySHA256, cfg.Pool.File.MaxBuilders, cfg.Dispatch, generation)
+	fmt.Fprintf(cfg.Log, "abcp builder pool ready=true listen=%s key_sha256=%s max_builders=%d dispatch=%t dispatch_accounts=%d dispatch_tasks=%d prefer_builder=%t generation=%d\n",
+		s.listener.Addr(), cfg.Pool.KeySHA256, cfg.Pool.File.MaxBuilders, cfg.Dispatch, len(cfg.Pool.File.DispatchAccounts), len(cfg.Pool.File.DispatchTasks),
+		cfg.Dispatch && cfg.Pool.File.PreferBuilder, generation)
 	s.wg.Add(2)
 	go s.acceptBuilders()
 	go s.refreshFacts()
@@ -382,7 +459,10 @@ func (s *Server) serveBuilder(raw net.Conn) {
 		HeartbeatSeconds: int(s.cfg.Timing.Heartbeat / time.Second), LostAfterSeconds: int(s.cfg.Timing.LostAfter / time.Second),
 		MaxHeaderBytes: builderproto.MaxHeaderBytes, MaxBodyBytes: builderproto.MaxBodyBytes, WindowBytes: builderproto.WindowBytes,
 	}, nil)
+	s.tellLeases(b)
 	s.logf("abcp builder registered instance=%s slots=%d session=%s", hello.InstanceID, hello.Slots, b.id[:8])
+	// A builder that starts again after a notice of termination says so in its hello.
+	s.startDraining(b, hello.Draining)
 	builderproto.Settle(raw)
 	s.runSession(b)
 }
@@ -563,7 +643,7 @@ func (s *Server) runSession(b *session) {
 				return
 			case <-ticker.C:
 				if b.silentFor() > s.cfg.Timing.LostAfter {
-					s.lose(b, "heartbeat")
+					s.lose(b, lostHeartbeat)
 					return
 				}
 			}
@@ -572,15 +652,14 @@ func (s *Server) runSession(b *session) {
 	for {
 		frame, err := b.conn.Receive()
 		if err != nil {
-			s.lose(b, "connection")
+			s.lose(b, lostConnection)
 			return
 		}
 		b.touch()
 		switch message := frame.Message.(type) {
 		case *builderproto.Heartbeat:
-			s.mu.Lock()
-			b.draining = message.Draining
-			s.mu.Unlock()
+			// A builder that drains drains until it goes: its heartbeats can say so, never undo it.
+			s.startDraining(b, message.Draining)
 			_ = b.conn.Send(&builderproto.HeartbeatAck{Seq: message.Seq}, nil)
 		case *builderproto.Notice:
 			// PR 4 drains the builder and moves its dispatches; PR 2 records it. Only the three kinds are logged, quoted,
@@ -588,26 +667,51 @@ func (s *Server) runSession(b *session) {
 			switch message.Kind {
 			case "spot_interruption", "rebalance", "terminating":
 				s.logf("abcp builder notice instance=%s kind=%q action_at=%q", b.hello.InstanceID, message.Kind, bounded(message.ActionAt, 64))
+				// The machine is going: serve leases it nothing more from now, not from its next heartbeat.
+				s.startDraining(b, message.Kind != "rebalance")
 			default:
 				s.logf("abcp builder notice instance=%s refused: an unknown kind", b.hello.InstanceID)
 			}
 		case *builderproto.Bye:
-			s.lose(b, "connection")
+			s.lose(b, lostBye)
 			return
 		case *builderproto.Credit, *builderproto.Prepared, *builderproto.Started, *builderproto.Output, *builderproto.Exit,
-			*builderproto.Failed, *builderproto.Released, *builderproto.Stale:
+			*builderproto.Failed, *builderproto.Released, *builderproto.Stale,
+			*builderproto.Fetch, *builderproto.Data, *builderproto.End, *builderproto.Append:
+			// What the builder brings back (PR 3) is relayed like its output: the run holds each stream to its credit, and
+			// a run that stops reading overflows only its own connection's queue.
 			s.fromBuilder(b, frame)
 		default:
 			s.logf("abcp builder closed instance=%s reason=protocol detail=%q", b.hello.InstanceID, "a "+builderproto.TypeOf(frame.Message)+" frame from a builder")
 			b.conn.Close()
-			s.lose(b, "connection")
+			s.lose(b, lostConnection)
 			return
 		}
 	}
 }
 
+// startDraining makes the builder draining when draining says so, and logs it once.
+func (s *Server) startDraining(b *session, draining bool) {
+	s.mu.Lock()
+	started := draining && !b.draining
+	b.draining = b.draining || draining
+	s.mu.Unlock()
+	if started {
+		// Once, when the builder starts draining (its notice, its heartbeat or its hello): never at every heartbeat.
+		s.logf("abcp builder draining instance=%s", b.hello.InstanceID)
+	}
+}
+
+// Why a builder is lost, as serve's log says it: no frame within its lost-after time, its connection closed or broke the
+// protocol, or it said bye (a clean stop: it drained, or was stopped).
+const (
+	lostHeartbeat  = "heartbeat"
+	lostConnection = "connection"
+	lostBye        = "bye"
+)
+
 // lose declares a builder lost: its dispatches get lost, and (PR 2) their leases are freed at once, since their runs
-// fail.
+// fail. The log names why; a run's lost frame keeps the protocol's reasons, so a bye reaches it as connection.
 func (s *Server) lose(b *session, reason string) {
 	s.mu.Lock()
 	if b.lost {
@@ -615,6 +719,7 @@ func (s *Server) lose(b *session, reason string) {
 		return
 	}
 	b.lost = true
+	draining := b.draining
 	if s.builders[b.hello.InstanceID] == b {
 		delete(s.builders, b.hello.InstanceID)
 	}
@@ -635,10 +740,14 @@ func (s *Server) lose(b *session, reason string) {
 		run := l.run
 		s.mu.Unlock()
 		if run != nil {
-			_ = run.Send(&builderproto.Lost{Ref: l.ref, Reason: reason}, nil)
+			wire := reason
+			if wire == lostBye {
+				wire = lostConnection
+			}
+			_ = run.Send(&builderproto.Lost{Ref: l.ref, Reason: wire}, nil)
 		}
 	}
-	s.logf("abcp builder lost instance=%s after=%s dispatches=%d", b.hello.InstanceID, b.silentFor().Round(time.Second), len(lost))
+	s.logf("abcp builder lost instance=%s reason=%s after=%s dispatches=%d draining=%t", b.hello.InstanceID, reason, b.silentFor().Round(time.Second), len(lost), draining)
 }
 
 // fromBuilder relays a builder's dispatch frame to its run, only when its dispatch and epoch are a current lease's on
@@ -692,6 +801,7 @@ func (s *Server) free(l *lease) {
 		delete(l.builder.used, l.record.Slot)
 	}
 	s.mu.Unlock()
+	s.tellLeases(l.builder)
 	if err := removeLease(s.cfg.Root, l.record.RunID); err != nil {
 		s.logf("abcp builder pool lease not removed run=%s: %v", l.record.RunID, err)
 	}
@@ -734,7 +844,9 @@ func (s *Server) serveRun(raw net.Conn) {
 	_ = raw.SetReadDeadline(time.Time{})
 	reserve, ok := frame.Message.(*builderproto.Reserve)
 	if !ok || runtimecatalog.ValidateIdentifier(reserve.RunID) != nil || !builderproto.ValidDigest(reserve.OwnerLeaseID) ||
-		!enginelane.ValidName(reserve.Lane) || !builderproto.ValidDigest(reserve.RepositoryIdentityDigest) {
+		!enginelane.ValidName(reserve.Lane) || !builderproto.ValidDigest(reserve.RepositoryIdentityDigest) ||
+		reserve.Account != "" && serviceapi.ValidatePrincipalID(reserve.Account) != nil ||
+		reserve.ProductTaskID != "" && serviceapi.ValidatePrincipalID(reserve.ProductTaskID) != nil {
 		raw.Close()
 		return
 	}
@@ -749,19 +861,70 @@ func (s *Server) serveRun(raw net.Conn) {
 		conn.Close()
 	}()
 	reason, l := s.reserve(reserve, pid, conn)
+	s.noteAsked(reserve.RunID, l == nil && (reason == ReasonAllBusy || reason == ReasonNoneRegistered))
 	if l == nil {
 		free := s.freeSlots()
-		s.logf("abcp builder pool no_builder run=%s reason=%s free=%d", reserve.RunID, reason, free)
+		// A run waiting for a slot asks every 250 ms while every builder is busy or none is registered: those answers are
+		// not logged, or the log would hold four lines a second for each waiting run; a run preferring a builder is told
+		// so once.
+		if reason != ReasonAllBusy && reason != ReasonNoneRegistered {
+			s.logf("abcp builder pool no_builder run=%s reason=%s free=%d", reserve.RunID, reason, free)
+		} else if reserve.Prefer && s.firstPreference(reserve.RunID) {
+			s.logf("abcp builder pool builder preferred: none free, local run=%s reason=%s", reserve.RunID, reason)
+		}
 		conn.CloseAfter(&builderproto.NoBuilder{Reason: reason, Free: free}, 5*time.Second)
 		return
 	}
 	s.mu.Lock()
 	facts := l.builder.hello.Wall
 	abcp := l.builder.hello.AbcpSHA256
+	slots := l.builder.hello.Slots
 	s.mu.Unlock()
-	_ = conn.Send(&builderproto.Reserved{Ref: l.ref, InstanceID: l.record.InstanceID, Slot: l.record.Slot, AbcpSHA256: abcp, Wall: facts}, nil)
+	_ = conn.Send(&builderproto.Reserved{Ref: l.ref, InstanceID: l.record.InstanceID, Slot: l.record.Slot, AbcpSHA256: abcp, Wall: facts,
+		LeaseWindowBytes: maxOwed(slots), BringBackBudgetBytes: s.bringBackBudget()}, nil)
 	s.logf("abcp builder pool reserved run=%s instance=%s slot=%d epoch=%d", l.record.RunID, l.record.InstanceID, l.record.Slot, l.ref.Epoch)
+	if reserve.Prefer && s.firstPreference(reserve.RunID) {
+		s.logf("abcp builder pool builder preferred: reserved run=%s instance=%s", l.record.RunID, l.record.InstanceID)
+	}
 	s.relayFromRun(l, conn)
+}
+
+// noteAsked records that a run asked now and was told no builder slot is free, or forgets it (it was reserved one, or
+// refused for good: its lane, its task or actor, not its owner, a lease held).
+func (s *Server) noteAsked(runID string, waiting bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !waiting {
+		delete(s.asked, runID)
+		return
+	}
+	if len(s.asked) >= maxPreferences {
+		for run, at := range s.asked {
+			if time.Since(at) > AskedWithin {
+				delete(s.asked, run)
+			}
+		}
+	}
+	if len(s.asked) < maxPreferences {
+		s.asked[runID] = time.Now()
+	}
+}
+
+// maxPreferences bounds the runs whose builder preference was logged.
+const maxPreferences = 4096
+
+// firstPreference reports whether a run preferring a builder is seen for the first time: its choice is logged once.
+func (s *Server) firstPreference(runID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.preferred[runID] {
+		return false
+	}
+	if len(s.preferred) >= maxPreferences {
+		s.preferred = map[string]bool{}
+	}
+	s.preferred[runID] = true
+	return true
 }
 
 func (s *Server) freeSlots() int {
@@ -788,6 +951,9 @@ func (s *Server) reserve(request *builderproto.Reserve, pid int, conn *builderpr
 	}
 	if !pooled {
 		return ReasonLane, nil
+	}
+	if reason := s.cfg.Pool.File.dispatchRefused(request.Account, request.ProductTaskID); reason != "" {
+		return reason, nil
 	}
 	if err := s.cfg.OwnerCheck(request.RunID, request.OwnerLeaseID, pid); err != nil {
 		return ReasonNotOwner, nil
@@ -843,10 +1009,31 @@ func (s *Server) reserve(request *builderproto.Reserve, pid int, conn *builderpr
 	}
 	s.leases[ref.DispatchID] = l
 	s.mu.Unlock()
+	s.tellLeases(best)
 	return "", l
 }
 
-var fromRun = map[string]bool{"dispatch": true, "data": true, "end": true, "credit": true, "start": true, "cancel": true, "release": true, "stale": true}
+// bringBackBudget is what one dispatch may bring back, the pool file's or the default.
+func (s *Server) bringBackBudget() int64 {
+	if budget := s.cfg.Pool.File.BringBackBudgetBytes; budget > 0 {
+		return budget
+	}
+	return builderproto.DefaultBringBackBudgetBytes
+}
+
+// tellLeases tells a builder how many of its slots serve holds leases on: it counts a reserved slot as a dispatch in
+// its state file at once, so scale-in never takes a builder about to get a build.
+func (s *Server) tellLeases(b *session) {
+	b.leaseSend.Lock()
+	defer b.leaseSend.Unlock()
+	s.mu.Lock()
+	count := len(b.used)
+	s.mu.Unlock()
+	_ = b.conn.Send(&builderproto.Leases{Count: count}, nil)
+}
+
+var fromRun = map[string]bool{"dispatch": true, "data": true, "end": true, "credit": true, "start": true, "cancel": true, "release": true, "stale": true,
+	"fetched": true, "move_ref": true, "attempt": true}
 
 // relayFromRun relays the run's dispatch frames to its builder, only for the run's current lease; a frame for another
 // dispatch or epoch is answered stale and dropped. A run whose socket closes has its command cancelled and its slot
@@ -913,6 +1100,19 @@ func (s *Server) relayFromRun(l *lease, conn *builderproto.Conn) {
 			l.declared = declared
 			s.mu.Unlock()
 			s.setState(l, leaseDispatched)
+		case *builderproto.Attempt:
+			// R3's fresh attempt declares its own files' streams beside the dispatch's.
+			s.mu.Lock()
+			dispatched := l.record.State == leaseDispatched
+			for _, file := range message.Files {
+				if l.declared != nil {
+					l.declared[builderproto.FileStream(file.ID)] = true
+				}
+			}
+			s.mu.Unlock()
+			if !dispatched {
+				return
+			}
 		case *builderproto.Release:
 			s.mu.Lock()
 			undispatched := l.record.State == leaseReserved

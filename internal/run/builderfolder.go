@@ -103,3 +103,22 @@ func MakeBuilderFolder(ctx context.Context, spec BuilderFolderSpec, bundle strin
 	}
 	return nil
 }
+
+// MarkBuilderBroughtBack records, in the run's repository in folder on a builder, the last commit of its branch that
+// abcp run applied on df-live-1, so the rewrite guard there refuses dropping it, as on df-live-1 (builder pool PR 3).
+func MarkBuilderBroughtBack(folder, runBranch, sha string) {
+	if !fullCommitSHA.MatchString(sha) {
+		return
+	}
+	w := &walledRun{folder: folder, repository: filepath.Join(folder, "repo"), branch: runBranch}
+	w.markBroughtBack(sha)
+}
+
+// PointBuilderReviewBase points the review base of the run's repository in folder at sha, as abcp run moved its own on
+// df-live-1 (move_ref): the loose reference file is written without following a link and without running Git there.
+func PointBuilderReviewBase(folder, name, sha string) error {
+	return pointRunBranch(folder, name, sha)
+}
+
+// RealFolder reports whether path is a real folder: no link in its path.
+func RealFolder(path string) error { return realDirectory(path) }

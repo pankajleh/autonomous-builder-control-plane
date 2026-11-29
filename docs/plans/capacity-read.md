@@ -35,7 +35,7 @@ while a product repository's slot folder has not been found yet (below).
 |---|---|
 | `at` | when the counts were taken (UTC, to the second); an answer is kept for at most 5 seconds |
 | `slots.local` | every run slot of this host: `abcp serve --parallel-runs` for each product repository the profiles build in |
-| `slots.builders` | always 0: there are no builder hosts yet |
+| `slots.builders` | the slots of the registered builders not draining that ANY build may use; 0 without the builder pool, and while its dispatch is off or limited (`dispatch_tasks` or `dispatch_accounts` names anything), so a build's estimate never counts a builder slot it could not take (builder pool PR 3, below) |
 | `running` | run slots held now; `slots.local - running` slots are free |
 | `waiting_for_slot` | live runs without a slot that take one next |
 | `queued_for_cause` | admissions queued for a passing cause, not launched yet |
@@ -51,6 +51,29 @@ repository's entry, and df-capacity reads that entry, not the totals.
 **The key** is the repository's identity digest: the SHA-256 of the profile's `repository_identity`
 (`runtimecatalog.RepositoryIdentityDigest`), the same `repository_identity_digest` a run's registration records and
 `GET /v1/runs` already answers. Never a path.
+
+**With the builder pool (PR 3, `docs/plans/builder-pool-protocol.md` §12),** and only then, the answer has three more
+fields, and each repository one; without the pool it is exactly as above:
+
+```json
+{"slots":{"local":8,"builders":0}, "waiting_for_builder":1, "oldest_builder_wait_seconds":360,
+ "builders":{"registered":3,"draining":1,"slots":6,"running":1,"free":3},
+ "repositories":[{"key":"...", "waiting_for_builder":1}]}
+```
+
+| Field | What it is |
+|---|---|
+| `waiting_for_builder` | the new builds (`RUN_CREATED`) waiting for a slot that a builder could take now: the pool's dispatch is on, the run's lane is one of its `lanes`, and its product task is in `dispatch_tasks` or its delegated actor in `dispatch_accounts`, or neither names anything. Stream B's scaling signal. A resumed build, or a local fresh attempt, waits for a local slot only and is not counted |
+| `oldest_builder_wait_seconds` | age of the oldest of those; 0 when none |
+| `builders.registered`, `builders.draining` | the builders connected, and those of them draining (a notice of termination, or serve's drain) |
+| `builders.slots` | every registered builder's slots, whatever dispatch's limit: what Stream B's metrics read |
+| `builders.running` | the builder slots held by runs; never added to `running`, which stays this host's slots |
+| `builders.free` | the free slots of the builders not draining |
+| `repositories[].waiting_for_builder` | the repository's share of `waiting_for_builder` |
+
+A run holding a builder slot is never `waiting_for_slot`. During the QA-only phase (`dispatch_tasks` names QA's task)
+`slots.builders` is 0 and `builders.slots` is every builder's; once dispatch is open, `slots.builders` is the slots of
+the builders not draining.
 
 A repository's `slots` and `running` add up to the totals'. Its other counts are at most the totals': the totals also
 count what belongs to no repository of the profiles, a run registered for another repository, a queue entry whose

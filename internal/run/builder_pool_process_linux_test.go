@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/activity"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/authority"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/builder"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderpool"
@@ -102,7 +103,8 @@ func canaryScript(f *runctl.DispatchFixture, extra []string) string {
 	}
 	blocked = append(blocked, extra...)
 	var checks strings.Builder
-	checks.WriteString("case \"$PWD\" in */run-sleep-*/repo) echo ready; exec sleep 60 ;; esac\n")
+	checks.WriteString("commits() {" + committingEngine + "}\n")
+	checks.WriteString("case \"$PWD\" in */run-sleep-*/repo) echo ready; exec sleep 60 ;; */run-commits-*/repo) commits \"$@\"; exit $? ;; esac\n")
 	for _, entry := range blocked {
 		label, path, _ := strings.Cut(entry, " ")
 		fmt.Fprintf(&checks, "if [ -e %q ] || [ -L %q ]; then echo 'OPEN %s'; else echo 'BLOCKED %s'; fi\n", path, path, label, label)
@@ -258,9 +260,11 @@ func TestARealBuilderProcessRunsTheEngineInItsWallAsALocalWallDoes(t *testing.T)
 	}
 	result, err := runner.Run(context.Background())
 	release()
-	if err != nil || result.State != domain.StateFailed || lastTransition(t, remote.Events(t)).Payload["reason"] != runctl.ReasonBuilderBringBackUnavailable {
+	// The canary engine commits nothing: brought back, the run goes on to acceptance here, which finds no commit, as
+	// the local run's does.
+	if result.State != domain.StateFailed || !strings.Contains(result.FailureReason, "did not advance") || result.Ralphex.Outcome != "succeeded" {
 		stderr, _ := os.ReadFile(result.Ralphex.StderrRef.URI)
-		t.Fatalf("remote run = %s %v\n%s\nserve:\n%s\nbuilder:\n%s", result.State, err, stderr, serveLog, process.log)
+		t.Fatalf("remote run = %s %q %v\n%s\nserve:\n%s\nbuilder:\n%s", result.State, result.FailureReason, err, stderr, serveLog, process.log)
 	}
 	remoteReport := reportOf(t, result)
 	// The local run's engine commits nothing, so its acceptance fails; its report is what is compared.
@@ -276,6 +280,57 @@ func TestARealBuilderProcessRunsTheEngineInItsWallAsALocalWallDoes(t *testing.T)
 		if strings.HasPrefix(line, "OPEN ") {
 			t.Errorf("the builder's wall shows what it must not: %s", line)
 		}
+	}
+	waitFor(t, func() bool {
+		entries, _ := os.ReadDir(bBuilds)
+		return len(entries) == 1
+	}, func() string { return process.log.String() })
+
+	// A build that commits on the builder: its branch comes back fast-forward into the product repository as it moves
+	// and at its end, its progress file grows here by appends with one identity, its session log appears in the
+	// meter's folder, and its worktree report is written here and read by the collector; the run is accepted here.
+	commits := base.Another(t, "run-commits-1", "", shared)
+	folder := commits.Wall.RunFolder(commits.RunID())
+	progress := filepath.Join(folder, "repo", ".ralphex", "progress", "progress-plan.txt")
+	release = runctl.HoldRunSlots(t, commits.Repository())
+	runner = commits.Runner(t)
+	runner.SetBuilderDispatch(client)
+	committed := make(chan runctl.Result, 1)
+	go func() {
+		result, _ := runner.Run(context.Background())
+		committed <- result
+	}()
+	var identity uint64
+	waitFor(t, func() bool {
+		identity = fileInode(progress)
+		out, _ := exec.Command("git", "-C", commits.Repository(), "log", "--format=%s", "refs/heads/abcp/run-fixture").Output()
+		return identity != 0 && strings.Contains(string(out), "build: one")
+	}, func() string { return serveLog.String() + "\nbuilder:\n" + process.log.String() })
+	result = <-committed
+	release()
+	if !result.Accepted() {
+		stderr, _ := os.ReadFile(result.Ralphex.StderrRef.URI)
+		t.Fatalf("a committing run on the builder = %s %q\n%s\nbuilder:\n%s", result.State, result.FailureReason, stderr, process.log)
+	}
+	head := runGitOut(t, commits.Repository(), "rev-parse", "refs/heads/abcp/run-fixture")
+	if log := runGitOut(t, commits.Repository(), "log", "--format=%s", "-2", head); log != "build: two\nbuild: one" {
+		t.Fatalf("the product repository's branch: %q", log)
+	}
+	if data, _ := os.ReadFile(progress); string(data) != "# Ralphex progress plan.md\nstarted\ntask 1 done\ntask 2 done\n" || fileInode(progress) != identity {
+		t.Fatalf("the mirrored progress = %q (identity kept: %t)", data, fileInode(progress) == identity)
+	}
+	if data, _ := os.ReadFile(filepath.Join(commits.LaneHome, "sessions", "runs", commits.RunID(), "2026", "11", "29", "rollout-1.jsonl")); string(data) != "{\"turn\":1}\n" {
+		t.Fatalf("the mirrored session log = %q", data)
+	}
+	worktree := filepath.Join(folder, "repo", ".ralphex", "worktrees", "abcp", "run-fixture")
+	scope := activity.Scope{RunID: commits.RunID(), Repository: commits.Repository(), RunFolder: folder, RunRepository: filepath.Join(folder, "repo"),
+		Branch: "abcp/run-fixture", OnBuilder: true}
+	if path, err := activity.WorktreePath(context.Background(), scope); err != nil || path != worktree {
+		data, _ := os.ReadFile(filepath.Join(folder, builderproto.WorktreeFileName))
+		t.Fatalf("the collector reads the builder's worktree as %q %v\n%s", path, err, data)
+	}
+	if info, err := os.Stat(filepath.Join(folder, builderproto.WorktreeFileName)); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("the worktree report: %v", err)
 	}
 	waitFor(t, func() bool {
 		entries, _ := os.ReadDir(bBuilds)

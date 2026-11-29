@@ -330,6 +330,8 @@ type Runner struct {
 	// builders lets a dispatchable run take a builder slot when no local one is free (SetBuilderDispatch, builder pool
 	// PR 2); nil keeps every run local.
 	builders builderproto.Dispatcher
+	// preferBuilder asks for a builder slot before a local one (SetBuilderPreferred).
+	preferBuilder bool
 }
 
 // New constructs an EP-002 runner from validated authority and explicit
@@ -527,12 +529,32 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 	// local slot when one is free, else a builder lease. Every later attempt, and every other run, is local.
 	var builderLease builderproto.Lease
 	var builderSignIn *builderproto.SignInSpec
+	var remote *remoteBringBack
+	var builderReleaseErr error
 	firstLease := true
-	defer func() {
+	// releaseBuilder gives the builder its slot back once the run's outcome needs it no more: its folder goes there.
+	releaseBuilder := func() {
 		if builderLease != nil {
-			runErr = errors.Join(runErr, builderLease.Release(context.WithoutCancel(ctx)))
+			builderReleaseErr = errors.Join(builderReleaseErr, builderLease.Release(context.WithoutCancel(ctx)))
+			builderLease = nil
 		}
+	}
+	defer func() {
+		releaseBuilder()
+		runErr = errors.Join(runErr, builderReleaseErr)
 	}()
+	// slotAgain waits for a slot once more, local or another builder, as the first lease waited: a builder that refused
+	// the dispatch as draining or busy (Stream B's review of PR 3).
+	var dispatchParallel int
+	var dispatchCandidate BuilderCandidate
+	slotAgain := func() error {
+		acquired, lease, err := r.acquireSlotOrBuilder(ctx, dispatchParallel, dispatchCandidate)
+		if err != nil {
+			return fmt.Errorf("acquire run slot: %w", err)
+		}
+		slots, builderLease = acquired, lease
+		return nil
+	}
 	acquireLease := func() error {
 		var err error
 		if openModel, openModelUnavailable, err = r.beginOpenModel(ctx); err != nil {
@@ -547,13 +569,16 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 		}
 		dispatch := firstLease && r.builders != nil && openModel == nil && openModelUnavailable == nil
 		firstLease = false
+		var candidate BuilderCandidate
 		if dispatch {
-			signIn, notDispatchable := r.dispatchable()
-			dispatch, builderSignIn = notDispatchable == nil, signIn
+			var notDispatchable error
+			candidate, notDispatchable = r.dispatchable()
+			dispatch, builderSignIn = notDispatchable == nil, candidate.SignIn
 		}
 		var acquired *executionSlots
 		if dispatch {
-			acquired, builderLease, err = r.acquireSlotOrBuilder(ctx, parallel)
+			dispatchParallel, dispatchCandidate = parallel, candidate
+			acquired, builderLease, err = r.acquireSlotOrBuilder(ctx, parallel, candidate)
 		} else {
 			acquired, err = acquireExecutionSlots(ctx, r.governed.Repository().Path, parallel, !r.governed.Worktree().Enabled)
 		}
@@ -732,8 +757,11 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 		if attempt > firstOfRun {
 			startFrom = domain.StateRetrying
 			// The run slot, the open-model engine's build slot and (for an unwalled run) the repository execution lease
-			// are taken again, as for the first attempt; a walled run needs no lease past its setup.
-			if err := acquireLease(); err != nil {
+			// are taken again, as for the first attempt; a walled run needs no lease past its setup. A remote run keeps
+			// its builder slot: its fresh attempt goes through the same dispatch (builder pool PR 3).
+			if builderLease != nil {
+				// Nothing to take again.
+			} else if err := acquireLease(); err != nil {
 				return r.fail(ctx, result, startFrom, "ralphex-adapter", err, nil)
 			}
 			if walled != nil && repositoryLease != nil {
@@ -872,21 +900,55 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 			environment = lane.Environment(environment)
 			startEvidence["engine_lane"], startEvidence["engine_lane_sha256"], startEvidence["engine_lane_keys"] = lane.Name, lane.SHA256, lane.Keys()
 		}
-		commandArgv, commandCwd := argv, r.governed.Repository().Path
-		if walled != nil && builderLease != nil {
-			// The builder makes the run's folder from the dispatch and builds and checks its own wall; the run's branch starts
-			// in the product repository as for a local build. Only the engine's command runs there.
-			environment = walled.environment(environment)
+		// The first dispatch: the builder makes the run's folder from it and builds and checks its own wall. A builder that
+		// refuses it as draining or busy gives its slot back, and the run waits for another, local or another builder.
+		var prepared builderproto.Prepared
+		dispatched := false
+		for walled != nil && builderLease != nil && remote == nil {
 			spec, streams, err := walled.dispatchSpec(ctx, r.governed, configDir, engine, builderSignIn)
 			if err != nil {
 				return r.fail(ctx, result, startFrom, "build-wall", err, nil)
 			}
-			prepared, err := builderLease.Prepare(ctx, spec, streams)
-			if err != nil {
+			if prepared, err = builderLease.Prepare(ctx, spec, streams); err == nil {
+				dispatched = true
+				break
+			}
+			if !errors.Is(err, builderproto.ErrBuilderBusy) || ctx.Err() != nil {
 				return r.failOnBuilder(ctx, result, startFrom, err, nil)
 			}
-			if err := walled.startBranch(ctx); err != nil {
-				return r.fail(ctx, result, startFrom, "build-wall", err, nil)
+			releaseBuilder()
+			if err := slotAgain(); err != nil {
+				if ctx.Err() != nil {
+					return r.cancel(ctx, result, startFrom, "ralphex-adapter", err, nil)
+				}
+				return r.fail(ctx, result, startFrom, "ralphex-adapter", err, nil)
+			}
+		}
+		commandArgv, commandCwd := argv, r.governed.Repository().Path
+		if walled != nil && builderLease != nil {
+			// Only the engine's command runs there; the run's branch starts in the product repository as for a local build.
+			environment = walled.environment(environment)
+			if dispatched {
+				if err := walled.startBranch(ctx); err != nil {
+					return r.fail(ctx, result, startFrom, "build-wall", err, nil)
+				}
+				// The builder's fetch-back bundles build on the start commit, as its folder does.
+				if walled.fetched != walled.startSHA {
+					return r.fail(ctx, result, startFrom, "build-wall", fmt.Errorf("%w: the run's branch in the product repository is not at its start commit", ErrBuildWallUnavailable), nil)
+				}
+				remote = newRemoteBringBack(walled)
+				builderLease.SetBringBack(remote)
+			} else {
+				// R3's fresh attempt on the builder: the worktree's removal and the attempt's own files through the same
+				// dispatch, then a second start.
+				spec, streams, err := walled.dispatchSpec(ctx, r.governed, configDir, engine, builderSignIn)
+				if err != nil {
+					return r.fail(ctx, result, startFrom, "build-wall", err, nil)
+				}
+				attemptSpec, attemptStreams := attemptOf(spec, streams, attempt)
+				if prepared, err = builderLease.Attempt(ctx, attemptSpec, attemptStreams); err != nil {
+					return r.failOnBuilder(ctx, result, startFrom, err, nil)
+				}
 			}
 			startEvidence["isolation"] = remoteIsolation(builderLease, prepared, walled.evidence)
 			commandCwd = walled.repository
@@ -986,14 +1048,12 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 			cleanupExecutionPlan = nil
 		}
 		// The branch is brought back once more after Ralphex exits, before acceptance reads it in the product repository.
-		// A remote run brings nothing back in PR 2: its builder gives its slot back now.
+		// A remote run's builder brought it back before its exit; what came back is checked here, and the builder keeps
+		// its slot until the run's outcome is known (a fresh attempt goes through the same dispatch).
 		var onBuilder *builderProcessV1
 		if builderLease != nil {
-			onBuilder = builderProcess(builderLease)
-			if releaseErr := builderLease.Release(context.WithoutCancel(ctx)); releaseErr != nil {
-				processErr = errors.Join(processErr, releaseErr)
-			}
-			builderLease = nil
+			processErr = errors.Join(processErr, remote.finally(builderLease.Head()))
+			onBuilder = builderProcess(builderLease, remote)
 		} else if walled != nil {
 			processErr = errors.Join(processErr, walled.bringBackFinally(context.WithoutCancel(ctx)))
 		}
@@ -1020,8 +1080,11 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 			}
 		}
 		result.Ralphex = process
-		if processErr != nil && onBuilder != nil {
+		if processErr != nil && onBuilder != nil && builderFailure(processErr) {
 			return r.failOnBuilder(ctx, result, domain.StateImplementing, processErr, processRefs(process))
+		}
+		if processErr != nil {
+			releaseBuilder()
 		}
 		if processErr != nil {
 			if _, api := APICancelProvenance(ctx); api {
@@ -1044,9 +1107,6 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 		}
 		result.RalphexMetadataRef = metadataRef
 		implementationRefs := append(processRefs(process), metadataRef)
-		if onBuilder != nil {
-			return r.stopRemote(ctx, result, process, implementationRefs)
-		}
 
 		_, apiCancelActive := APICancelProvenance(ctx)
 		if process.Outcome != supervisor.OutcomeSucceeded || apiCancelActive {
@@ -1057,12 +1117,14 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 			// R6: abcp run received SIGTERM (not an API cancellation) while the builder ran, and the run may be resumed:
 			// the attempt stops at RECOVERY_REQUIRED, for abcp serve to start it again, instead of CANCELLED. However
 			// Ralphex itself ended (the same SIGTERM may have reached it first), the run was interrupted.
-			interrupted := !apiCancelActive && r.resumableInterruption(ctx, invocation, walled != nil, planHandoff)
+			// A remote run is not resumed after an interruption yet (builder pool PR 4): it ends CANCELLED.
+			interrupted := !apiCancelActive && onBuilder == nil && r.resumableInterruption(ctx, invocation, walled != nil, planHandoff)
 			if interrupted {
 				terminal = domain.StateCancelled
 			}
 			if !interrupted && !apiCancelActive && process.Outcome != supervisor.OutcomeCanceled &&
 				isHumanDecisionFailure(process, nil) {
+				releaseBuilder()
 				return r.blockHumanDecision(ctx, result, process, nil, implementationRefs)
 			}
 			reason := fmt.Sprintf("Ralphex ended with outcome %s", process.Outcome)
@@ -1104,6 +1166,7 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 				r.freshAttemptUsed = true
 				continue
 			}
+			releaseBuilder()
 			if err := r.transition(ctx, domain.StateImplementing, terminal, "ralphex-adapter", payload, implementationRefs); err != nil {
 				return result, err
 			}
@@ -1144,6 +1207,8 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 			// BRANCH_ACCEPTED-equivalent authority require a derived exact-head C.
 			return result, nil
 		}
+		// A remote run gives its builder back before acceptance, which runs here as for a local run (PR 5 moves it).
+		releaseBuilder()
 		return r.acceptBranch(ctx, result, implementationRefs, r.ownValidationPassed(process))
 	}
 }

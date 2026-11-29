@@ -83,3 +83,31 @@ func TestAManifestIsReadOnceThroughNoLinkAndWithinItsLimit(t *testing.T) {
 		t.Fatal("a manifest past its limit was read")
 	}
 }
+
+// Stream B's review of PR 2: a Ralphex packed to another target than its path is one no dispatch finds on a builder.
+func TestAManifestThatPacksRalphexToAnotherTargetIsRefused(t *testing.T) {
+	data, _ := os.ReadFile(liveManifest)
+	var manifest map[string]any
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range manifest["files"].([]any) {
+		if entry := file.(map[string]any); entry["role"] == "ralphex" {
+			entry["target"] = "/opt/ralphex"
+		}
+	}
+	edited, _ := json.Marshal(manifest)
+	if _, err := ReadSyncManifest(copyManifest(t, edited, 0o644)); err == nil || !strings.Contains(err.Error(), "another target") {
+		t.Fatalf("Ralphex packed to another target: %v", err)
+	}
+	// The same target as its path, written out, reads.
+	for _, file := range manifest["files"].([]any) {
+		if entry := file.(map[string]any); entry["role"] == "ralphex" {
+			entry["target"] = entry["path"]
+		}
+	}
+	same, _ := json.Marshal(manifest)
+	if _, err := ReadSyncManifest(copyManifest(t, same, 0o644)); err != nil {
+		t.Fatalf("Ralphex packed to its own path: %v", err)
+	}
+}

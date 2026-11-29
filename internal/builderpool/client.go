@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -62,8 +64,16 @@ func (c *Client) Reserve(ctx context.Context, reserve builderproto.Reserve) (bui
 		raw.Close()
 		return nil, &builderproto.ErrNoBuilder{Reason: answer.Reason}
 	case *builderproto.Reserved:
-		l := &clientLease{client: c, reserved: *answer, ref: answer.Ref, conn: builderproto.NewConn(raw), window: builderproto.NewWindow(builderproto.WindowBytes),
-			events: make(chan builderproto.Message, 64)}
+		if answer.LeaseWindowBytes < builderproto.ChunkBytes {
+			raw.Close()
+			return nil, fmt.Errorf("%w: serve reserved a lease with a window of %d bytes", builderproto.ErrFrame, answer.LeaseWindowBytes)
+		}
+		// Every stream the run sends is held to its own window and, together, to what serve lets the lease owe.
+		l := &clientLease{client: c, reserved: *answer, ref: answer.Ref, conn: builderproto.NewConn(raw),
+			window: builderproto.NewLeaseWindow(builderproto.WindowBytes, answer.LeaseWindowBytes), events: make(chan builderproto.Message, 64),
+			applies: make(chan pendingFetch, 4)}
+		l.applyCtx, l.stopApplies = context.WithCancel(context.Background())
+		go l.apply()
 		go l.read()
 		return l, nil
 	default:
@@ -92,19 +102,52 @@ type clientLease struct {
 	events   chan builderproto.Message
 	prefix   []string
 
-	mu      sync.Mutex
-	command *commandState
-	lost    error
-	retired bool
-	output  [2]builderproto.StreamSummary
+	// What the builder brings back (PR 3): the fetch whose bundle is arriving, the fetches waiting to be applied (one
+	// at a time: the builder sends the next once the last is answered), and the folder the bundles arrive in.
+	applies      chan pendingFetch
+	applying     sync.WaitGroup
+	applyCtx     context.Context
+	stopApplies  context.CancelFunc
+	inbound      *pendingFetch
+	lastSeq      uint64
+	fetchDir     string
+	broughtBytes int64
+
+	mu        sync.Mutex
+	command   *commandState
+	lost      error
+	retired   bool
+	output    [2]builderproto.StreamSummary
+	bringBack builderproto.BringBack
+	head      string
+	refused   int
+}
+
+// pendingFetch is one fetch-back: its frame, and its bundle as it arrives.
+type pendingFetch struct {
+	fetch    builderproto.Fetch
+	path     string
+	file     *os.File
+	receiver *builderproto.Receiver
 }
 
 func (l *clientLease) Reserved() builderproto.Reserved { return l.reserved }
 
-// read takes every frame from serve: credit and output are acted on here, the rest go to the waiting call.
+// read takes every frame from serve: credit, output and what the builder brings back are acted on here, the rest go
+// to the waiting call.
 func (l *clientLease) read() {
 	defer close(l.events)
 	defer l.window.Close()
+	defer func() {
+		// The applier ends once the fetches queued are answered (refused stale: the lease no longer holds its epoch).
+		l.stopApplies()
+		if l.inbound != nil {
+			l.inbound.file.Close()
+			os.Remove(l.inbound.path)
+			l.inbound = nil
+		}
+		close(l.applies)
+	}()
 	for {
 		frame, err := l.conn.Receive()
 		if err != nil {
@@ -130,6 +173,12 @@ func (l *clientLease) read() {
 			}
 		case *builderproto.Output:
 			if err := l.takeOutput(message, frame.Body); err != nil {
+				l.setLost(err)
+				l.conn.Close()
+				return
+			}
+		case *builderproto.Fetch, *builderproto.Data, *builderproto.End, *builderproto.Append:
+			if err := l.takeBringBack(message, frame.Body); err != nil {
 				l.setLost(err)
 				l.conn.Close()
 				return
@@ -171,6 +220,212 @@ func (l *clientLease) lostErr() error {
 	return l.lost
 }
 
+// SetBringBack names what the run does with what the builder brings back.
+func (l *clientLease) SetBringBack(bringBack builderproto.BringBack) {
+	l.mu.Lock()
+	l.bringBack = bringBack
+	l.mu.Unlock()
+}
+
+// Head answers the run's branch on the builder at the last command's exit.
+func (l *clientLease) Head() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.head
+}
+
+// Refused answers how many appends the run refused to mirror.
+func (l *clientLease) Refused() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.refused
+}
+
+// current reports whether the lease still holds its epoch: not lost, not stale, not retired. A fetch is applied only
+// while it does, checked under the setup lease.
+func (l *clientLease) current() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.lost == nil && !l.retired
+}
+
+// takeBringBack takes a fetch, its bundle's chunks and end, and the appends of the progress files and session logs.
+// A frame out of its order (a fetch while one is in flight, a chunk of no fetch's bundle) breaks the protocol and ends
+// the lease; an append the run refuses to mirror is counted, and its credit given back as for any other.
+func (l *clientLease) takeBringBack(message builderproto.DispatchMessage, body []byte) error {
+	switch message := message.(type) {
+	case *builderproto.Fetch:
+		if message.Seq != l.lastSeq+1 || l.inbound != nil || !commitID(message.Head) || !commitID(message.Previous) || message.Bundle && message.Head == message.Previous {
+			return fmt.Errorf("%w: fetch %d out of its order or naming no commits", builderproto.ErrFrame, message.Seq)
+		}
+		l.lastSeq = message.Seq
+		pending := pendingFetch{fetch: *message}
+		if !message.Bundle {
+			l.queue(pending)
+			return nil
+		}
+		if l.fetchDir == "" {
+			dir, err := l.bundleDir()
+			if err != nil {
+				return err
+			}
+			l.fetchDir = dir
+		}
+		file, err := os.CreateTemp(l.fetchDir, "fetch-*.bundle")
+		if err != nil {
+			return err
+		}
+		pending.path, pending.file = file.Name(), file
+		pending.receiver = builderproto.NewReceiver(builderproto.FetchStream(message.Seq), builderproto.MaxFetchBundleBytes)
+		l.inbound = &pending
+	case *builderproto.Data:
+		if l.inbound == nil || message.Stream != l.inbound.receiver.Stream {
+			return fmt.Errorf("%w: data on %q, which no fetch carries", builderproto.ErrFrame, message.Stream)
+		}
+		if err := l.spend(len(body)); err != nil {
+			return err
+		}
+		if err := l.inbound.receiver.Take(message.Offset, body); err != nil {
+			return err
+		}
+		if _, err := l.inbound.file.Write(body); err != nil {
+			return err
+		}
+		return l.conn.Send(&builderproto.Credit{Ref: l.ref, Stream: message.Stream, Bytes: int64(len(body))}, nil)
+	case *builderproto.End:
+		if l.inbound == nil || message.Stream != l.inbound.receiver.Stream {
+			return fmt.Errorf("%w: the end of %q, which no fetch carries", builderproto.ErrFrame, message.Stream)
+		}
+		pending := *l.inbound
+		l.inbound = nil
+		err := errors.Join(pending.receiver.End(message.Bytes, message.SHA256), pending.file.Sync(), pending.file.Close())
+		if err != nil {
+			os.Remove(pending.path)
+			return fmt.Errorf("%w: %v", builderproto.ErrFrame, err)
+		}
+		pending.file = nil
+		l.queue(pending)
+	case *builderproto.Append:
+		// An append with no body is the builder's notice that the file is no longer one to append to (shorter, or a byte
+		// changed before its end): refused, and no credit is owed for it.
+		if len(body) > builderproto.ChunkBytes {
+			return fmt.Errorf("%w: an append of %d bytes", builderproto.ErrFrame, len(body))
+		}
+		if err := l.spend(len(body)); err != nil {
+			return err
+		}
+		l.mu.Lock()
+		bringBack := l.bringBack
+		l.mu.Unlock()
+		refused := bringBack == nil
+		if !refused {
+			err := bringBack.Append(*message, body)
+			if errors.Is(err, builderproto.ErrMirrorRefusedOften) {
+				return fmt.Errorf("%w: %v", builderproto.ErrBringBackFailed, err)
+			}
+			refused = err != nil
+		}
+		if refused {
+			l.mu.Lock()
+			l.refused++
+			l.mu.Unlock()
+		}
+		if len(body) > 0 {
+			return l.conn.Send(&builderproto.Credit{Ref: l.ref, Stream: builderproto.AppendStream(message.Kind, message.Name), Bytes: int64(len(body))}, nil)
+		}
+	}
+	return nil
+}
+
+// spend counts n bytes brought back against the dispatch's budget: past it the lease ends, and the run stops as its
+// bring-back failing.
+func (l *clientLease) spend(n int) error {
+	budget := l.reserved.BringBackBudgetBytes
+	if budget <= 0 {
+		budget = builderproto.DefaultBringBackBudgetBytes
+	}
+	l.broughtBytes += int64(n)
+	if l.broughtBytes > budget {
+		return fmt.Errorf("%w: the builder brought back more than the dispatch's budget of %d bytes", builderproto.ErrBringBackFailed, budget)
+	}
+	return nil
+}
+
+// bundleDir answers the folder the lease's bundles arrive in: the run's, on the product repository's filesystem, or a
+// private temporary folder for a lease that brings nothing back.
+func (l *clientLease) bundleDir() (string, error) {
+	l.mu.Lock()
+	bringBack := l.bringBack
+	l.mu.Unlock()
+	if bringBack != nil {
+		return bringBack.BundleDir()
+	}
+	return os.MkdirTemp("", "abcp-fetch-back-")
+}
+
+func (l *clientLease) queue(pending pendingFetch) {
+	l.applying.Add(1)
+	select {
+	case l.applies <- pending:
+	default:
+		// The builder sends a fetch only once the last is answered, so the queue never fills; one that would is refused.
+		l.applying.Done()
+		os.Remove(pending.path)
+		_ = l.conn.Send(&builderproto.Fetched{Ref: l.ref, Seq: pending.fetch.Seq, Head: pending.fetch.Previous, Refused: builderproto.RefusedUnavailable}, nil)
+	}
+}
+
+// apply applies each fetch in turn, apart from the reader, so a fetch waiting for the setup lease never holds a
+// heartbeat, the output or a credit, then answers fetched and, when the review base moved, move_ref.
+func (l *clientLease) apply() {
+	for pending := range l.applies {
+		l.mu.Lock()
+		bringBack := l.bringBack
+		l.mu.Unlock()
+		head, refused, move := pending.fetch.Previous, builderproto.RefusedUnavailable, (*builderproto.MoveRef)(nil)
+		if bringBack != nil && l.current() {
+			head, refused, move = bringBack.Fetch(l.applyCtx, pending.fetch, pending.path, l.current)
+		} else if !l.current() {
+			refused = builderproto.RefusedStale
+		}
+		if pending.path != "" {
+			os.Remove(pending.path)
+		}
+		_ = l.conn.Send(&builderproto.Fetched{Ref: l.ref, Seq: pending.fetch.Seq, Head: head, Refused: refused}, nil)
+		if move != nil {
+			move.Ref = l.ref
+			_ = l.conn.Send(move, nil)
+		}
+		l.applying.Done()
+	}
+}
+
+// waitApplied waits for the fetches being applied, or, once ctx has ended, CancelGrace at most before it ends them.
+func (l *clientLease) waitApplied(ctx context.Context) {
+	applied := make(chan struct{})
+	go func() {
+		l.applying.Wait()
+		close(applied)
+	}()
+	select {
+	case <-applied:
+		return
+	case <-ctx.Done():
+	}
+	timer := time.NewTimer(l.client.CancelGrace)
+	defer timer.Stop()
+	select {
+	case <-applied:
+	case <-timer.C:
+		l.stopApplies()
+		<-applied
+	}
+}
+
+func commitID(value string) bool {
+	return len(value) == 40 && strings.Trim(value, "0123456789abcdef") == ""
+}
+
 // takeOutput keeps a command's output in the same bounded buffer the supervisor keeps, and gives credit back.
 func (l *clientLease) takeOutput(message *builderproto.Output, body []byte) error {
 	l.mu.Lock()
@@ -207,7 +462,18 @@ func (l *clientLease) wait(ctx context.Context) (builderproto.Message, error) {
 
 func (l *clientLease) Prepare(ctx context.Context, dispatch builderproto.Dispatch, streams []builderproto.StreamSource) (builderproto.Prepared, error) {
 	dispatch.Ref, dispatch.Slot = l.ref, l.reserved.Slot
-	if err := l.conn.Send(&dispatch, nil); err != nil {
+	return l.prepare(ctx, &dispatch, streams)
+}
+
+// Attempt sends R3's fresh attempt and its files; the builder removes the run's worktree inside its wall, makes the
+// attempt's files, builds its wall again and answers prepared.
+func (l *clientLease) Attempt(ctx context.Context, attempt builderproto.Attempt, streams []builderproto.StreamSource) (builderproto.Prepared, error) {
+	attempt.Ref = l.ref
+	return l.prepare(ctx, &attempt, streams)
+}
+
+func (l *clientLease) prepare(ctx context.Context, message builderproto.Message, streams []builderproto.StreamSource) (builderproto.Prepared, error) {
+	if err := l.conn.Send(message, nil); err != nil {
 		return builderproto.Prepared{}, l.lostErr()
 	}
 	sending, stopSending := context.WithCancel(ctx)
@@ -248,6 +514,9 @@ func (l *clientLease) Prepare(ctx context.Context, dispatch builderproto.Dispatc
 				l.prefix = append([]string{}, message.ArgvPrefix...)
 				return *message, nil
 			case *builderproto.Failed:
+				if message.Stage == "prepare" && (message.Code == "draining" || message.Code == "busy") {
+					return builderproto.Prepared{}, fmt.Errorf("%w: %s", builderproto.ErrBuilderBusy, message.Code)
+				}
 				return builderproto.Prepared{}, fmt.Errorf("%w: %s %s: %s", builderproto.ErrPrepareFailed, message.Stage, message.Code, message.Words)
 			default:
 				return builderproto.Prepared{}, fmt.Errorf("%w: a %s frame before prepared", builderproto.ErrFrame, builderproto.TypeOf(message))
@@ -315,9 +584,16 @@ func (l *clientLease) Run(ctx context.Context, command supervisor.Command) (supe
 					result.StartedAt = at
 				}
 			case *builderproto.Exit:
-				if message.CommandID != state.id {
+				if message.CommandID != state.id || message.Head != "" && !commitID(message.Head) {
 					return result, fmt.Errorf("%w: exit for another command", builderproto.ErrFrame)
 				}
+				// The builder answers exit once its last fetch-back is answered; whatever is still being applied is waited
+				// for, so the run goes on with all of it. A run being stopped waits at most CancelGrace more: then what is
+				// left is given up (refused stale), so a cancel never waits behind another run's setup lease.
+				l.waitApplied(ctx)
+				l.mu.Lock()
+				l.head = message.Head
+				l.mu.Unlock()
 				exit = message
 			case *builderproto.Failed:
 				return result, fmt.Errorf("start the engine's command on the builder: %s %s: %s", message.Stage, message.Code, message.Words)
@@ -389,6 +665,18 @@ func (l *clientLease) finish(command supervisor.Command, state *commandState, re
 	return result, incomplete
 }
 
+// removeFetchDir removes the folder the bundles arrived in, once the reader has ended.
+func (l *clientLease) removeFetchDir() {
+	l.conn.Close()
+	<-l.events
+	for range l.events {
+	}
+	l.applying.Wait()
+	if l.fetchDir != "" {
+		os.RemoveAll(l.fetchDir)
+	}
+}
+
 func summary(data []byte, truncated bool) builderproto.StreamSummary {
 	sum := sha256.Sum256(data)
 	return builderproto.StreamSummary{Bytes: int64(len(data)), SHA256: hex.EncodeToString(sum[:]), Truncated: truncated}
@@ -411,6 +699,7 @@ func (l *clientLease) retire() {
 
 // Release asks the builder to remove the run's folder, staging and secrets, and waits for released or the loss.
 func (l *clientLease) Release(ctx context.Context) error {
+	defer l.removeFetchDir()
 	l.mu.Lock()
 	retired := l.retired
 	l.mu.Unlock()

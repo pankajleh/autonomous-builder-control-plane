@@ -2,6 +2,7 @@ package builder
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -30,6 +31,10 @@ type session struct {
 	gone      map[string]builderproto.Dispatch
 	goneOrder []string
 	wg        sync.WaitGroup
+	// lostReason is why the session closed its connection itself (controller_gone), for the connection lost line.
+	lostReason string
+	// leased is how many of this builder's slots serve holds leases on (its leases frame).
+	leased int
 }
 
 const maxGone = 64
@@ -72,7 +77,7 @@ func (s *session) logf(format string, args ...any) { fmt.Fprintf(s.b.cfg.Log, fo
 // every run folder removed (PR 2 resumes nothing).
 func (s *session) run(ctx context.Context) {
 	s.b.writeState(func(state *StateV1) {
-		state.SessionID, state.Registered, state.Dispatches, state.Draining = s.welcome.SessionID, true, 0, false
+		state.SessionID, state.Registered, state.Dispatches, state.Draining = s.welcome.SessionID, true, 0, s.b.draining.Load()
 	})
 	stop := make(chan struct{})
 	var loops sync.WaitGroup
@@ -100,6 +105,7 @@ func (s *session) run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			s.conn.CloseAfter(&builderproto.Bye{Reason: "stopping"}, 2*time.Second)
+			s.logf("abcp builder bye sent reason=stopping")
 		case <-stop:
 		}
 	}()
@@ -107,7 +113,13 @@ func (s *session) run(ctx context.Context) {
 		frame, err := s.conn.Receive()
 		if err != nil {
 			if ctx.Err() == nil {
-				s.logf("abcp builder lost the controller: %v", err)
+				s.mu.Lock()
+				reason := s.lostReason
+				s.mu.Unlock()
+				if reason == "" {
+					reason = "connection"
+				}
+				s.logf("abcp builder connection lost reason=%s detail=%q", reason, bounded(err.Error()))
 			}
 			return
 		}
@@ -116,16 +128,27 @@ func (s *session) run(ctx context.Context) {
 			s.mu.Lock()
 			s.lastAck = time.Now()
 			s.mu.Unlock()
+		case *builderproto.Leases:
+			if message.Count < 0 || message.Count > s.b.cfg.Slots {
+				s.logf("abcp builder closes: serve said %d leases on %d slots", message.Count, s.b.cfg.Slots)
+				return
+			}
+			s.mu.Lock()
+			s.leased = message.Count
+			s.mu.Unlock()
+			s.changed()
 		case *builderproto.Drain:
 			s.mu.Lock()
 			s.draining = true
 			s.mu.Unlock()
-			s.b.writeState(func(state *StateV1) { state.Draining = true })
+			s.b.startDraining("serve")
 		case *builderproto.Bye:
+			s.logf("abcp builder connection lost reason=bye_from_serve")
 			return
 		case *builderproto.Dispatch:
 			s.startDispatch(ctx, message)
-		case *builderproto.Data, *builderproto.End, *builderproto.Credit, *builderproto.Start, *builderproto.Cancel, *builderproto.Release, *builderproto.Stale:
+		case *builderproto.Data, *builderproto.End, *builderproto.Credit, *builderproto.Start, *builderproto.Cancel, *builderproto.Release, *builderproto.Stale,
+			*builderproto.Fetched, *builderproto.MoveRef, *builderproto.Attempt:
 			ref := frame.Message.(builderproto.DispatchMessage).DispatchRef()
 			s.mu.Lock()
 			d := s.dispatches[ref.DispatchID]
@@ -189,7 +212,7 @@ func (s *session) heartbeats(ctx context.Context, stop <-chan struct{}) {
 		s.mu.Lock()
 		silent := time.Since(s.lastAck)
 		s.seq++
-		heartbeat := &builderproto.Heartbeat{Seq: s.seq, Draining: s.draining, Dispatches: []builderproto.DispatchState{}}
+		heartbeat := &builderproto.Heartbeat{Seq: s.seq, Draining: s.draining || s.b.draining.Load(), Dispatches: []builderproto.DispatchState{}}
 		for _, d := range s.dispatches {
 			heartbeat.Dispatches = append(heartbeat.Dispatches, builderproto.DispatchState{DispatchID: d.ref.DispatchID, Epoch: d.ref.Epoch, State: d.stage()})
 		}
@@ -198,6 +221,9 @@ func (s *session) heartbeats(ctx context.Context, stop <-chan struct{}) {
 		if silent > s.b.cfg.Timing.ControllerGone {
 			// The controller is gone (§3.5): every command stops and every run folder goes when the session ends.
 			s.logf("abcp builder controller gone after %s without an ack", silent.Round(time.Second))
+			s.mu.Lock()
+			s.lostReason = "controller_gone"
+			s.mu.Unlock()
 			s.conn.Close()
 			return
 		}
@@ -210,28 +236,41 @@ func (s *session) heartbeats(ctx context.Context, stop <-chan struct{}) {
 func (s *session) notices(stop <-chan struct{}) {
 	ticker := time.NewTicker(s.b.cfg.Timing.NoticeEvery)
 	defer ticker.Stop()
-	sent := NoticeV1{}
+	sent, refused := NoticeV1{}, "-"
 	for {
 		select {
 		case <-stop:
 			return
 		case <-ticker.C:
 		}
-		var notice NoticeV1
-		if readSmall(s.b.cfg.NoticeFile, &notice) != nil || notice == sent {
+		notice, digest, err := readNotice(s.b.cfg.NoticeFile)
+		if err != nil {
+			// A notice file that does not read is said once per change of the file, never at every look.
+			if !errors.Is(err, errNoFile) && digest != refused {
+				refused = digest
+				s.logf("abcp builder notice refused: %s %v", s.b.cfg.NoticeFile, err)
+			}
 			continue
 		}
-		if notice.Kind != "spot_interruption" && notice.Kind != "rebalance" && notice.Kind != "terminating" {
+		if notice == sent {
 			continue
 		}
 		sent = notice
-		_ = s.conn.Send(&builderproto.Notice{Kind: notice.Kind, ActionAt: notice.ActionAt}, nil)
+		if s.conn.Send(&builderproto.Notice{Kind: notice.Kind, ActionAt: notice.ActionAt}, nil) == nil {
+			s.logf("abcp builder notice sent kind=%q action_at=%q", notice.Kind, bounded(notice.ActionAt))
+		}
+		// The machine is going: it takes no new dispatch from now until it exits (moving the running ones is PR 4's).
+		if notice.Kind == "terminating" || notice.Kind == "spot_interruption" {
+			s.b.startDraining(notice.Kind)
+		}
 	}
 }
 
+// changed writes the dispatches in the state file: the ones running here or the slots serve holds leases on, whichever
+// is more, so a slot reserved before its dispatch arrives keeps scale-in protection on.
 func (s *session) changed() {
 	s.mu.Lock()
-	count := len(s.dispatches)
+	count := max(len(s.dispatches), s.leased)
 	s.mu.Unlock()
 	s.b.writeState(func(state *StateV1) { state.Dispatches = count })
 }

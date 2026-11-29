@@ -36,10 +36,11 @@ func everyMessage() []Message {
 		&Heartbeat{Seq: 9, FreeSlots: 1, Dispatches: []DispatchState{{DispatchID: ref.DispatchID, Epoch: ref.Epoch, State: "running"}}, Load1: 0.5, MemAvailableBytes: 1, BuildsFreeBytes: 2},
 		&HeartbeatAck{Seq: 9},
 		&Drain{Reason: "scale-in"},
+		&Leases{Count: 1},
 		&Notice{Kind: "spot_interruption", ActionAt: "2026-11-29T10:02:00Z"},
 		&Bye{Reason: "stopping"},
 		&Reserve{RunID: "admission-1", OwnerLeaseID: strings.Repeat("6", 64), Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("7", 64)},
-		&Reserved{Ref: ref, InstanceID: "i-0123456789abcdef0", Slot: 1, AbcpSHA256: strings.Repeat("3", 64), Wall: wall},
+		&Reserved{Ref: ref, InstanceID: "i-0123456789abcdef0", Slot: 1, AbcpSHA256: strings.Repeat("3", 64), Wall: wall, LeaseWindowBytes: 2 << 20},
 		&NoBuilder{Reason: "all_busy", Free: 0},
 		&Dispatch{Ref: ref, RunID: "admission-1", Slot: 1, RunFolder: "/b/admission-1",
 			Repository:     RepositorySpec{Branch: "main", RunBranch: "abcp/x", StartSHA: strings.Repeat("8", 40), HistorySHA256: strings.Repeat("9", 64), UserName: "n", UserEmail: "e"},
@@ -64,6 +65,14 @@ func everyMessage() []Message {
 		&Released{Ref: ref, Removed: true},
 		&Lost{Ref: ref, Reason: "heartbeat"},
 		&Stale{Ref: ref},
+		&Fetch{Ref: ref, Seq: 1, Head: strings.Repeat("d", 40), Previous: strings.Repeat("8", 40), Bundle: true,
+			Worktree: &WorktreeReport{State: WorktreePresent, Path: "/b/admission-1/repo/.ralphex/worktrees/abcp/x", Branch: "refs/heads/abcp/x",
+				Head: strings.Repeat("d", 40), Clean: true, Listed: []string{"/b/admission-1/repo"}, BranchHead: strings.Repeat("d", 40)}},
+		&Fetched{Ref: ref, Seq: 1, Head: strings.Repeat("d", 40)},
+		&MoveRef{Ref: ref, Branch: "abcp-review-base", SHA: strings.Repeat("d", 40)},
+		&Append{Ref: ref, Kind: AppendProgress, Name: "progress-plan.txt", Offset: 0, Size: 4, PrefixSHA256: strings.Repeat("e", 64)},
+		&Attempt{Ref: ref, Attempt: 2, Files: []FileSpec{{ID: "a2-f0", Role: RolePlanCopy, Target: "/b/admission-1/repo/p/plan.md", Size: 3, SHA256: strings.Repeat("a", 64)}},
+			Folders: []FolderSpec{{Role: RoleRalphexConfig, Target: "/tmp/abcp-ralphex-config-2"}}},
 	}
 }
 
@@ -178,6 +187,35 @@ func TestASenderStopsAtItsWindowUntilCredit(t *testing.T) {
 	window.Close()
 	if err := window.Acquire(ctx, "stdout", 1); !errors.Is(err, ErrClosed) {
 		t.Fatalf("a closed window: %v", err)
+	}
+}
+
+// Stream B's review of PR 2: a lease's streams together stay within what serve lets the lease owe, so a run whose
+// earlier streams are not credited back yet waits rather than going past serve's cap.
+func TestALeaseWindowHoldsEveryStreamTogether(t *testing.T) {
+	window := NewLeaseWindow(8, 10)
+	ctx := context.Background()
+	if err := window.Acquire(ctx, "file:f0", 8); err != nil {
+		t.Fatal(err)
+	}
+	if err := window.Acquire(ctx, "file:f1", 2); err != nil {
+		t.Fatal(err)
+	}
+	acquired := make(chan error, 1)
+	go func() { acquired <- window.Acquire(ctx, "file:f2", 1) }()
+	select {
+	case err := <-acquired:
+		t.Fatalf("a stream went past the lease's total: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if err := window.Credit("file:f0", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-acquired; err != nil {
+		t.Fatal(err)
+	}
+	if err := window.Acquire(ctx, "file:f3", 11); !errors.Is(err, ErrFrame) {
+		t.Fatalf("a chunk larger than the lease's total: %v", err)
 	}
 }
 
@@ -442,5 +480,28 @@ func TestTheTLSListenerKeepsAcceptingAfterATemporaryError(t *testing.T) {
 	defer mu.Unlock()
 	if len(logged) != 1 {
 		t.Fatalf("logged %q", logged)
+	}
+}
+
+// From PR 3's review: Claude Code's project folders start with "-" (the working path, "/" and "." made "-"), so every
+// Claude session log was refused and never reached the meter's folder.
+func TestAnAppendsNameTakesClaudesProjectFoldersAndRefusesAnyOther(t *testing.T) {
+	claude := "-home-devagent-local-integration-repo-c-abcp-runtime-builds-admission-0f8e2c1a-repo/0f8e2c1a-6b7d-4e3f-9a1b-2c3d4e5f6a7b.jsonl"
+	for _, name := range []string{claude, "2026/11/29/rollout-2026-11-29T10-00-00-0f8e2c1a.jsonl", "_x/y.jsonl"} {
+		if !ValidAppendName(AppendSessions, name) {
+			t.Errorf("%q was refused", name)
+		}
+	}
+	if !ValidAppendName(AppendProgress, "progress-plan.txt") || !ValidAppendName(AppendProgress, "-progress.txt") {
+		t.Error("a progress file's plain name was refused")
+	}
+	for _, name := range []string{".", "..", "../x.jsonl", "a/../b.jsonl", "a/./b.jsonl", "a//b.jsonl", "/a.jsonl", "a/", "", ".hidden/x.jsonl",
+		"a/b/c/d/e.jsonl", "a\x00b.jsonl", "a b.jsonl"} {
+		if ValidAppendName(AppendSessions, name) {
+			t.Errorf("%q was taken", name)
+		}
+	}
+	if ValidAppendName(AppendProgress, "a/b.txt") || ValidAppendName("other", "a.txt") {
+		t.Error("a progress file in a folder, or another kind, was taken")
 	}
 }

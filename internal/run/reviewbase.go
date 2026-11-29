@@ -38,30 +38,32 @@ func (w *walledRun) startReviewBase() bool {
 
 // moveReviewBase moves the review base to the commit that holds the template copy once the brought-back branch has one.
 // It reads only the product repository and the template mirror, never the run's repository; a base it cannot move
-// stays where it was, and one already on the branch's history is left alone.
-func (w *walledRun) moveReviewBase(ctx context.Context) {
+// stays where it was, and one already on the branch's history is left alone. It answers the commit it moved to, and
+// whether it moved: a remote run's builder then moves its own (move_ref).
+func (w *walledRun) moveReviewBase(ctx context.Context) (string, bool) {
 	if w.reviewBase == "" || w.template == nil {
-		return
+		return "", false
 	}
 	w.mu.Lock()
 	head, at := w.fetched, w.reviewBaseAt
 	w.mu.Unlock()
 	if head == "" || head == w.startSHA {
-		return
+		return "", false
 	}
 	if at != "" {
 		if _, err := gitOutput(ctx, w.product, "merge-base", "--is-ancestor", at, head); err == nil {
-			return
+			return "", false
 		}
 	}
 	commit, err := requireTemplateCopy(ctx, w.product, w.startSHA, head, *w.template)
 	if err != nil || commit == at || !fullCommitSHA.MatchString(commit) {
-		return
+		return "", false
 	}
 	if err := pointRunBranch(w.folder, w.reviewBase, commit); err != nil {
-		return
+		return "", false
 	}
 	w.mu.Lock()
 	w.reviewBaseAt = commit
 	w.mu.Unlock()
+	return commit, true
 }

@@ -12,6 +12,7 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/authority"
@@ -200,6 +201,10 @@ type Controller struct {
 	// The build wall and its probe's last answer (wall.go).
 	wall      *runctl.Wall
 	wallState *wallState
+	// builderSocket is the builder pool's dispatch socket while the pool file asks for dispatch (SetBuilderDispatchSocket);
+	// builderPrefer, with prefer_builder, says which runs ask for a builder slot before a local one.
+	builderSocket atomic.Pointer[string]
+	builderPrefer atomic.Pointer[func(runctl.BuilderCandidate) bool]
 }
 
 // runArgs is the argv of a launched run, with the parallel run count when runs may execute at once.
@@ -211,8 +216,45 @@ func (c *Controller) runArgs(args []string) []string {
 	if c.parallelRuns > 1 {
 		args = append(args, "--parallel-runs", strconv.Itoa(c.parallelRuns))
 	}
+	if socket := c.builderSocket.Load(); socket != nil {
+		// A dispatchable run takes a builder slot there when no local slot is free (docs/plans/builder-pool-protocol.md).
+		args = append(args, "--builder-dispatch-socket", *socket)
+	}
 	return args
 }
+
+// SetBuilderDispatchSocket names the builder pool's dispatch socket every run launched from now on is given (abcp serve
+// sets it once the pool file with "dispatch": true has loaded and its socket listens). Without it, runs are launched
+// with exactly the arguments they had before the pool.
+func (c *Controller) SetBuilderDispatchSocket(path string) {
+	if c == nil || path == "" {
+		return
+	}
+	c.builderSocket.Store(&path)
+}
+
+// SetBuilderPreference makes every new run the pool would take (prefer answers true for what abcp run would dispatch
+// it as) ask for a builder slot before a local one: the pool file's prefer_builder. A run it would not take is
+// launched as before, local first.
+func (c *Controller) SetBuilderPreference(prefer func(runctl.BuilderCandidate) bool) {
+	if c == nil || prefer == nil {
+		return
+	}
+	c.builderPrefer.Store(&prefer)
+}
+
+// prefersBuilder reports whether the new run binding binds asks for a builder slot first.
+func (c *Controller) prefersBuilder(binding AdmissionBindingV1) bool {
+	prefer := c.builderPrefer.Load()
+	if prefer == nil || c.builderSocket.Load() == nil {
+		return false
+	}
+	candidate, err := dispatchFacts(binding)
+	return err == nil && (*prefer)(candidate)
+}
+
+// dispatchFacts reads a new run's dispatch facts (a seam: tests answer a run the pool would take).
+var dispatchFacts = dispatchFactsOf
 
 func RequestDigest(request serviceapi.RunAdmissionRequestV1) string {
 	data, _ := json.Marshal(request)
