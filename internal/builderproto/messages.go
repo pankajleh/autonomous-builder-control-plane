@@ -1,0 +1,462 @@
+package builderproto
+
+import (
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"time"
+
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/strictjson"
+)
+
+// Message is one of the protocol's messages (§3.7). Each carries its type in its header's "type".
+type Message interface{ base() *Base }
+
+// Base is every header's type.
+type Base struct {
+	Type string `json:"type"`
+}
+
+func (b *Base) base() *Base { return b }
+
+// Ref names a dispatch and the epoch of its lease; every dispatch frame carries it.
+type Ref struct {
+	DispatchID string `json:"dispatch_id"`
+	Epoch      uint64 `json:"epoch"`
+}
+
+// DispatchMessage is a message about one dispatch.
+type DispatchMessage interface {
+	Message
+	DispatchRef() Ref
+}
+
+// DispatchRef answers the frame's dispatch and epoch.
+func (r Ref) DispatchRef() Ref { return r }
+
+// WallFacts are a wall's facts as registration compares them (§3.4).
+type WallFacts struct {
+	FileSHA256      string      `json:"file_sha256"`
+	BwrapSHA256     string      `json:"bwrap_sha256"`
+	BwrapVersion    string      `json:"bwrap_version"`
+	Links           [][2]string `json:"links"`
+	Probe           string      `json:"probe,omitempty"`
+	CanariesPresent int         `json:"canaries_present"`
+}
+
+// Binary is a binary's path and SHA-256.
+type Binary struct {
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
+}
+
+// Tool is a tool's name and version.
+type Tool struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+}
+
+// Library is a library folder and its sync manifest's digest (empty until Stream B's sync writes one).
+type Library struct {
+	Path   string `json:"path"`
+	Digest string `json:"digest"`
+}
+
+// Facts are what registration compares, a builder's in hello and serve's own (§3.4).
+type Facts struct {
+	AbcpSHA256 string    `json:"abcp_sha256"`
+	Wall       WallFacts `json:"wall"`
+	Ralphex    []Binary  `json:"ralphex"`
+	Tools      []Tool    `json:"tools"`
+	Libraries  []Library `json:"libraries"`
+}
+
+// Connection messages, between a builder and serve.
+
+type Hello struct {
+	Base
+	Protocol   string    `json:"protocol"`
+	InstanceID string    `json:"instance_id"`
+	PrivateIP  string    `json:"private_ip"`
+	Market     string    `json:"market"`
+	Credential string    `json:"credential"`
+	BootID     string    `json:"boot_id"`
+	AbcpSHA256 string    `json:"abcp_sha256"`
+	Slots      int       `json:"slots"`
+	Wall       WallFacts `json:"wall"`
+	Ralphex    []Binary  `json:"ralphex"`
+	Tools      []Tool    `json:"tools"`
+	Libraries  []Library `json:"libraries"`
+}
+
+type Welcome struct {
+	Base
+	SessionID        string `json:"session_id"`
+	Generation       uint64 `json:"generation"`
+	HeartbeatSeconds int    `json:"heartbeat_seconds"`
+	LostAfterSeconds int    `json:"lost_after_seconds"`
+	MaxHeaderBytes   int    `json:"max_header_bytes"`
+	MaxBodyBytes     int    `json:"max_body_bytes"`
+	WindowBytes      int    `json:"window_bytes"`
+}
+
+type Refused struct {
+	Base
+	Code   string `json:"code"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// DispatchState is one dispatch as a heartbeat reports it.
+type DispatchState struct {
+	DispatchID string `json:"dispatch_id"`
+	Epoch      uint64 `json:"epoch"`
+	State      string `json:"state"`
+}
+
+type Heartbeat struct {
+	Base
+	Seq               uint64          `json:"seq"`
+	FreeSlots         int             `json:"free_slots"`
+	Dispatches        []DispatchState `json:"dispatches"`
+	Load1             float64         `json:"load1"`
+	MemAvailableBytes uint64          `json:"mem_available_bytes"`
+	BuildsFreeBytes   uint64          `json:"builds_free_bytes"`
+	Draining          bool            `json:"draining"`
+}
+
+type HeartbeatAck struct {
+	Base
+	Seq uint64 `json:"seq"`
+}
+
+type Drain struct {
+	Base
+	Reason string `json:"reason"`
+}
+
+// Notice is defined now; its behaviour is PR 4's.
+type Notice struct {
+	Base
+	Kind     string `json:"kind"`
+	ActionAt string `json:"action_at"`
+}
+
+type Bye struct {
+	Base
+	Reason string `json:"reason"`
+}
+
+// Reservation messages, between abcp run and serve on the local socket.
+
+type Reserve struct {
+	Base
+	RunID                    string `json:"run_id"`
+	OwnerLeaseID             string `json:"owner_lease_id"`
+	Lane                     string `json:"lane"`
+	RepositoryIdentityDigest string `json:"repository_identity_digest"`
+}
+
+type Reserved struct {
+	Base
+	Ref
+	InstanceID string    `json:"instance_id"`
+	Slot       int       `json:"slot"`
+	AbcpSHA256 string    `json:"abcp_sha256"`
+	Wall       WallFacts `json:"wall"`
+}
+
+type NoBuilder struct {
+	Base
+	Reason string `json:"reason"`
+	Free   int    `json:"free"`
+}
+
+// Dispatch messages, relayed; every one carries its dispatch and epoch.
+
+// RepositorySpec is the run's repository as the builder makes it from the base bundle.
+type RepositorySpec struct {
+	// Branch is the bundle's branch (the product repository's checked-out branch the run's repository was cloned
+	// from); RunBranch the run's own branch, which the rewrite guard names.
+	Branch        string `json:"branch"`
+	RunBranch     string `json:"run_branch"`
+	StartSHA      string `json:"start_sha"`
+	HistorySHA256 string `json:"history_sha256"`
+	UserName      string `json:"user_name,omitempty"`
+	UserEmail     string `json:"user_email,omitempty"`
+}
+
+// ReviewBaseSpec is the review base of a build from a template copy.
+type ReviewBaseSpec struct {
+	Branch string `json:"branch"`
+	At     string `json:"at"`
+}
+
+// File roles: where a dispatch's file goes on the builder.
+const (
+	// RolePlanCopy is the plan copy, written in the run's repository.
+	RolePlanCopy = "plan_copy"
+	// RoleEngineSettings is the engine's settings file, written in the run's engine home.
+	RoleEngineSettings = "engine_settings"
+	// RolePlan and RoleCapsule are the governed plan and the context capsule, staged and shown read-only at their path.
+	RolePlan    = "plan"
+	RoleCapsule = "capsule"
+	// RoleRalphexConfig is a file of Ralphex's settings folder, written in that folder and shown read-only over itself.
+	RoleRalphexConfig = "ralphex_config"
+	// RoleSessions is the engine's session folder, a writable folder in the run's engine home.
+	RoleSessions = "sessions"
+)
+
+// FileSpec is one file the dispatch carries, in the stream file:<id>.
+type FileSpec struct {
+	ID     string `json:"id"`
+	Role   string `json:"role"`
+	Target string `json:"target"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+}
+
+// FolderSpec is one writable folder the builder makes empty and shows at its target.
+type FolderSpec struct {
+	Role   string `json:"role"`
+	Target string `json:"target"`
+}
+
+// ReadPathSpec is one of the app's own folders, sent as a tar stream read:<id> and shown read-only at its target.
+type ReadPathSpec struct {
+	ID     string `json:"id"`
+	Target string `json:"target"`
+	App    string `json:"app"`
+}
+
+type Dispatch struct {
+	Base
+	Ref
+	RunID          string          `json:"run_id"`
+	Slot           int             `json:"slot"`
+	RunFolder      string          `json:"run_folder"`
+	Repository     RepositorySpec  `json:"repository"`
+	ReviewBase     *ReviewBaseSpec `json:"review_base,omitempty"`
+	Files          []FileSpec      `json:"files"`
+	Folders        []FolderSpec    `json:"folders"`
+	ReadPaths      []ReadPathSpec  `json:"read_paths"`
+	Ralphex        Binary          `json:"ralphex"`
+	WallFileSHA256 string          `json:"wall_file_sha256"`
+}
+
+type Data struct {
+	Base
+	Ref
+	Stream string `json:"stream"`
+	Offset int64  `json:"offset"`
+}
+
+type End struct {
+	Base
+	Ref
+	Stream string `json:"stream"`
+	Bytes  int64  `json:"bytes"`
+	SHA256 string `json:"sha256"`
+}
+
+type Credit struct {
+	Base
+	Ref
+	Stream string `json:"stream"`
+	Bytes  int64  `json:"bytes"`
+}
+
+type Prepared struct {
+	Base
+	Ref
+	ArgvPrefix []string       `json:"argv_prefix"`
+	Isolation  map[string]any `json:"isolation"`
+}
+
+// Start carries the engine's exact environment, the lane's key with it: kept in memory, never logged or written.
+type Start struct {
+	Base
+	Ref
+	CommandID        string   `json:"command_id"`
+	Argv             []string `json:"argv"`
+	Cwd              string   `json:"cwd"`
+	Env              []string `json:"env"`
+	TimeoutMS        int64    `json:"timeout_ms"`
+	WaitDelayMS      int64    `json:"wait_delay_ms"`
+	OutputLimitBytes int64    `json:"output_limit_bytes"`
+}
+
+// String never shows the environment.
+func (s Start) String() string {
+	return fmt.Sprintf("start{dispatch=%s epoch=%d command=%s argv=%d env=%d}", s.DispatchID, s.Epoch, s.CommandID, len(s.Argv), len(s.Env))
+}
+
+// GoString never shows the environment.
+func (s Start) GoString() string { return s.String() }
+
+// Times are RFC 3339 with nanoseconds, in UTC: what each side records, never compared across machines.
+
+// FormatTime and ParseTime write and read a frame's time.
+func FormatTime(at time.Time) string { return at.UTC().Format(time.RFC3339Nano) }
+
+func ParseTime(value string) (time.Time, error) { return time.Parse(time.RFC3339Nano, value) }
+
+type Started struct {
+	Base
+	Ref
+	CommandID string `json:"command_id"`
+	PID       int    `json:"pid"`
+	PGID      int    `json:"pgid"`
+	StartedAt string `json:"started_at"`
+}
+
+type Output struct {
+	Base
+	Ref
+	CommandID string `json:"command_id"`
+	Stream    string `json:"stream"`
+	Offset    int64  `json:"offset"`
+}
+
+// StreamSummary is one output stream's kept bytes.
+type StreamSummary struct {
+	Bytes     int64  `json:"bytes"`
+	SHA256    string `json:"sha256"`
+	Truncated bool   `json:"truncated"`
+}
+
+type Exit struct {
+	Base
+	Ref
+	CommandID string        `json:"command_id"`
+	Outcome   string        `json:"outcome"`
+	ExitCode  int           `json:"exit_code"`
+	Signal    string        `json:"signal,omitempty"`
+	StartedAt string        `json:"started_at"`
+	EndedAt   string        `json:"ended_at"`
+	Stdout    StreamSummary `json:"stdout"`
+	Stderr    StreamSummary `json:"stderr"`
+}
+
+type Cancel struct {
+	Base
+	Ref
+	CommandID string `json:"command_id"`
+	Reason    string `json:"reason"`
+}
+
+type Failed struct {
+	Base
+	Ref
+	Stage string `json:"stage"`
+	Code  string `json:"code"`
+	Words string `json:"words,omitempty"`
+}
+
+type Release struct {
+	Base
+	Ref
+}
+
+type Released struct {
+	Base
+	Ref
+	Removed bool `json:"removed"`
+}
+
+type Lost struct {
+	Base
+	Ref
+	Reason string `json:"reason"`
+}
+
+type Stale struct {
+	Base
+	Ref
+}
+
+var messageTypes = map[string]reflect.Type{}
+var typeNames = map[reflect.Type]string{}
+
+func register(name string, message Message) {
+	kind := reflect.TypeOf(message).Elem()
+	messageTypes[name], typeNames[kind] = kind, name
+}
+
+func init() {
+	register("hello", &Hello{})
+	register("welcome", &Welcome{})
+	register("refused", &Refused{})
+	register("heartbeat", &Heartbeat{})
+	register("heartbeat_ack", &HeartbeatAck{})
+	register("drain", &Drain{})
+	register("notice", &Notice{})
+	register("bye", &Bye{})
+	register("reserve", &Reserve{})
+	register("reserved", &Reserved{})
+	register("no_builder", &NoBuilder{})
+	register("dispatch", &Dispatch{})
+	register("data", &Data{})
+	register("end", &End{})
+	register("credit", &Credit{})
+	register("prepared", &Prepared{})
+	register("start", &Start{})
+	register("started", &Started{})
+	register("output", &Output{})
+	register("exit", &Exit{})
+	register("cancel", &Cancel{})
+	register("failed", &Failed{})
+	register("release", &Release{})
+	register("released", &Released{})
+	register("lost", &Lost{})
+	register("stale", &Stale{})
+}
+
+// TypeOf answers a message's type name.
+func TypeOf(message Message) string {
+	return typeNames[reflect.TypeOf(message).Elem()]
+}
+
+// carriesBody reports whether a type's frames may have a body: only data and output do.
+func carriesBody(name string) bool { return name == "data" || name == "output" }
+
+// Encode answers a message's header, its type set.
+func Encode(message Message) ([]byte, error) {
+	name := TypeOf(message)
+	if name == "" {
+		return nil, fmt.Errorf("%w: unknown message", ErrFrame)
+	}
+	message.base().Type = name
+	header, err := json.Marshal(message)
+	if err != nil {
+		return nil, err
+	}
+	if len(header) > MaxHeaderBytes {
+		return nil, fmt.Errorf("%w: header of %d bytes", ErrFrame, len(header))
+	}
+	return header, nil
+}
+
+// Decode decodes a header strictly: unknown and duplicate fields, unknown types and a body on a frame that carries none
+// are refused.
+func Decode(header, body []byte) (Message, error) {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(header, &envelope); err != nil {
+		return nil, fmt.Errorf("%w: header does not decode", ErrFrame)
+	}
+	var name string
+	if raw, ok := envelope["type"]; !ok || json.Unmarshal(raw, &name) != nil {
+		return nil, fmt.Errorf("%w: header has no type", ErrFrame)
+	}
+	kind, ok := messageTypes[name]
+	if !ok {
+		return nil, fmt.Errorf("%w: unknown type %q", ErrFrame, name)
+	}
+	if len(body) > 0 && !carriesBody(name) {
+		return nil, fmt.Errorf("%w: a %s frame carries no body", ErrFrame, name)
+	}
+	message := reflect.New(kind).Interface().(Message)
+	if err := strictjson.Decode(header, message); err != nil {
+		return nil, fmt.Errorf("%w: %s header: %v", ErrFrame, name, err)
+	}
+	return message, nil
+}
