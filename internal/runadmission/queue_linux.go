@@ -172,6 +172,37 @@ func (c *Controller) QueuedRun(runID string) (serviceapi.QueuedRunV1, bool) {
 	return serviceapi.QueuedRunV1{Expired: entry.State == QueueStateExpired, QueuedSince: entry.QueuedSince, Cause: entry.Cause}, true
 }
 
+// QueuedAdmissions answers the admissions still queued for a passing cause (state QUEUED, not expired), and how many
+// entries could not be read (GET /v1/capacity, docs/plans/capacity-read.md). It only reads the queue's folder, as
+// QueuePass does: no lock is taken and nothing is written.
+func (c *Controller) QueuedAdmissions() ([]QueuedAdmission, int, error) {
+	if c == nil || c.queuedFD <= 0 {
+		return nil, 0, nil
+	}
+	names, err := readDirAt(c.queuedFD)
+	if err != nil {
+		return nil, 0, serviceapi.ErrAdmissionUnavailable
+	}
+	queued, unreadable := []QueuedAdmission{}, 0
+	for index, name := range names {
+		if index >= maxQueueEntries || !strings.HasSuffix(name, ".json") || strings.HasPrefix(name, ".") {
+			continue
+		}
+		entry, found, err := c.readQueueEntry(strings.TrimSuffix(name, ".json"))
+		if err != nil {
+			unreadable++
+			continue
+		}
+		if !found || entry.State != QueueStateQueued {
+			// Removed since the folder was read (its run registered), or expired.
+			continue
+		}
+		since, _ := time.Parse(time.RFC3339Nano, entry.QueuedSince)
+		queued = append(queued, QueuedAdmission{RunID: entry.RunID, QueuedSince: since})
+	}
+	return queued, unreadable, nil
+}
+
 // RunQueue retries the queue every QueueRetryEvery until ctx ends.
 func (c *Controller) RunQueue(ctx context.Context) {
 	if c == nil || c.queuedFD <= 0 {

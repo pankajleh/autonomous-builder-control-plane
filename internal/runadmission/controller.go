@@ -92,6 +92,12 @@ type ProfileV1 struct {
 	QueueAdmissions bool `json:"queue_admissions,omitempty"`
 }
 
+// QueuedAdmission is an admission waiting in the queue (R7) for its passing cause to clear: its run and since when.
+type QueuedAdmission struct {
+	RunID       string
+	QueuedSince time.Time
+}
+
 // ExecutorChoicesV1 is a profile's allowlist. Either list may be empty, never
 // both. A Codex profile may list only xhigh, the one level Codex runs at.
 type ExecutorChoicesV1 struct {

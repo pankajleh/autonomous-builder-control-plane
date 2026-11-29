@@ -1,0 +1,94 @@
+package serviceapi
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"time"
+)
+
+const (
+	// CapacitySchemaV1 is CapacityV1's schema version.
+	CapacitySchemaV1 = 1
+	// MaxCapacityLocalSlots is the most slots.local can be: abcp serve's --parallel-runs is 1 to 8.
+	MaxCapacityLocalSlots = 8
+)
+
+var errInvalidCapacity = errors.New("invalid capacity answer")
+
+// CapacityV1 answers GET /v1/capacity (docs/plans/capacity-read.md): how many builds run, how many wait, and how many
+// slots there are, as counted at At. It is the source of a gauge read about once a minute.
+type CapacityV1 struct {
+	SchemaVersion int `json:"schema_version"`
+	// At is when the counts were taken (RFC 3339, UTC); an answer is kept for at most 5 seconds.
+	At    string          `json:"at"`
+	Slots CapacitySlotsV1 `json:"slots"`
+	// Running counts the live runs that hold a slot: a new build setting up after it took one, and every build whose
+	// builder started (EXECUTION_STARTING, IMPLEMENTING).
+	Running int `json:"running"`
+	// WaitingForSlot counts the live runs that take a slot next: a new build (RUN_CREATED), and a build starting again
+	// after a stop, a decision or a failed first attempt.
+	WaitingForSlot int `json:"waiting_for_slot"`
+	// QueuedForCause counts the admissions queued for a passing cause (R7), not yet launched.
+	QueuedForCause int `json:"queued_for_cause"`
+	// OldestWaitSeconds is the age at At of the oldest run waiting for a slot or queued for a cause; 0 when none.
+	OldestWaitSeconds int64 `json:"oldest_wait_seconds"`
+	// Unknown counts the live runs, and the queue entries, whose state could not be read: they are neither running
+	// nor waiting, and are never counted as either.
+	Unknown int `json:"unknown"`
+}
+
+// CapacitySlotsV1 is how many builds may run at once: on this host (abcp serve's --parallel-runs), and on builder
+// hosts (none yet).
+type CapacitySlotsV1 struct {
+	Local    int `json:"local"`
+	Builders int `json:"builders"`
+}
+
+// CapacityReader answers GET /v1/capacity. It only reads: it writes nothing and takes no lock a run waits on.
+type CapacityReader interface {
+	Capacity(context.Context) (CapacityV1, error)
+}
+
+// capacity answers any authenticated principal, as GET /v1/runs does: a GET with no query and no body.
+func (s *Server) capacity(writer http.ResponseWriter, request *http.Request, requestID string) {
+	if request.Method != http.MethodGet {
+		writer.Header().Set("Allow", http.MethodGet)
+		s.writeError(writer, http.StatusMethodNotAllowed, ErrorV1{Code: "method_not_allowed", Message: "method not allowed", RequestID: requestID})
+		return
+	}
+	if !requestBodyEmpty(request) || request.URL.RawQuery != "" {
+		s.writeError(writer, http.StatusBadRequest, ErrorV1{Code: "invalid_request", Message: "invalid capacity request", RequestID: requestID})
+		return
+	}
+	if s.reserved.Capacity == nil {
+		s.writeError(writer, http.StatusNotImplemented, ErrorV1{Code: "unsupported_capability", Message: "capacity is not available", RequestID: requestID})
+		return
+	}
+	answer, err := s.reserved.Capacity.Capacity(request.Context())
+	if err != nil {
+		s.writeError(writer, http.StatusServiceUnavailable, ErrorV1{Code: "capacity_unavailable", Message: "capacity is unavailable", RequestID: requestID, Retryable: true})
+		return
+	}
+	if ValidateCapacityV1(answer) != nil {
+		s.writeDependencyError(writer, requestID, ErrInternalDurableSubstrate)
+		return
+	}
+	s.writeJSON(writer, http.StatusOK, answer)
+}
+
+// ValidateCapacityV1 checks an answer before it leaves: schema 1, a UTC time, 1 to 8 local slots, no builder slots yet,
+// and no negative count.
+func ValidateCapacityV1(answer CapacityV1) error {
+	at, err := time.Parse(time.RFC3339, answer.At)
+	if answer.SchemaVersion != CapacitySchemaV1 || err != nil || answer.At != at.UTC().Format(time.RFC3339) {
+		return errInvalidCapacity
+	}
+	if answer.Slots.Local < 1 || answer.Slots.Local > MaxCapacityLocalSlots || answer.Slots.Builders != 0 {
+		return errInvalidCapacity
+	}
+	if answer.Running < 0 || answer.WaitingForSlot < 0 || answer.QueuedForCause < 0 || answer.OldestWaitSeconds < 0 || answer.Unknown < 0 {
+		return errInvalidCapacity
+	}
+	return nil
+}

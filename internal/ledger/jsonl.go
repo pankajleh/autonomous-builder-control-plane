@@ -407,6 +407,34 @@ func (l *JSONLLedger) snapshot() ([]byte, string, error) {
 	return data, physicalID, nil
 }
 
+// wholeLines is ReadOnlyJSONLLedger.WholeLines: a bounded read of the pinned file, without the file lock.
+func (l *JSONLLedger) wholeLines() ([]byte, string, error) {
+	if l == nil {
+		return nil, "", errors.New("ledger is required")
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return nil, "", errors.New("authoritative ledger is closed")
+	}
+	if l.file == nil {
+		if err := l.pinLedgerFileLocked(false); err != nil {
+			return nil, "", err
+		}
+	}
+	if err := l.verifyPhysicalIdentityLocked(); err != nil {
+		return nil, "", err
+	}
+	data, err := readBoundedLedger(l.file)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := l.verifyPhysicalIdentityLocked(); err != nil {
+		return nil, "", err
+	}
+	return data[:bytes.LastIndexByte(data, '\n')+1], l.physicalID, nil
+}
+
 // WithFileLock serializes one complete authoritative-ledger transaction with
 // ordinary Append calls through both this object and other processes or
 // ledger objects that refer to the same file. The operation must include all

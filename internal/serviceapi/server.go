@@ -231,6 +231,8 @@ type ServerConfig struct {
 	BuildIsolation BuildIsolationReporter
 	// Failures, when set, answers GET /v1/runs/{run}/failure (docs/plans/build-recovery.md, R1).
 	Failures RunFailureReader
+	// Capacity, when set, answers GET /v1/capacity (docs/plans/capacity-read.md): builds running and waiting, and slots.
+	Capacity CapacityReader
 }
 
 type Server struct {
@@ -457,6 +459,8 @@ func (s *Server) serveHTTP(writer http.ResponseWriter, request *http.Request) {
 		s.capabilities(writer, request, requestID)
 	case "/v1/engines":
 		s.engines(writer, request, requestID)
+	case "/v1/capacity":
+		s.capacity(writer, request, requestID)
 	case "/v1/account-lanes":
 		s.accountLanes(writer, request, principal, requestID)
 	case "/v1/lanes":

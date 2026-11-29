@@ -214,3 +214,47 @@ func mustBinding(t *testing.T, f *queueFixture) AdmissionBindingV1 {
 	}
 	return binding
 }
+
+// GET /v1/capacity (docs/plans/capacity-read.md): QueuedAdmissions lists the admissions still queued for a cause, since
+// when, leaves out an expired one and a write in progress, and counts an entry it cannot read; it writes nothing.
+func TestQueuedAdmissionsListsTheQueuedAndCountsTheUnreadable(t *testing.T) {
+	f := newQueueFixture(t, true)
+	if queued, unreadable, err := f.controller.QueuedAdmissions(); err != nil || len(queued) != 0 || unreadable != 0 {
+		t.Fatalf("an empty queue = %+v %d %v", queued, unreadable, err)
+	}
+	f.down = errors.New("workflow authority storage is unavailable")
+	f.admit(t)
+	expired := AdmissionQueueEntryV1{
+		Kind: QueueEntryKind, SchemaVersion: 1, RunID: "admission-expired", ReceiptName: "receipt.json", Cause: QueueCauseBuildWall,
+		QueuedSince: "2026-11-07T17:00:00Z", NextTryAt: "2026-11-07T17:00:30Z", State: QueueStateExpired, ExpiredAt: "2026-11-07T17:30:00Z",
+	}
+	if err := f.controller.writeQueueEntry(expired); err != nil {
+		t.Fatal(err)
+	}
+	queuedDirectory := f.service + "/admissions/queued/"
+	if err := os.WriteFile(queuedDirectory+"admission-unreadable.json", []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(queuedDirectory+".admission-0123", []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadDir(queuedDirectory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queued, unreadable, err := f.controller.QueuedAdmissions()
+	if err != nil || len(queued) != 1 || queued[0].RunID != f.runID || !queued[0].QueuedSince.Equal(f.now) || unreadable != 1 {
+		t.Fatalf("queued = %+v, unreadable %d, %v", queued, unreadable, err)
+	}
+	after, err := os.ReadDir(queuedDirectory)
+	if err != nil || len(after) != len(before) {
+		t.Fatalf("the queue's folder changed: %d entries before, %d after, %v", len(before), len(after), err)
+	}
+	if entry := f.queued(t); entry.Attempts != 0 || entry.State != QueueStateQueued {
+		t.Fatalf("the entry changed: %+v", entry)
+	}
+	var none *Controller
+	if queued, unreadable, err := none.QueuedAdmissions(); err != nil || queued != nil || unreadable != 0 {
+		t.Fatalf("no controller = %+v %d %v", queued, unreadable, err)
+	}
+}

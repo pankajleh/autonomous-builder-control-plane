@@ -1269,6 +1269,17 @@ func serveCommand(args []string, stderr io.Writer) int {
 	if admissions != nil {
 		engines, buildIsolation = admissions, admissions
 	}
+	// GET /v1/capacity (docs/plans/capacity-read.md): builds running and waiting and the slots, for a gauge. Only a
+	// controller that launches builds answers it; without one the route says it is unsupported.
+	var capacityReader serviceapi.CapacityReader
+	if admissions != nil {
+		reader, err := newCapacity(*parallelRuns, catalog, cursors, admissions)
+		if err != nil {
+			fmt.Fprintln(stderr, "construct capacity read")
+			return 1
+		}
+		capacityReader = reader
+	}
 	server, err := serviceapi.NewServer(serviceapi.ServerConfig{
 		RequestLog:    stderr,
 		Activity:      activityService,
@@ -1280,7 +1291,7 @@ func serveCommand(args []string, stderr io.Writer) int {
 		RunProjections: readService, Events: readService, Timeline: timelineService, Evidence: timelineService, Failures: timelineService, Actions: actions,
 		RunAdmission: admissions, DevelopmentRunAdmission: admissions, AdmissionQueue: admissionQueue, Engines: engines, AccountLanes: accountLanes, LaneKeys: laneKeys, Targets: targets,
 		Deployments: deployments, AppHealth: appHealth, StackJobs: stackJobs, ChangeJobs: changeJobs,
-		BuildIsolation: buildIsolation,
+		BuildIsolation: buildIsolation, Capacity: capacityReader,
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, "construct service API")
