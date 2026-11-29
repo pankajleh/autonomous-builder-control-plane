@@ -26,7 +26,7 @@ func everyMessage() []Message {
 	return []Message{
 		&Hello{Protocol: Protocol, InstanceID: "i-0123456789abcdef0", PrivateIP: "10.0.3.7", Market: "spot", Credential: "c", BootID: "b",
 			AbcpSHA256: strings.Repeat("3", 64), Slots: 2, Wall: wall, Ralphex: []Binary{{Path: "/r", SHA256: strings.Repeat("4", 64)}},
-			Tools: []Tool{{Name: "git", Version: "git version 2.43.0"}}, Libraries: []Library{{Path: "/l", Digest: ""}}},
+			Tools: []Tool{{Name: "git", Version: "git version 2.43.0"}}, Sync: []SyncFolder{{Path: "/l", TreeSHA256: strings.Repeat("e", 64)}}},
 		&Welcome{SessionID: strings.Repeat("5", 32), Generation: 3, HeartbeatSeconds: 10, LostAfterSeconds: 30, MaxHeaderBytes: MaxHeaderBytes, MaxBodyBytes: MaxBodyBytes, WindowBytes: WindowBytes},
 		&Refused{Code: "wall_mismatch", Detail: "wall file sha256"},
 		&Heartbeat{Seq: 9, FreeSlots: 1, Dispatches: []DispatchState{{DispatchID: ref.DispatchID, Epoch: ref.Epoch, State: "running"}}, Load1: 0.5, MemAvailableBytes: 1, BuildsFreeBytes: 2},

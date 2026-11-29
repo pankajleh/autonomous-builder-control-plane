@@ -1,0 +1,839 @@
+package builderpool
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/enginelane"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/runtimecatalog"
+)
+
+// No-builder reasons (§3.7).
+const (
+	ReasonOff            = "off"
+	ReasonLane           = "lane"
+	ReasonNoneRegistered = "none_registered"
+	ReasonAllBusy        = "all_busy"
+	ReasonNotOwner       = "not_owner"
+	ReasonHeld           = "held"
+)
+
+var instancePattern = regexp.MustCompile(`^i-([0-9a-f]{8}|[0-9a-f]{17})$`)
+
+// Timing is the pool's clock: monotonic timers only, never a clock compared across machines.
+type Timing struct {
+	Hello, Heartbeat, LostAfter, FactsEvery time.Duration
+}
+
+// DefaultTiming is §3.4 and §3.5's.
+var DefaultTiming = Timing{Hello: 10 * time.Second, Heartbeat: 10 * time.Second, LostAfter: 30 * time.Second, FactsEvery: 10 * time.Minute}
+
+// Config is one pool's serve side.
+type Config struct {
+	Pool Pool
+	// Listener yields builders' connections, transport already applied; nil listens with TLS on the pool file's listen.
+	Listener net.Listener
+	// Root is <service root>/builders.
+	Root string
+	// Dispatch answers reservations; without it every one is no_builder off and no socket is opened.
+	Dispatch bool
+	// Facts computes serve's own facts, at start and every Timing.FactsEvery.
+	Facts func(context.Context) (builderproto.Facts, error)
+	// OwnerCheck proves the process pid holds run runID's active owner lease ownerLeaseID.
+	OwnerCheck func(runID, ownerLeaseID string, pid int) error
+	Log        io.Writer
+	Timing     Timing
+}
+
+// Server is a running pool.
+type Server struct {
+	cfg        Config
+	generation uint64
+	listener   net.Listener
+	socket     net.Listener
+	ctx        context.Context
+	cancel     context.CancelFunc
+	wg         sync.WaitGroup
+
+	mu       sync.Mutex
+	facts    builderproto.Facts
+	builders map[string]*session
+	order    uint64
+	n        uint32
+	leases   map[string]*lease
+	byRun    map[string]*lease
+	runs     map[*builderproto.Conn]bool
+}
+
+type session struct {
+	hello      builderproto.Hello
+	conn       *builderproto.Conn
+	id         string
+	order      uint64
+	used       map[int]*lease
+	draining   bool
+	lost       bool
+	lastMu     sync.Mutex
+	lastSeen   time.Time
+	registered time.Time
+}
+
+func (b *session) touch() {
+	b.lastMu.Lock()
+	b.lastSeen = time.Now()
+	b.lastMu.Unlock()
+}
+
+func (b *session) silentFor() time.Duration {
+	b.lastMu.Lock()
+	defer b.lastMu.Unlock()
+	return time.Since(b.lastSeen)
+}
+
+type lease struct {
+	record  LeaseV1
+	ref     builderproto.Ref
+	builder *session
+	run     *builderproto.Conn
+}
+
+// BuilderInfo is one registered builder, for tests and the capacity read (PR 3).
+type BuilderInfo struct {
+	InstanceID string
+	SessionID  string
+	Slots      int
+	Used       int
+}
+
+// Start writes the next generation, clears the last start's leases, computes serve's facts, then listens.
+func Start(ctx context.Context, cfg Config) (*Server, error) {
+	if cfg.Root == "" || cfg.Facts == nil || cfg.Log == nil {
+		return nil, errors.New("the builder pool needs its folder, its facts and a log")
+	}
+	if cfg.Dispatch && cfg.OwnerCheck == nil {
+		return nil, errors.New("the builder pool's dispatch needs the owner check")
+	}
+	if cfg.Timing == (Timing{}) {
+		cfg.Timing = DefaultTiming
+	}
+	if err := privateFolder(cfg.Root); err != nil {
+		return nil, err
+	}
+	generation, err := nextGeneration(cfg.Root, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	stale, err := clearStaleLeases(cfg.Root)
+	if err != nil {
+		return nil, err
+	}
+	factsCtx, cancelFacts := context.WithTimeout(ctx, time.Minute)
+	facts, err := cfg.Facts(factsCtx)
+	cancelFacts()
+	if err != nil {
+		return nil, fmt.Errorf("serve's own facts: %w", err)
+	}
+	s := &Server{cfg: cfg, generation: generation, facts: facts, builders: map[string]*session{}, leases: map[string]*lease{}, byRun: map[string]*lease{}, runs: map[*builderproto.Conn]bool{}}
+	s.ctx, s.cancel = context.WithCancel(ctx)
+	if cfg.Dispatch {
+		if s.socket, err = listenSocket(cfg.Root); err != nil {
+			return nil, err
+		}
+	}
+	if s.listener = cfg.Listener; s.listener == nil {
+		if s.listener, err = listenTLS(cfg.Pool); err != nil {
+			if s.socket != nil {
+				s.socket.Close()
+			}
+			return nil, err
+		}
+	}
+	if stale > 0 {
+		fmt.Fprintf(cfg.Log, "abcp builder pool stale_leases=%d removed (generation %d fences them)\n", stale, generation-1)
+	}
+	fmt.Fprintf(cfg.Log, "abcp builder pool ready=true listen=%s key_sha256=%s max_builders=%d dispatch=%t generation=%d\n",
+		s.listener.Addr(), cfg.Pool.KeySHA256, cfg.Pool.File.MaxBuilders, cfg.Dispatch, generation)
+	s.wg.Add(2)
+	go s.acceptBuilders()
+	go s.refreshFacts()
+	if s.socket != nil {
+		s.wg.Add(1)
+		go s.acceptRuns()
+	}
+	return s, nil
+}
+
+func listenTLS(pool Pool) (net.Listener, error) {
+	config, err := builderproto.ServerTLS(pool.Key)
+	if err != nil {
+		return nil, err
+	}
+	check, err := pool.PeerCheck()
+	if err != nil {
+		return nil, err
+	}
+	raw, err := net.Listen("tcp", pool.File.Listen)
+	if err != nil {
+		return nil, err
+	}
+	return builderproto.TLSListener(raw, config, check, pool.File.MaxBuilders+4), nil
+}
+
+func listenSocket(root string) (net.Listener, error) {
+	path := filepath.Join(root, socketName)
+	if len(path) > maxSocketPath {
+		return nil, fmt.Errorf("the dispatch socket's path %s is longer than %d bytes", path, maxSocketPath)
+	}
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("%s is there and is not a socket", path)
+		}
+		if err := os.Remove(path); err != nil {
+			return nil, err
+		}
+	}
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		listener.Close()
+		return nil, err
+	}
+	return listener, nil
+}
+
+// Generation answers this start's generation.
+func (s *Server) Generation() uint64 { return s.generation }
+
+// Addr answers the builders' listener's address.
+func (s *Server) Addr() net.Addr { return s.listener.Addr() }
+
+// Builders answers the registered builders.
+func (s *Server) Builders() []BuilderInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]BuilderInfo, 0, len(s.builders))
+	for _, b := range s.builders {
+		out = append(out, BuilderInfo{InstanceID: b.hello.InstanceID, SessionID: b.id, Slots: b.hello.Slots, Used: len(b.used)})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].InstanceID < out[j].InstanceID })
+	return out
+}
+
+// Close stops the listener and the socket and closes every connection.
+func (s *Server) Close() error {
+	s.cancel()
+	err := s.listener.Close()
+	if s.socket != nil {
+		err = errors.Join(err, s.socket.Close())
+	}
+	s.mu.Lock()
+	var conns []*builderproto.Conn
+	for _, b := range s.builders {
+		conns = append(conns, b.conn)
+	}
+	for conn := range s.runs {
+		conns = append(conns, conn)
+	}
+	s.mu.Unlock()
+	for _, conn := range conns {
+		conn.Close()
+	}
+	s.wg.Wait()
+	if s.socket != nil {
+		_ = os.Remove(filepath.Join(s.cfg.Root, socketName))
+	}
+	return err
+}
+
+func (s *Server) logf(format string, args ...any) { fmt.Fprintf(s.cfg.Log, format+"\n", args...) }
+
+func (s *Server) refreshFacts() {
+	defer s.wg.Done()
+	ticker := time.NewTicker(s.cfg.Timing.FactsEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			ctx, cancel := context.WithTimeout(s.ctx, time.Minute)
+			facts, err := s.cfg.Facts(ctx)
+			cancel()
+			if err != nil {
+				s.logf("abcp builder pool facts unchanged: recomputing them failed: %v", err)
+				continue
+			}
+			s.mu.Lock()
+			s.facts = facts
+			s.mu.Unlock()
+		}
+	}
+}
+
+func (s *Server) acceptBuilders() {
+	defer s.wg.Done()
+	for {
+		raw, err := s.listener.Accept()
+		if err != nil {
+			return
+		}
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.serveBuilder(raw)
+		}()
+	}
+}
+
+func randomHex(bytes int) string {
+	buffer := make([]byte, bytes)
+	if _, err := rand.Read(buffer); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(buffer)
+}
+
+// refuse answers a refusal on a connection no reader has yet, then closes it.
+func refuse(raw net.Conn, code, detail string) {
+	header, _ := builderproto.Encode(&builderproto.Refused{Code: code, Detail: detail})
+	_ = raw.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_ = builderproto.WriteFrame(raw, header, nil)
+	raw.Close()
+}
+
+func (s *Server) serveBuilder(raw net.Conn) {
+	peer := builderproto.PeerIP(raw.RemoteAddr())
+	_ = raw.SetReadDeadline(time.Now().Add(s.cfg.Timing.Hello))
+	frame, err := builderproto.ReadFrame(raw)
+	if err != nil {
+		s.logf("abcp builder refused peer=%s reason=%s detail=%q", peer, builderproto.CodeProtocol, "no hello in time, or a frame that does not decode")
+		refuse(raw, builderproto.CodeProtocol, "the first frame must be hello, within its time")
+		return
+	}
+	_ = raw.SetReadDeadline(time.Time{})
+	hello, ok := frame.Message.(*builderproto.Hello)
+	if !ok {
+		s.logf("abcp builder refused peer=%s reason=%s detail=%q", peer, builderproto.CodeProtocol, "the first frame is "+builderproto.TypeOf(frame.Message))
+		refuse(raw, builderproto.CodeProtocol, "the first frame must be hello")
+		return
+	}
+	instance := "-"
+	if instancePattern.MatchString(hello.InstanceID) {
+		instance = hello.InstanceID
+	}
+	code, detail := s.checkHello(hello, peer)
+	conn := builderproto.NewConn(raw)
+	var b *session
+	if code == "" {
+		b, code, detail = s.register(hello, conn)
+	}
+	if code != "" {
+		// The credential is never logged: only that it was refused.
+		s.logf("abcp builder refused peer=%s instance=%s reason=%s detail=%q", peer, instance, code, detail)
+		conn.CloseAfter(&builderproto.Refused{Code: code, Detail: detail}, 5*time.Second)
+		return
+	}
+	_ = conn.Send(&builderproto.Welcome{
+		SessionID: b.id, Generation: s.generation,
+		HeartbeatSeconds: int(s.cfg.Timing.Heartbeat / time.Second), LostAfterSeconds: int(s.cfg.Timing.LostAfter / time.Second),
+		MaxHeaderBytes: builderproto.MaxHeaderBytes, MaxBodyBytes: builderproto.MaxBodyBytes, WindowBytes: builderproto.WindowBytes,
+	}, nil)
+	s.logf("abcp builder registered instance=%s slots=%d session=%s", hello.InstanceID, hello.Slots, b.id[:8])
+	s.runSession(b)
+}
+
+// checkHello compares a hello with serve's own facts, field by field (§3.4), and answers the first refusal.
+func (s *Server) checkHello(hello *builderproto.Hello, peer net.IP) (string, string) {
+	if hello.Protocol != builderproto.Protocol {
+		return builderproto.CodeVersion, "serve speaks " + builderproto.Protocol
+	}
+	if hello.Market != "spot" && hello.Market != "on-demand" || len(hello.BootID) != 36 {
+		return builderproto.CodeProtocol, "market and boot_id are required"
+	}
+	credentialOK := 0
+	for _, credential := range s.cfg.Pool.Credentials {
+		credentialOK |= subtle.ConstantTimeCompare(credential, []byte(hello.Credential))
+	}
+	if credentialOK != 1 {
+		return builderproto.CodeCredential, "the pool credential is not the pool's"
+	}
+	if !instancePattern.MatchString(hello.InstanceID) {
+		return builderproto.CodeInstanceID, "an instance ID is i- and 8 or 17 hex digits"
+	}
+	if ip := net.ParseIP(hello.PrivateIP); ip == nil || peer == nil || !ip.Equal(peer) {
+		return builderproto.CodeAddress, "private_ip is not the connection's address"
+	}
+	if hello.Slots < 1 || hello.Slots > s.cfg.Pool.File.SlotsPerBuilder {
+		return builderproto.CodeSlots, fmt.Sprintf("slots must be between 1 and %d", s.cfg.Pool.File.SlotsPerBuilder)
+	}
+	s.mu.Lock()
+	own := s.facts
+	s.mu.Unlock()
+	if hello.Wall.FileSHA256 != own.Wall.FileSHA256 {
+		return builderproto.CodeWallMismatch, "wall file sha256 " + own.Wall.FileSHA256
+	}
+	if hello.Wall.BwrapSHA256 != own.Wall.BwrapSHA256 || hello.Wall.BwrapVersion != own.Wall.BwrapVersion || !reflect.DeepEqual(normalLinks(hello.Wall.Links), normalLinks(own.Wall.Links)) {
+		return builderproto.CodeBwrapMismatch, fmt.Sprintf("bwrap %s %q and %d system links", own.Wall.BwrapSHA256, own.Wall.BwrapVersion, len(own.Wall.Links))
+	}
+	if hello.AbcpSHA256 != own.AbcpSHA256 {
+		return builderproto.CodeAbcpMismatch, "abcp sha256 " + own.AbcpSHA256
+	}
+	for _, want := range own.Ralphex {
+		found := false
+		for _, got := range hello.Ralphex {
+			if got.Path == want.Path && got.SHA256 == want.SHA256 {
+				found = true
+			}
+		}
+		if !found {
+			return builderproto.CodeRalphexMismatch, want.Path + " sha256 " + want.SHA256
+		}
+	}
+	if diff := differentTool(hello.Tools, own.Tools); diff != "" {
+		return builderproto.CodeToolsMismatch, diff
+	}
+	if hello.Wall.CanariesPresent != 0 {
+		return builderproto.CodeCanaries, fmt.Sprintf("%d of the wall file's canaries exist on the builder", hello.Wall.CanariesPresent)
+	}
+	if hello.Wall.Probe != "passed" {
+		return builderproto.CodeProbe, "the builder's wall probe did not pass"
+	}
+	folders, err := builderproto.ReadSyncManifest(s.cfg.Pool.File.SyncManifestFile)
+	if err != nil {
+		return builderproto.CodeSyncUnavailable, "serve cannot read the packer's sync manifest " + s.cfg.Pool.File.SyncManifestFile
+	}
+	if diff := differentFolder(hello.Sync, folders); diff != "" {
+		return builderproto.CodeSyncMismatch, diff
+	}
+	return "", ""
+}
+
+func normalLinks(links [][2]string) [][2]string {
+	if len(links) == 0 {
+		return nil
+	}
+	return links
+}
+
+func differentTool(got, want []builderproto.Tool) string {
+	index := map[string]string{}
+	for _, tool := range got {
+		index[tool.Name] = tool.Version
+	}
+	if len(got) != len(want) {
+		return fmt.Sprintf("%d tools, serve has %d", len(got), len(want))
+	}
+	for _, tool := range want {
+		if version, ok := index[tool.Name]; !ok || version != tool.Version {
+			return tool.Name + " " + tool.Version
+		}
+	}
+	return ""
+}
+
+func differentFolder(got, want []builderproto.SyncFolder) string {
+	index := map[string]string{}
+	for _, folder := range got {
+		index[folder.Path] = folder.TreeSHA256
+	}
+	for _, folder := range want {
+		if index[folder.Path] != folder.TreeSHA256 {
+			return folder.Path + " tree_sha256 " + folder.TreeSHA256
+		}
+		delete(index, folder.Path)
+	}
+	for path := range index {
+		return path + " is not in the packer's manifest"
+	}
+	return ""
+}
+
+func (s *Server) register(hello *builderproto.Hello, conn *builderproto.Conn) (*session, string, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.builders[hello.InstanceID]; ok {
+		return nil, builderproto.CodeDuplicate, "this instance is connected already, until that session is lost"
+	}
+	if len(s.builders) >= s.cfg.Pool.File.MaxBuilders {
+		return nil, builderproto.CodePoolFull, fmt.Sprintf("%d builders are connected", len(s.builders))
+	}
+	s.order++
+	b := &session{hello: *hello, conn: conn, id: randomHex(16), order: s.order, used: map[int]*lease{}, lastSeen: time.Now(), registered: time.Now()}
+	b.hello.Credential = ""
+	s.builders[hello.InstanceID] = b
+	return b, "", ""
+}
+
+func (s *Server) runSession(b *session) {
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		ticker := time.NewTicker(max(s.cfg.Timing.LostAfter/6, 10*time.Millisecond))
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-b.conn.Done():
+				return
+			case <-ticker.C:
+				if b.silentFor() > s.cfg.Timing.LostAfter {
+					s.lose(b, "heartbeat")
+					return
+				}
+			}
+		}
+	}()
+	for {
+		frame, err := b.conn.Receive()
+		if err != nil {
+			s.lose(b, "connection")
+			return
+		}
+		b.touch()
+		switch message := frame.Message.(type) {
+		case *builderproto.Heartbeat:
+			s.mu.Lock()
+			b.draining = message.Draining
+			s.mu.Unlock()
+			_ = b.conn.Send(&builderproto.HeartbeatAck{Seq: message.Seq}, nil)
+		case *builderproto.Notice:
+			// PR 4 drains the builder and moves its dispatches; PR 2 records it.
+			s.logf("abcp builder notice instance=%s kind=%s", b.hello.InstanceID, strings.ReplaceAll(message.Kind, " ", "_"))
+		case *builderproto.Bye:
+			s.lose(b, "connection")
+			return
+		case *builderproto.Credit, *builderproto.Prepared, *builderproto.Started, *builderproto.Output, *builderproto.Exit,
+			*builderproto.Failed, *builderproto.Released, *builderproto.Stale:
+			s.fromBuilder(b, frame)
+		default:
+			s.logf("abcp builder closed instance=%s reason=protocol detail=%q", b.hello.InstanceID, "a "+builderproto.TypeOf(frame.Message)+" frame from a builder")
+			b.conn.Close()
+			s.lose(b, "connection")
+			return
+		}
+	}
+}
+
+// lose declares a builder lost: its dispatches get lost, and (PR 2) their leases are freed at once, since their runs
+// fail.
+func (s *Server) lose(b *session, reason string) {
+	s.mu.Lock()
+	if b.lost {
+		s.mu.Unlock()
+		return
+	}
+	b.lost = true
+	if s.builders[b.hello.InstanceID] == b {
+		delete(s.builders, b.hello.InstanceID)
+	}
+	var lost []*lease
+	for _, l := range b.used {
+		lost = append(lost, l)
+		delete(s.leases, l.ref.DispatchID)
+		delete(s.byRun, l.record.RunID)
+	}
+	b.used = map[int]*lease{}
+	s.mu.Unlock()
+	b.conn.Close()
+	for _, l := range lost {
+		if err := removeLease(s.cfg.Root, l.record.RunID); err != nil {
+			s.logf("abcp builder pool lease not removed run=%s: %v", l.record.RunID, err)
+		}
+		s.mu.Lock()
+		run := l.run
+		s.mu.Unlock()
+		if run != nil {
+			_ = run.Send(&builderproto.Lost{Ref: l.ref, Reason: reason}, nil)
+		}
+	}
+	s.logf("abcp builder lost instance=%s after=%s dispatches=%d", b.hello.InstanceID, b.silentFor().Round(time.Second), len(lost))
+}
+
+// fromBuilder relays a builder's dispatch frame to its run, only when its dispatch and epoch are a current lease's on
+// this builder; anything else is answered stale and dropped.
+func (s *Server) fromBuilder(b *session, frame builderproto.Frame) {
+	message := frame.Message.(builderproto.DispatchMessage)
+	ref := message.DispatchRef()
+	s.mu.Lock()
+	l := s.leases[ref.DispatchID]
+	current := l != nil && l.ref.Epoch == ref.Epoch && l.builder == b
+	var run *builderproto.Conn
+	if current {
+		run = l.run
+	}
+	s.mu.Unlock()
+	if !current {
+		if _, stale := message.(*builderproto.Stale); !stale {
+			_ = b.conn.Send(&builderproto.Stale{Ref: ref}, nil)
+		}
+		return
+	}
+	if run != nil {
+		_ = run.SendRaw(frame.Header, frame.Body)
+	}
+	if _, released := message.(*builderproto.Released); released {
+		s.free(l)
+	}
+}
+
+func (s *Server) free(l *lease) {
+	s.mu.Lock()
+	if s.leases[l.ref.DispatchID] != l {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.leases, l.ref.DispatchID)
+	delete(s.byRun, l.record.RunID)
+	if l.builder.used[l.record.Slot] == l {
+		delete(l.builder.used, l.record.Slot)
+	}
+	s.mu.Unlock()
+	if err := removeLease(s.cfg.Root, l.record.RunID); err != nil {
+		s.logf("abcp builder pool lease not removed run=%s: %v", l.record.RunID, err)
+	}
+}
+
+func (s *Server) acceptRuns() {
+	defer s.wg.Done()
+	for {
+		raw, err := s.socket.Accept()
+		if err != nil {
+			return
+		}
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.serveRun(raw)
+		}()
+	}
+}
+
+func (s *Server) serveRun(raw net.Conn) {
+	uid, pid, credErr := peerCredentials(raw)
+	_ = raw.SetReadDeadline(time.Now().Add(s.cfg.Timing.Hello))
+	frame, err := builderproto.ReadFrame(raw)
+	if err != nil {
+		raw.Close()
+		return
+	}
+	_ = raw.SetReadDeadline(time.Time{})
+	reserve, ok := frame.Message.(*builderproto.Reserve)
+	if !ok || runtimecatalog.ValidateIdentifier(reserve.RunID) != nil || !builderproto.ValidDigest(reserve.OwnerLeaseID) ||
+		!enginelane.ValidName(reserve.Lane) || !builderproto.ValidDigest(reserve.RepositoryIdentityDigest) {
+		raw.Close()
+		return
+	}
+	conn := builderproto.NewConn(raw)
+	s.mu.Lock()
+	s.runs[conn] = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.runs, conn)
+		s.mu.Unlock()
+		conn.Close()
+	}()
+	reason, l := ReasonNotOwner, (*lease)(nil)
+	if credErr == nil && uid == os.Getuid() {
+		reason, l = s.reserve(reserve, pid, conn)
+	}
+	if l == nil {
+		free := s.freeSlots()
+		s.logf("abcp builder pool no_builder run=%s reason=%s free=%d", reserve.RunID, reason, free)
+		conn.CloseAfter(&builderproto.NoBuilder{Reason: reason, Free: free}, 5*time.Second)
+		return
+	}
+	s.mu.Lock()
+	facts := l.builder.hello.Wall
+	abcp := l.builder.hello.AbcpSHA256
+	s.mu.Unlock()
+	_ = conn.Send(&builderproto.Reserved{Ref: l.ref, InstanceID: l.record.InstanceID, Slot: l.record.Slot, AbcpSHA256: abcp, Wall: facts}, nil)
+	s.logf("abcp builder pool reserved run=%s instance=%s slot=%d epoch=%d", l.record.RunID, l.record.InstanceID, l.record.Slot, l.ref.Epoch)
+	s.relayFromRun(l, conn)
+}
+
+func (s *Server) freeSlots() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	free := 0
+	for _, b := range s.builders {
+		if !b.lost && !b.draining {
+			free += b.hello.Slots - len(b.used)
+		}
+	}
+	return free
+}
+
+// reserve picks the busiest builder that still has a free slot, oldest registration first (pack, don't spread), and
+// writes its lease, with a new epoch, before reserved is answered.
+func (s *Server) reserve(request *builderproto.Reserve, pid int, conn *builderproto.Conn) (string, *lease) {
+	if !s.cfg.Dispatch {
+		return ReasonOff, nil
+	}
+	pooled := false
+	for _, lane := range s.cfg.Pool.File.Lanes {
+		pooled = pooled || lane == request.Lane
+	}
+	if !pooled {
+		return ReasonLane, nil
+	}
+	if err := s.cfg.OwnerCheck(request.RunID, request.OwnerLeaseID, pid); err != nil {
+		return ReasonNotOwner, nil
+	}
+	s.mu.Lock()
+	if _, held := s.byRun[request.RunID]; held {
+		s.mu.Unlock()
+		return ReasonHeld, nil
+	}
+	if len(s.builders) == 0 {
+		s.mu.Unlock()
+		return ReasonNoneRegistered, nil
+	}
+	var best *session
+	for _, b := range s.builders {
+		if b.lost || b.draining || len(b.used) >= b.hello.Slots {
+			continue
+		}
+		if best == nil || len(b.used) > len(best.used) || len(b.used) == len(best.used) && b.order < best.order {
+			best = b
+		}
+	}
+	if best == nil {
+		s.mu.Unlock()
+		return ReasonAllBusy, nil
+	}
+	slot := 0
+	for best.used[slot] != nil {
+		slot++
+	}
+	s.n++
+	ref := builderproto.Ref{DispatchID: randomHex(16), Epoch: s.generation<<32 | uint64(s.n)}
+	l := &lease{ref: ref, builder: best, run: conn, record: LeaseV1{
+		RunID: request.RunID, OwnerLeaseID: request.OwnerLeaseID, InstanceID: best.hello.InstanceID, Slot: slot,
+		DispatchID: ref.DispatchID, Epoch: ref.Epoch, State: leaseReserved, At: time.Now().UTC(),
+	}}
+	best.used[slot] = l
+	s.byRun[request.RunID] = l
+	s.mu.Unlock()
+	writeErr := writeLease(s.cfg.Root, l.record)
+	s.mu.Lock()
+	if writeErr != nil || best.lost {
+		if best.used[slot] == l {
+			delete(best.used, slot)
+		}
+		delete(s.byRun, request.RunID)
+		s.mu.Unlock()
+		_ = removeLease(s.cfg.Root, request.RunID)
+		if writeErr != nil {
+			s.logf("abcp builder pool lease not written run=%s: %v", request.RunID, writeErr)
+		}
+		return ReasonAllBusy, nil
+	}
+	s.leases[ref.DispatchID] = l
+	s.mu.Unlock()
+	return "", l
+}
+
+var fromRun = map[string]bool{"dispatch": true, "data": true, "end": true, "credit": true, "start": true, "cancel": true, "release": true, "stale": true}
+
+// relayFromRun relays the run's dispatch frames to its builder, only for the run's current lease; a frame for another
+// dispatch or epoch is answered stale and dropped. A run whose socket closes has its command cancelled and its slot
+// released by serve.
+func (s *Server) relayFromRun(l *lease, conn *builderproto.Conn) {
+	defer s.runGone(l)
+	for {
+		frame, err := conn.Receive()
+		if err != nil {
+			return
+		}
+		message, ok := frame.Message.(builderproto.DispatchMessage)
+		if !ok || !fromRun[builderproto.TypeOf(frame.Message)] {
+			return
+		}
+		ref := message.DispatchRef()
+		if _, stale := message.(*builderproto.Stale); stale {
+			// The run refused a frame serve relayed: serve relays only the lease's, so the two disagree; it is recorded.
+			s.logf("abcp builder pool run=%s refused a relayed frame as stale epoch=%d", l.record.RunID, ref.Epoch)
+			continue
+		}
+		s.mu.Lock()
+		current := s.leases[l.ref.DispatchID] == l && ref == l.ref
+		builder := l.builder
+		s.mu.Unlock()
+		if !current {
+			_ = conn.Send(&builderproto.Stale{Ref: ref}, nil)
+			continue
+		}
+		switch message := message.(type) {
+		case *builderproto.Dispatch:
+			if message.RunID != l.record.RunID || message.Slot != l.record.Slot {
+				return
+			}
+			s.setState(l, leaseDispatched)
+		case *builderproto.Release:
+			s.mu.Lock()
+			undispatched := l.record.State == leaseReserved
+			s.mu.Unlock()
+			if undispatched {
+				// Nothing reached the builder: the slot is free at once.
+				s.free(l)
+				_ = conn.Send(&builderproto.Released{Ref: l.ref, Removed: true}, nil)
+				continue
+			}
+			s.setState(l, leaseReleasing)
+		}
+		_ = builder.conn.SendRaw(frame.Header, frame.Body)
+	}
+}
+
+func (s *Server) setState(l *lease, state string) {
+	s.mu.Lock()
+	if l.record.State == state || s.leases[l.ref.DispatchID] != l {
+		s.mu.Unlock()
+		return
+	}
+	l.record.State, l.record.At = state, time.Now().UTC()
+	record := l.record
+	s.mu.Unlock()
+	if err := writeLease(s.cfg.Root, record); err != nil {
+		s.logf("abcp builder pool lease not written run=%s: %v", record.RunID, err)
+	}
+}
+
+// runGone is a run's socket closing: an unreleased lease's command is cancelled and its slot released.
+func (s *Server) runGone(l *lease) {
+	s.mu.Lock()
+	l.run = nil
+	current := s.leases[l.ref.DispatchID] == l
+	releasing, undispatched := l.record.State == leaseReleasing, l.record.State == leaseReserved
+	builder := l.builder
+	s.mu.Unlock()
+	if !current || releasing {
+		return
+	}
+	if undispatched {
+		s.free(l)
+		return
+	}
+	_ = builder.conn.Send(&builderproto.Cancel{Ref: l.ref, Reason: "interrupted"}, nil)
+	_ = builder.conn.Send(&builderproto.Release{Ref: l.ref}, nil)
+	s.setState(l, leaseReleasing)
+}

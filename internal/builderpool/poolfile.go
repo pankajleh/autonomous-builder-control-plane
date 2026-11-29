@@ -1,0 +1,215 @@
+// Package builderpool is abcp serve's side of the builder pool (docs/plans/builder-pool-protocol.md): the pool file,
+// the TLS listener builders register on, the registry and its heartbeats, builder slot leases with epochs, and the
+// local socket abcp run reserves a slot on and serve relays its dispatch through. abcp run's client of that socket is
+// here too (client.go). Without --builder-pool-file none of it runs.
+package builderpool
+
+import (
+	"crypto/ed25519"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"path/filepath"
+
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/enginelane"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/serviceapi"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/strictjson"
+)
+
+const (
+	// MaxPoolFileBytes bounds the pool file.
+	MaxPoolFileBytes = 64 << 10
+	// MaxBuilders bounds max_builders; MaxSlotsPerBuilder a builder's slots.
+	MaxBuilders        = 200
+	MaxSlotsPerBuilder = 8
+	maxAllowedPeers    = 16
+	maxKeyFileBytes    = 4 << 10
+)
+
+// PoolFileV1 is the protected file `abcp serve --builder-pool-file` names (0600, the controller's user, strict JSON).
+type PoolFileV1 struct {
+	SchemaVersion int `json:"schema_version"`
+	// Listen is the private (RFC 1918) or loopback address and port builders connect to; never a wildcard or a public
+	// address. Loopback is for tests: there, peers on loopback are accepted.
+	Listen string `json:"listen"`
+	// AllowedPeers are the builders' subnets. A peer outside them, or at one of serve's own addresses (a build on
+	// df-live-1 shares its network), is closed before TLS.
+	AllowedPeers []string `json:"allowed_peers"`
+	// TLSKeyFile is serve's Ed25519 key (PKCS#8 PEM, 0600): abcp-config/builder-pool/server.key. Builders pin it.
+	TLSKeyFile string `json:"tls_key_file"`
+	// CredentialFiles are the pool credential's copies (one, or two during a rotation), each read like the bearer token.
+	CredentialFiles []string `json:"credential_files"`
+	// SyncManifestFile is the packer's manifest of the synced folders' tree digests on df-live-1, read at each
+	// registration; without it no builder registers.
+	SyncManifestFile string `json:"sync_manifest_file"`
+	MaxBuilders      int    `json:"max_builders"`
+	SlotsPerBuilder  int    `json:"slots_per_builder"`
+	// Lanes are the API-key engine lanes whose builds may go to a builder; never an account lane.
+	Lanes []string `json:"lanes"`
+	// Dispatch sends builds to builders. PR 2 refuses true: its builds would bring nothing back.
+	Dispatch bool `json:"dispatch"`
+}
+
+// Pool is a loaded, checked pool file with its key and credentials.
+type Pool struct {
+	File        PoolFileV1
+	Key         ed25519.PrivateKey
+	KeySHA256   string
+	Credentials [][]byte
+	Peers       builderproto.PeerCheck
+}
+
+// ErrDispatchNotYet says the pool file asks for dispatch, which PR 3 brings.
+var ErrDispatchNotYet = errors.New(`"dispatch": true is not accepted yet: a build on a builder brings nothing back until PR 3`)
+
+// Load reads and checks the pool file, its key and its credentials. accountLanes are refused in lanes.
+func Load(path string, accountLanes []string) (Pool, error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return Pool{}, errors.New("the pool file path must be absolute and clean")
+	}
+	data, err := enginelane.ReadPrivate(path, MaxPoolFileBytes)
+	if err != nil {
+		return Pool{}, fmt.Errorf("pool file: %v", err)
+	}
+	var file PoolFileV1
+	if err := strictjson.Decode(data, &file); err != nil {
+		return Pool{}, errors.New("pool file does not decode")
+	}
+	if file.SchemaVersion != 1 {
+		return Pool{}, errors.New("pool file schema_version must be 1")
+	}
+	if file.Dispatch {
+		return Pool{}, ErrDispatchNotYet
+	}
+	if err := checkListen(file.Listen); err != nil {
+		return Pool{}, err
+	}
+	if len(file.AllowedPeers) == 0 || len(file.AllowedPeers) > maxAllowedPeers {
+		return Pool{}, fmt.Errorf("allowed_peers must name 1 to %d subnets", maxAllowedPeers)
+	}
+	peers, err := builderproto.AllowedPeers(file.AllowedPeers)
+	if err != nil {
+		return Pool{}, err
+	}
+	if file.MaxBuilders < 1 || file.MaxBuilders > MaxBuilders {
+		return Pool{}, fmt.Errorf("max_builders must be between 1 and %d", MaxBuilders)
+	}
+	if file.SlotsPerBuilder < 1 || file.SlotsPerBuilder > MaxSlotsPerBuilder {
+		return Pool{}, fmt.Errorf("slots_per_builder must be between 1 and %d", MaxSlotsPerBuilder)
+	}
+	if !filepath.IsAbs(file.SyncManifestFile) || filepath.Clean(file.SyncManifestFile) != file.SyncManifestFile {
+		return Pool{}, errors.New("sync_manifest_file must be an absolute clean path")
+	}
+	if len(file.Lanes) == 0 {
+		return Pool{}, errors.New("lanes must name the API-key engine lanes builds may go to builders on")
+	}
+	account := map[string]bool{}
+	for _, lane := range accountLanes {
+		account[lane] = true
+	}
+	seen := map[string]bool{}
+	for _, lane := range file.Lanes {
+		if !enginelane.ValidName(lane) || seen[lane] || account[lane] {
+			return Pool{}, fmt.Errorf("lane %q is not an API-key engine lane named once", lane)
+		}
+		seen[lane] = true
+	}
+	if !filepath.IsAbs(file.TLSKeyFile) || filepath.Clean(file.TLSKeyFile) != file.TLSKeyFile {
+		return Pool{}, errors.New("tls_key_file must be an absolute clean path")
+	}
+	keyData, err := enginelane.ReadPrivate(file.TLSKeyFile, maxKeyFileBytes)
+	if err != nil {
+		return Pool{}, fmt.Errorf("tls_key_file: %v", err)
+	}
+	key, err := builderproto.ParseServerKey(keyData)
+	if err != nil {
+		return Pool{}, err
+	}
+	pin, err := builderproto.KeySHA256(key.Public())
+	if err != nil {
+		return Pool{}, err
+	}
+	if len(file.CredentialFiles) < 1 || len(file.CredentialFiles) > 2 {
+		return Pool{}, errors.New("credential_files must name one or two files")
+	}
+	pool := Pool{File: file, Key: key, KeySHA256: pin, Peers: peers}
+	for _, credentialFile := range file.CredentialFiles {
+		credential, err := serviceapi.ReadProtectedToken(credentialFile)
+		if err != nil {
+			// Never the value: only that the file did not read.
+			return Pool{}, errors.New("a pool credential file does not read as a protected token of 32 to 512 bytes")
+		}
+		pool.Credentials = append(pool.Credentials, []byte(credential))
+	}
+	return pool, nil
+}
+
+func checkListen(listen string) error {
+	address, err := netip.ParseAddrPort(listen)
+	if err != nil || address.Port() == 0 {
+		return errors.New("listen must be an IP address and a port")
+	}
+	ip := address.Addr()
+	if ip.IsUnspecified() || !(ip.IsPrivate() || ip.IsLoopback()) || !ip.Is4() && !ip.Is6() {
+		return errors.New("listen must be a private (RFC 1918) or loopback address, never a wildcard or a public one")
+	}
+	return nil
+}
+
+// ownAddresses answers this host's addresses, so a peer at one of them (a build on df-live-1) is refused. A listener
+// on loopback, which only this host reaches, keeps loopback peers: that is how tests run.
+func ownAddresses(listen string) (map[netip.Addr]bool, error) {
+	own := map[netip.Addr]bool{}
+	addresses, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, err
+	}
+	loopbackListen := false
+	if address, err := netip.ParseAddrPort(listen); err == nil {
+		loopbackListen = address.Addr().IsLoopback()
+	}
+	for _, address := range addresses {
+		prefix, err := netip.ParsePrefix(address.String())
+		if err != nil {
+			continue
+		}
+		ip := prefix.Addr().Unmap()
+		if loopbackListen && ip.IsLoopback() {
+			continue
+		}
+		own[ip] = true
+	}
+	if !loopbackListen {
+		own[netip.MustParseAddr("127.0.0.1")], own[netip.IPv6Loopback()] = true, true
+	}
+	return own, nil
+}
+
+// PeerCheck answers the listener's check: in allowed_peers, and not at one of serve's own addresses.
+func (p Pool) PeerCheck() (builderproto.PeerCheck, error) {
+	own, err := ownAddresses(p.File.Listen)
+	if err != nil {
+		return nil, err
+	}
+	return func(ip net.IP) bool {
+		address, ok := netip.AddrFromSlice(ip)
+		if !ok {
+			return false
+		}
+		address = address.Unmap()
+		if own[address] {
+			return false
+		}
+		if !p.File.loopbackListen() && address.IsLoopback() {
+			return false
+		}
+		return p.Peers(ip)
+	}, nil
+}
+
+func (f PoolFileV1) loopbackListen() bool {
+	address, err := netip.ParseAddrPort(f.Listen)
+	return err == nil && address.Addr().IsLoopback()
+}

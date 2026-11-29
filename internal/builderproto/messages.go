@@ -56,19 +56,19 @@ type Tool struct {
 	Version string `json:"version"`
 }
 
-// Library is a library folder and its sync manifest's digest (empty until Stream B's sync writes one).
-type Library struct {
-	Path   string `json:"path"`
-	Digest string `json:"digest"`
+// SyncFolder is one synced folder (a library or a tool folder) and its tree digest, as the packer's manifest names it.
+type SyncFolder struct {
+	Path       string `json:"path"`
+	TreeSHA256 string `json:"tree_sha256"`
 }
 
-// Facts are what registration compares, a builder's in hello and serve's own (§3.4).
+// Facts are what registration compares, a builder's in hello and serve's own (§3.4). Serve's synced folders are not
+// re-hashed: they come from the packer's manifest at each registration (ReadSyncManifest).
 type Facts struct {
 	AbcpSHA256 string    `json:"abcp_sha256"`
 	Wall       WallFacts `json:"wall"`
 	Ralphex    []Binary  `json:"ralphex"`
 	Tools      []Tool    `json:"tools"`
-	Libraries  []Library `json:"libraries"`
 }
 
 // Connection messages, between a builder and serve.
@@ -86,7 +86,8 @@ type Hello struct {
 	Wall       WallFacts `json:"wall"`
 	Ralphex    []Binary  `json:"ralphex"`
 	Tools      []Tool    `json:"tools"`
-	Libraries  []Library `json:"libraries"`
+	// Sync are the folders the builder's boot sync extracted, from the manifest it extracted them by.
+	Sync []SyncFolder `json:"sync"`
 }
 
 type Welcome struct {
@@ -145,6 +146,36 @@ type Bye struct {
 	Base
 	Reason string `json:"reason"`
 }
+
+// Refusal codes (§3.3). A builder exits 3 on the codes a re-sync from df-live-1 fixes (ResyncFixes), 4 on those only a
+// new image fixes (ImageFixes), and retries the rest with backoff.
+const (
+	CodeProtocol        = "protocol"
+	CodeVersion         = "version"
+	CodeCredential      = "credential"
+	CodeInstanceID      = "instance_id"
+	CodeAddress         = "address"
+	CodeDuplicate       = "duplicate"
+	CodePoolFull        = "pool_full"
+	CodeSlots           = "slots"
+	CodeWallMismatch    = "wall_mismatch"
+	CodeBwrapMismatch   = "bwrap_mismatch"
+	CodeAbcpMismatch    = "abcp_mismatch"
+	CodeRalphexMismatch = "ralphex_mismatch"
+	CodeToolsMismatch   = "tools_mismatch"
+	CodeSyncMismatch    = "sync_mismatch"
+	CodeSyncUnavailable = "sync_manifest_unavailable"
+	CodeCanaries        = "canaries_present"
+	CodeProbe           = "probe"
+)
+
+// ResyncFixes are the refusals a re-sync from df-live-1 fixes (the packer packs serve's running abcp, the tools, the
+// libraries, Ralphex and the wall file); ImageFixes those only a new image fixes (bubblewrap is held in the image, and a
+// canary existing is the image's).
+var (
+	ResyncFixes = map[string]bool{CodeAbcpMismatch: true, CodeWallMismatch: true, CodeRalphexMismatch: true, CodeToolsMismatch: true, CodeSyncMismatch: true}
+	ImageFixes  = map[string]bool{CodeBwrapMismatch: true, CodeCanaries: true}
+)
 
 // Reservation messages, between abcp run and serve on the local socket.
 
@@ -228,6 +259,17 @@ type ReadPathSpec struct {
 	App    string `json:"app"`
 }
 
+// SignInKindCodexAPIKey is a Codex sign-in file in API-key form: the builder makes it from the lane's key in the start
+// frame's environment alone (OPENAI_API_KEY and auth_mode), in its runtime folder, and shows it at Target writable.
+const SignInKindCodexAPIKey = "codex_api_key"
+
+// SignInSpec is the engine's sign-in file a builder makes from the lane's key; a sign-in with tokens is never sent.
+type SignInSpec struct {
+	Kind     string `json:"kind"`
+	Target   string `json:"target"`
+	AuthMode string `json:"auth_mode,omitempty"`
+}
+
 type Dispatch struct {
 	Base
 	Ref
@@ -239,6 +281,7 @@ type Dispatch struct {
 	Files          []FileSpec      `json:"files"`
 	Folders        []FolderSpec    `json:"folders"`
 	ReadPaths      []ReadPathSpec  `json:"read_paths"`
+	SignIn         *SignInSpec     `json:"sign_in,omitempty"`
 	Ralphex        Binary          `json:"ralphex"`
 	WallFileSHA256 string          `json:"wall_file_sha256"`
 }
