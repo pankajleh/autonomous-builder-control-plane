@@ -156,7 +156,7 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		}
 	}
 	if s.listener = cfg.Listener; s.listener == nil {
-		if s.listener, err = listenTLS(cfg.Pool); err != nil {
+		if s.listener, err = listenTLS(cfg.Pool, s.logf); err != nil {
 			if s.socket != nil {
 				s.socket.Close()
 			}
@@ -178,7 +178,7 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	return s, nil
 }
 
-func listenTLS(pool Pool) (net.Listener, error) {
+func listenTLS(pool Pool, log func(string, ...any)) (net.Listener, error) {
 	config, err := builderproto.ServerTLS(pool.Key)
 	if err != nil {
 		return nil, err
@@ -191,7 +191,7 @@ func listenTLS(pool Pool) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	return builderproto.TLSListener(raw, config, check, pool.File.MaxBuilders+4), nil
+	return builderproto.TLSListener(raw, config, check, pool.File.MaxBuilders+4, log), nil
 }
 
 func listenSocket(root string) (net.Listener, error) {
@@ -319,9 +319,11 @@ func refuse(raw net.Conn, code, detail string) {
 }
 
 func (s *Server) serveBuilder(raw net.Conn) {
+	// The connection holds its pending slot until its hello is answered.
+	defer builderproto.Settle(raw)
 	peer := builderproto.PeerIP(raw.RemoteAddr())
 	_ = raw.SetReadDeadline(time.Now().Add(s.cfg.Timing.Hello))
-	frame, err := builderproto.ReadFrame(raw)
+	frame, err := builderproto.ReadFirstFrame(raw)
 	if err != nil {
 		s.logf("abcp builder refused peer=%s reason=%s detail=%q", peer, builderproto.CodeProtocol, "no hello in time, or a frame that does not decode")
 		refuse(raw, builderproto.CodeProtocol, "the first frame must be hello, within its time")
@@ -356,6 +358,7 @@ func (s *Server) serveBuilder(raw net.Conn) {
 		MaxHeaderBytes: builderproto.MaxHeaderBytes, MaxBodyBytes: builderproto.MaxBodyBytes, WindowBytes: builderproto.WindowBytes,
 	}, nil)
 	s.logf("abcp builder registered instance=%s slots=%d session=%s", hello.InstanceID, hello.Slots, b.id[:8])
+	builderproto.Settle(raw)
 	s.runSession(b)
 }
 
@@ -663,8 +666,16 @@ func (s *Server) acceptRuns() {
 
 func (s *Server) serveRun(raw net.Conn) {
 	uid, pid, credErr := peerCredentials(raw)
+	if credErr != nil || uid != os.Getuid() {
+		// Another user's process is answered without its frame being read.
+		header, _ := builderproto.Encode(&builderproto.NoBuilder{Reason: ReasonNotOwner})
+		_ = raw.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		_ = builderproto.WriteFrame(raw, header, nil)
+		raw.Close()
+		return
+	}
 	_ = raw.SetReadDeadline(time.Now().Add(s.cfg.Timing.Hello))
-	frame, err := builderproto.ReadFrame(raw)
+	frame, err := builderproto.ReadFirstFrame(raw)
 	if err != nil {
 		raw.Close()
 		return
@@ -686,10 +697,7 @@ func (s *Server) serveRun(raw net.Conn) {
 		s.mu.Unlock()
 		conn.Close()
 	}()
-	reason, l := ReasonNotOwner, (*lease)(nil)
-	if credErr == nil && uid == os.Getuid() {
-		reason, l = s.reserve(reserve, pid, conn)
-	}
+	reason, l := s.reserve(reserve, pid, conn)
 	if l == nil {
 		free := s.freeSlots()
 		s.logf("abcp builder pool no_builder run=%s reason=%s free=%d", reserve.RunID, reason, free)

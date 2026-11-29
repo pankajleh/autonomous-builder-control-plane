@@ -309,7 +309,7 @@ func serveTLS(t *testing.T, key ed25519.PrivateKey, allowed PeerCheck) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	listener := TLSListener(raw, config, allowed, 4)
+	listener := TLSListener(raw, config, allowed, 4, nil)
 	t.Cleanup(func() { listener.Close() })
 	go func() {
 		for {
@@ -318,10 +318,8 @@ func serveTLS(t *testing.T, key ed25519.PrivateKey, allowed PeerCheck) string {
 				return
 			}
 			go func() {
-				c := NewConn(conn)
-				_ = c.Send(&Bye{Reason: "hello"}, nil)
-				time.Sleep(100 * time.Millisecond)
-				c.Close()
+				// Each connection is answered and closed at once: a peer holds at most two at a time.
+				NewConn(conn).CloseAfter(&Bye{Reason: "hello"}, time.Second)
 			}()
 		}
 	}()

@@ -17,6 +17,9 @@ const (
 	// MaxHeaderBytes bounds a frame's header, MaxBodyBytes its body.
 	MaxHeaderBytes = 64 << 10
 	MaxBodyBytes   = 1 << 20
+	// MaxHelloBytes bounds the first frame of a connection, read before anyone is authenticated (hello, reserve); it
+	// carries no body. A live builder's hello is about 5 KiB.
+	MaxHelloBytes = 16 << 10
 	// ChunkBytes bounds one data or output frame's body; WindowBytes is each stream's credit window.
 	ChunkBytes  = 256 << 10
 	WindowBytes = 1 << 20
@@ -53,6 +56,24 @@ func WriteFrame(w io.Writer, header, body []byte) error {
 // ReadRaw reads one frame's header and body, refusing either past its limit before reading it. A connection that ends
 // between frames answers io.EOF; one that ends inside a frame answers ErrFrame.
 func ReadRaw(r io.Reader) (header, body []byte, err error) {
+	return readRaw(r, MaxHeaderBytes, MaxBodyBytes)
+}
+
+// ReadFirstFrame reads a connection's first frame, before anyone is authenticated: a header of at most MaxHelloBytes
+// and no body, both refused from their lengths before anything is allocated.
+func ReadFirstFrame(r io.Reader) (Frame, error) {
+	header, body, err := readRaw(r, MaxHelloBytes, 0)
+	if err != nil {
+		return Frame{}, err
+	}
+	message, err := Decode(header, body)
+	if err != nil {
+		return Frame{}, err
+	}
+	return Frame{Header: header, Body: body, Message: message}, nil
+}
+
+func readRaw(r io.Reader, maxHeader, maxBody uint32) (header, body []byte, err error) {
 	var size [4]byte
 	if _, err := io.ReadFull(r, size[:]); err != nil {
 		if errors.Is(err, io.EOF) {
@@ -61,7 +82,7 @@ func ReadRaw(r io.Reader) (header, body []byte, err error) {
 		return nil, nil, fmt.Errorf("%w: cut frame: %v", ErrFrame, err)
 	}
 	headerLength := binary.BigEndian.Uint32(size[:])
-	if headerLength == 0 || headerLength > MaxHeaderBytes {
+	if headerLength == 0 || headerLength > maxHeader {
 		return nil, nil, fmt.Errorf("%w: header of %d bytes", ErrFrame, headerLength)
 	}
 	header = make([]byte, headerLength)
@@ -72,7 +93,7 @@ func ReadRaw(r io.Reader) (header, body []byte, err error) {
 		return nil, nil, fmt.Errorf("%w: cut frame: %v", ErrFrame, err)
 	}
 	bodyLength := binary.BigEndian.Uint32(size[:])
-	if bodyLength > MaxBodyBytes {
+	if bodyLength > maxBody {
 		return nil, nil, fmt.Errorf("%w: body of %d bytes", ErrFrame, bodyLength)
 	}
 	if bodyLength > 0 {

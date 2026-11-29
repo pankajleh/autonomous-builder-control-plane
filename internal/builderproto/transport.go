@@ -21,6 +21,8 @@ import (
 	"math/big"
 	"net"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 )
 
@@ -185,6 +187,10 @@ func PeerIP(address net.Addr) net.IP {
 	return net.ParseIP(host)
 }
 
+// MaxConnectionsPerPeer bounds one peer address's connections at once: a builder's own, and its reconnect while serve
+// has not yet seen the first one lost.
+const MaxConnectionsPerPeer = 2
+
 type tlsListener struct {
 	inner   net.Listener
 	config  *tls.Config
@@ -193,41 +199,93 @@ type tlsListener struct {
 	ready   chan net.Conn
 	done    chan struct{}
 	err     chan error
+	logf    func(string, ...any)
+
+	mu    sync.Mutex
+	peers map[string]int
 }
 
-// TLSListener wraps a TCP listener: a peer outside allowed is closed before TLS, at most handshakes handshakes run at
-// once (HandshakeTimeout each), and Accept answers only connections whose handshake finished.
-func TLSListener(inner net.Listener, config *tls.Config, allowed PeerCheck, handshakes int) net.Listener {
-	l := &tlsListener{inner: inner, config: config, allowed: allowed, slots: make(chan struct{}, handshakes),
-		ready: make(chan net.Conn), done: make(chan struct{}), err: make(chan error, 1)}
+// TLSListener wraps a TCP listener: a peer outside allowed, or with MaxConnectionsPerPeer connections already, is
+// closed before TLS; at most pending connections are before their first frame at once (their handshake, HandshakeTimeout,
+// then their wait for hello), each holding its slot until Settle or Close; and Accept answers only connections whose
+// handshake finished. A temporary accept error (too many open files, an aborted connection) is retried with backoff and
+// logged at most once a minute, through logf.
+func TLSListener(inner net.Listener, config *tls.Config, allowed PeerCheck, pending int, logf func(string, ...any)) net.Listener {
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	l := &tlsListener{inner: inner, config: config, allowed: allowed, slots: make(chan struct{}, pending),
+		ready: make(chan net.Conn), done: make(chan struct{}), err: make(chan error, 1), logf: logf, peers: map[string]int{}}
 	go l.loop()
 	return l
 }
 
+// AcceptRetry accepts from listener, retrying a temporary error with backoff (5 ms doubling to 1 s) and logging it at
+// most once a minute; any other error, or the listener closed, is answered.
+func AcceptRetry(listener net.Listener, done <-chan struct{}, logf func(string, ...any), what string) (net.Conn, error) {
+	delay, logged := 5*time.Millisecond, time.Time{}
+	for {
+		conn, err := listener.Accept()
+		if err == nil || !TemporaryAcceptError(err) {
+			return conn, err
+		}
+		if time.Since(logged) >= time.Minute {
+			logf("abcp builder pool %s accept retried: %v", what, err)
+			logged = time.Now()
+		}
+		select {
+		case <-done:
+			return nil, net.ErrClosed
+		case <-time.After(delay):
+		}
+		delay = min(delay*2, time.Second)
+	}
+}
+
+// TemporaryAcceptError reports whether an accept error passes: too many open files (the process's or the system's), or
+// a connection aborted before it was accepted.
+func TemporaryAcceptError(err error) bool {
+	if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.ENOMEM) {
+		return true
+	}
+	var timeout interface{ Timeout() bool }
+	return errors.As(err, &timeout) && timeout.Timeout()
+}
+
 func (l *tlsListener) loop() {
 	for {
-		raw, err := l.inner.Accept()
+		raw, err := AcceptRetry(l.inner, l.done, l.logf, "builders'")
 		if err != nil {
 			l.err <- err
 			return
 		}
-		if ip := PeerIP(raw.RemoteAddr()); ip == nil || !l.allowed(ip) {
+		ip := PeerIP(raw.RemoteAddr())
+		if ip == nil || !l.allowed(ip) {
 			raw.Close()
 			continue
 		}
+		peer := ip.String()
+		l.mu.Lock()
+		if l.peers[peer] >= MaxConnectionsPerPeer {
+			l.mu.Unlock()
+			raw.Close()
+			continue
+		}
+		l.peers[peer]++
+		l.mu.Unlock()
 		select {
 		case l.slots <- struct{}{}:
 		default:
+			l.forget(peer)
 			raw.Close()
 			continue
 		}
+		conn := &pendingConn{Conn: tls.Server(raw, l.config), listener: l, peer: peer}
 		go func() {
-			defer func() { <-l.slots }()
-			conn := tls.Server(raw, l.config)
 			ctx, cancel := context.WithTimeout(context.Background(), HandshakeTimeout)
 			defer cancel()
-			if err := conn.HandshakeContext(ctx); err != nil {
-				raw.Close()
+			if err := conn.Conn.(*tls.Conn).HandshakeContext(ctx); err != nil {
+				conn.Close()
 				return
 			}
 			select {
@@ -236,6 +294,43 @@ func (l *tlsListener) loop() {
 				conn.Close()
 			}
 		}()
+	}
+}
+
+func (l *tlsListener) forget(peer string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.peers[peer]--; l.peers[peer] <= 0 {
+		delete(l.peers, peer)
+	}
+}
+
+// pendingConn is a connection that holds its pending slot until it is settled (its first frame read and answered) and
+// its peer's count until it closes.
+type pendingConn struct {
+	net.Conn
+	listener *tlsListener
+	peer     string
+	settle   sync.Once
+	close    sync.Once
+}
+
+func (c *pendingConn) Settle() {
+	c.settle.Do(func() { <-c.listener.slots })
+}
+
+func (c *pendingConn) Close() error {
+	c.Settle()
+	err := c.Conn.Close()
+	c.close.Do(func() { c.listener.forget(c.peer) })
+	return err
+}
+
+// Settle gives back a connection's pending slot once its first frame is read and answered; a connection of another
+// listener has none.
+func Settle(conn net.Conn) {
+	if pending, ok := conn.(interface{ Settle() }); ok {
+		pending.Settle()
 	}
 }
 
