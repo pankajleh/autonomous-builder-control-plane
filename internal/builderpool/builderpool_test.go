@@ -1026,3 +1026,49 @@ func TestANoticeCannotWriteALineOfItsOwnInServesLog(t *testing.T) {
 		t.Fatalf("log:\n%s", h.log)
 	}
 }
+
+// Stream B's re-check: with the live manifest (it lists the wall file among its files), a builder whose report matches
+// registers.
+func TestABuilderRegistersAgainstTheLiveManifest(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "builderproto", "testdata", "live-sync-manifest-20261129.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := filepath.Join(t.TempDir(), "manifest.json")
+	os.WriteFile(manifest, data, 0o600)
+	os.Chmod(manifest, 0o644)
+	live, err := builderproto.ReadSyncManifest(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var abcp, ralphex builderproto.SyncFile
+	for _, file := range live.Files {
+		switch file.Role {
+		case "abcp":
+			abcp = file
+		case "ralphex":
+			ralphex = file
+		}
+	}
+	h := start(t, func(c *Config) {
+		c.Pool.File.SyncManifestFile = manifest
+		c.Facts = func(context.Context) (builderproto.Facts, error) {
+			facts := testFacts()
+			facts.AbcpSHA256, facts.Wall.FileSHA256 = abcp.SHA256, live.WallFileSHA256
+			facts.Ralphex = []builderproto.Binary{{Path: ralphex.Target, SHA256: ralphex.SHA256}}
+			return facts, nil
+		}
+	})
+	hello := goodHello("i-0123456789abcdef0")
+	hello.AbcpSHA256, hello.Wall.FileSHA256, hello.Sync = abcp.SHA256, live.WallFileSHA256, live
+	hello.Ralphex = []builderproto.Binary{{Path: ralphex.Target, SHA256: ralphex.SHA256}}
+	if b, answer := h.connect(hello); b == nil {
+		t.Fatalf("a matching builder was refused: %#v\n%s", answer, h.log)
+	}
+	// The same report with the abcp the builder runs at /usr/local/bin/abcp of another digest is refused.
+	other := *hello
+	other.InstanceID, other.AbcpSHA256 = "i-0123456789abcdef1", strings.Repeat("0", 64)
+	if _, answer := h.connect(&other); answer == nil || answer.(*builderproto.Refused).Code != builderproto.CodeAbcpMismatch {
+		t.Fatalf("another abcp: %#v", answer)
+	}
+}

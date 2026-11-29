@@ -431,7 +431,8 @@ func (s *Server) checkHello(hello *builderproto.Hello, peer net.IP) (string, str
 	wanted := append([]builderproto.Binary{}, own.Ralphex...)
 	for _, file := range manifest.Files {
 		if file.Role == "ralphex" {
-			wanted = append(wanted, builderproto.Binary{Path: file.Path, SHA256: file.SHA256})
+			// The builder has it at its target.
+			wanted = append(wanted, builderproto.Binary{Path: file.Target, SHA256: file.SHA256})
 		}
 	}
 	for _, want := range wanted {

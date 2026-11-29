@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 // MaxSyncManifestBytes bounds a sync manifest.
@@ -18,7 +20,8 @@ const MaxSyncManifestBytes = 4 << 20
 const DefaultSyncManifestFile = "/var/lib/df-builder-sync/manifest.json"
 
 // SyncManifestV1 is the packer's manifest: one zstd tar per synced folder, each with its tree's fingerprint, and the
-// files it packs (Ralphex, serve's running abcp). It is the packer's format: fields ABCP does not read are ignored.
+// files it packs (Ralphex, serve's running abcp, the wall file), each with its path on df-live-1 and its target on a
+// builder. It is the packer's format: fields ABCP does not read (size, mode, object, entries, bytes) are ignored.
 type SyncManifestV1 struct {
 	SchemaVersion  int    `json:"schema_version"`
 	PackedAt       string `json:"packed_at"`
@@ -31,6 +34,7 @@ type SyncManifestV1 struct {
 	Files []struct {
 		Path   string `json:"path"`
 		Role   string `json:"role"`
+		Target string `json:"target"`
 		SHA256 string `json:"sha256"`
 	} `json:"files"`
 }
@@ -42,9 +46,11 @@ type SyncFolder struct {
 	Fingerprint string `json:"fingerprint"`
 }
 
+// SyncFile's Path is the file on df-live-1, Target where a builder has it (Path when the packer names none).
 type SyncFile struct {
 	Path   string `json:"path"`
 	Role   string `json:"role"`
+	Target string `json:"target,omitempty"`
 	SHA256 string `json:"sha256"`
 }
 
@@ -57,7 +63,7 @@ type SyncFacts struct {
 }
 
 var syncRoles = map[string]bool{"tools": true, "library": true, "shared_root": true}
-var fileRoles = map[string]bool{"ralphex": true, "abcp": true}
+var fileRoles = map[string]bool{"ralphex": true, "abcp": true, "wall": true}
 
 // ReadSyncManifest reads a sync manifest: a regular file with no link in its path, written by its owner alone (root's
 // packer, or the builder's boot sync), schema 1, every path absolute and clean and named once, every digest a SHA-256.
@@ -70,16 +76,25 @@ func ReadSyncManifest(path string) (SyncFacts, error) {
 	} else if resolved != path {
 		return SyncFacts{}, fmt.Errorf("the sync manifest %s has a link in its path", path)
 	}
-	info, err := os.Lstat(path)
+	// Opened once, never through a link, checked on the open file, and read within its limit.
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return SyncFacts{}, fmt.Errorf("open the sync manifest %s: %w", path, err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
 	if err != nil {
 		return SyncFacts{}, err
 	}
 	if !info.Mode().IsRegular() || info.Mode().Perm()&0o022 != 0 || info.Size() > MaxSyncManifestBytes {
 		return SyncFacts{}, fmt.Errorf("the sync manifest %s is not a regular file of at most 4 MiB written by its owner alone", path)
 	}
-	data, err := os.ReadFile(path)
+	data, err := io.ReadAll(io.LimitReader(file, MaxSyncManifestBytes+1))
 	if err != nil {
 		return SyncFacts{}, err
+	}
+	if len(data) > MaxSyncManifestBytes {
+		return SyncFacts{}, fmt.Errorf("the sync manifest %s is larger than 4 MiB", path)
 	}
 	var manifest SyncManifestV1
 	if err := json.Unmarshal(data, &manifest); err != nil || manifest.SchemaVersion != 1 || !ValidDigest(manifest.WallFileSHA256) {
@@ -99,10 +114,18 @@ func ReadSyncManifest(path string) (SyncFacts, error) {
 		facts.Folders = append(facts.Folders, SyncFolder{Path: folder.Path, Role: folder.Role, Fingerprint: folder.Fingerprint})
 	}
 	for _, file := range manifest.Files {
-		if !cleanPath(file.Path) || !fileRoles[file.Role] || !ValidDigest(file.SHA256) {
+		target := file.Target
+		if target == "" {
+			target = file.Path
+		}
+		if !cleanPath(file.Path) || !fileRoles[file.Role] || !ValidDigest(file.SHA256) || !filepath.IsAbs(target) || filepath.Clean(target) != target {
 			return SyncFacts{}, fmt.Errorf("the sync manifest %s names a file badly or twice", path)
 		}
-		facts.Files = append(facts.Files, SyncFile{Path: file.Path, Role: file.Role, SHA256: file.SHA256})
+		// The wall file it packed must be the one its wall_file_sha256 names.
+		if file.Role == "wall" && file.SHA256 != manifest.WallFileSHA256 {
+			return SyncFacts{}, fmt.Errorf("the sync manifest %s packed a wall file (sha256 %s) other than its wall_file_sha256 %s", path, file.SHA256, manifest.WallFileSHA256)
+		}
+		facts.Files = append(facts.Files, SyncFile{Path: file.Path, Role: file.Role, Target: target, SHA256: file.SHA256})
 	}
 	sort.Slice(facts.Folders, func(i, j int) bool { return facts.Folders[i].Path < facts.Folders[j].Path })
 	sort.Slice(facts.Files, func(i, j int) bool { return facts.Files[i].Path < facts.Files[j].Path })
