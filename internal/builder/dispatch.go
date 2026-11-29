@@ -53,6 +53,8 @@ type dispatch struct {
 	prefix      []string
 	commandDone chan struct{}
 	cancelRun   context.CancelFunc
+	// cancelAsked: a cancel came before the command's context was made; the command is cancelled as it starts.
+	cancelAsked bool
 	removeOnce  sync.Once
 	removed     chan struct{}
 }
@@ -229,6 +231,9 @@ func (d *dispatch) handle(ctx context.Context, frame builderproto.Frame) error {
 	case *builderproto.Cancel:
 		d.mu.Lock()
 		cancel := d.cancelRun
+		if cancel == nil {
+			d.cancelAsked = true
+		}
 		d.mu.Unlock()
 		if cancel != nil {
 			cancel()
@@ -358,6 +363,9 @@ func (d *dispatch) run(start *builderproto.Start) {
 	argv := append(append([]string{}, d.prefix...), start.Argv...)
 	ctx, cancel := context.WithCancel(d.ctx)
 	d.cancelRun = cancel
+	if d.cancelAsked {
+		cancel()
+	}
 	d.mu.Unlock()
 	defer cancel()
 	argv, cwd := d.s.b.workspace.Command(d.spec, argv, start.Cwd)
@@ -390,6 +398,14 @@ func (d *dispatch) run(start *builderproto.Start) {
 		},
 	}
 	result, err := supervisor.New().Run(ctx, command)
+	if err != nil && ctx.Err() != nil {
+		// Cancelled before it could start: the command ends cancelled, as a local one cancelled then would.
+		now := builderproto.FormatTime(time.Now())
+		empty := builderproto.StreamSummary{Bytes: 0, SHA256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
+		_ = d.s.conn.Send(&builderproto.Exit{Ref: d.ref, CommandID: start.CommandID, Outcome: string(supervisor.OutcomeCanceled), ExitCode: -1,
+			StartedAt: now, EndedAt: now, Stdout: empty, Stderr: empty}, nil)
+		return
+	}
 	if err != nil {
 		fail("start", err)
 		return

@@ -742,6 +742,20 @@ func TestACancelEndsTheCommandAndAStaleDispatchIsRemoved(t *testing.T) {
 	if stale := expect[*builderproto.Stale](f); stale.Ref != j.spec.Ref {
 		t.Fatalf("stale = %#v", stale)
 	}
+	// A cancel right behind its start, before the command is under way, still ends it cancelled.
+	for i := 0; i < 5; i++ {
+		next := newJob(t, w, fmt.Sprintf("run-early-%d", i))
+		next.spec.DispatchID = strings.Repeat(fmt.Sprint(i), 32)
+		f.send(next)
+		expect[*builderproto.Prepared](f)
+		_ = f.conn.Send(w.start(next.spec), nil)
+		_ = f.conn.Send(&builderproto.Cancel{Ref: next.spec.Ref, CommandID: "c1", Reason: "cancelled"}, nil)
+		if _, exit := f.output(); exit.Outcome != "canceled" {
+			t.Fatalf("an early cancel: %#v", exit)
+		}
+		_ = f.conn.Send(&builderproto.Release{Ref: next.spec.Ref}, nil)
+		expect[*builderproto.Released](f)
+	}
 }
 
 func TestWithoutAcksTheBuilderRemovesEverythingAndReconnects(t *testing.T) {
