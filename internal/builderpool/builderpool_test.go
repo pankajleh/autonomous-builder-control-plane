@@ -928,3 +928,36 @@ func TestATemporaryAcceptErrorIsRetriedAndLogged(t *testing.T) {
 		t.Fatalf("log:\n%s", h.log)
 	}
 }
+
+// Stream B's review, finding 6: serve's own addresses were read once, at listen; an address the host gains later was
+// accepted as a builder's.
+func TestServeRereadsItsOwnAddresses(t *testing.T) {
+	gained := net.ParseIP("10.40.0.9")
+	addresses := []net.Addr{}
+	var mu sync.Mutex
+	defer func(saved func() ([]net.Addr, error), every time.Duration) {
+		interfaceAddrs, ownAddressesEvery = saved, every
+	}(interfaceAddrs, ownAddressesEvery)
+	interfaceAddrs = func() ([]net.Addr, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]net.Addr{}, addresses...), nil
+	}
+	ownAddressesEvery = 50 * time.Millisecond
+	peers, _ := builderproto.AllowedPeers([]string{"10.40.0.0/24"})
+	pool := Pool{File: PoolFileV1{Listen: "10.40.0.5:18890", AllowedPeers: []string{"10.40.0.0/24"}}, Peers: peers}
+	check, err := pool.PeerCheck()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !check(gained) {
+		t.Fatal("a builder's address was refused")
+	}
+	mu.Lock()
+	addresses = append(addresses, &net.IPNet{IP: gained, Mask: net.CIDRMask(24, 32)})
+	mu.Unlock()
+	time.Sleep(100 * time.Millisecond)
+	if check(gained) {
+		t.Fatal("an address serve gained after it started listening was accepted as a builder's")
+	}
+}

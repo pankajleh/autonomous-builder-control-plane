@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"sync"
+	"time"
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/enginelane"
@@ -162,11 +164,17 @@ func checkListen(listen string) error {
 	return nil
 }
 
+// interfaceAddrs reads this host's addresses; tests replace it. ownAddressesEvery is how long a reading is kept.
+var (
+	interfaceAddrs    = net.InterfaceAddrs
+	ownAddressesEvery = 30 * time.Second
+)
+
 // ownAddresses answers this host's addresses, so a peer at one of them (a build on df-live-1) is refused. A listener
 // on loopback, which only this host reaches, keeps loopback peers: that is how tests run.
 func ownAddresses(listen string) (map[netip.Addr]bool, error) {
 	own := map[netip.Addr]bool{}
-	addresses, err := net.InterfaceAddrs()
+	addresses, err := interfaceAddrs()
 	if err != nil {
 		return nil, err
 	}
@@ -191,19 +199,32 @@ func ownAddresses(listen string) (map[netip.Addr]bool, error) {
 	return own, nil
 }
 
-// PeerCheck answers the listener's check: in allowed_peers, and not at one of serve's own addresses.
+// PeerCheck answers the listener's check: in allowed_peers, and not at one of serve's own addresses. The host's
+// addresses are read again once a reading is older than ownAddressesEvery (30 s), so an address it gains later is
+// refused too; a reading that fails keeps the last one.
 func (p Pool) PeerCheck() (builderproto.PeerCheck, error) {
 	own, err := ownAddresses(p.File.Listen)
 	if err != nil {
 		return nil, err
 	}
+	var mu sync.Mutex
+	read := time.Now()
 	return func(ip net.IP) bool {
 		address, ok := netip.AddrFromSlice(ip)
 		if !ok {
 			return false
 		}
 		address = address.Unmap()
-		if own[address] {
+		mu.Lock()
+		if time.Since(read) >= ownAddressesEvery {
+			if again, err := ownAddresses(p.File.Listen); err == nil {
+				own = again
+			}
+			read = time.Now()
+		}
+		mine := own[address]
+		mu.Unlock()
+		if mine {
 			return false
 		}
 		if !p.File.loopbackListen() && address.IsLoopback() {
