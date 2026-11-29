@@ -1291,18 +1291,20 @@ func serveCommand(args []string, stderr io.Writer) int {
 	// GET /v1/capacity (docs/plans/capacity-read.md): run slots taken and builds waiting, for a gauge. Only a controller
 	// that launches builds answers it; without one the route says it is unsupported. Nothing here runs Git: a
 	// repository's slots are found at the first count, and until they are the route answers 503.
+	// The builder pool (docs/plans/builder-pool-protocol.md): without --builder-pool-file nothing of it starts. It
+	// starts before the capacity read, which counts its builders and the builds waiting for one.
+	var pool *builderpool.Server
+	if *builderPoolFile != "" {
+		if pool = startBuilderPool(ctx, *builderPoolFile, *serviceRoot, wall, admissions, accountLaneNames, catalog, stderr); pool != nil {
+			defer pool.Close()
+		}
+	}
 	var capacityReader serviceapi.CapacityReader
 	if admissions != nil {
-		if reader, err := newCapacity(*parallelRuns, admissions.Repositories(), catalog, cursors, admissions); err != nil {
+		if reader, err := newCapacity(*parallelRuns, admissions.Repositories(), catalog, cursors, admissions, pool); err != nil {
 			fmt.Fprintf(stderr, "abcp capacity read ready=false reason=%q\n", err.Error())
 		} else {
 			capacityReader = reader
-		}
-	}
-	// The builder pool (docs/plans/builder-pool-protocol.md): without --builder-pool-file nothing of it starts.
-	if *builderPoolFile != "" {
-		if pool := startBuilderPool(ctx, *builderPoolFile, *serviceRoot, wall, admissions, accountLaneNames, catalog, stderr); pool != nil {
-			defer pool.Close()
 		}
 	}
 	server, err := serviceapi.NewServer(serviceapi.ServerConfig{

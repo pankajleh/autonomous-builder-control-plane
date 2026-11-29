@@ -94,6 +94,17 @@ type Config struct {
 	// Live reports whether an owner's process still runs; nil is runtimecatalog.VerifyLiveOwner.
 	Live  func(runtimecatalog.ActiveOwnerLeaseV1) bool
 	Clock func() time.Time
+	// Builders, when abcp serve runs the builder pool, reads its numbers (builderpool.Server.Capacity), and Eligible
+	// reports whether a run could take a builder slot now (its lane pooled, its task or actor named, dispatch on).
+	Builders func() Builders
+	Eligible func(runID string) bool
+}
+
+// Builders is the builder pool's numbers: the builders registered and draining, their slots, the slots held and free,
+// the slots any build may use (Open), and the runs holding a builder slot.
+type Builders struct {
+	Registered, Draining, Slots, Running, Free, Open int
+	Leased                                           map[string]bool
 }
 
 // checkout is a repository checkout and, once found, its slot files.
@@ -127,6 +138,8 @@ type Reader struct {
 	queue          Queue
 	live           func(runtimecatalog.ActiveOwnerLeaseV1) bool
 	clock          func() time.Time
+	builders       func() Builders
+	eligible       func(string) bool
 	countTimeout   time.Duration
 	resolveTimeout time.Duration
 	// gate serialises counts, so concurrent requests share one count instead of each reading the runs.
@@ -151,6 +164,10 @@ func New(config Config) (*Reader, error) {
 		perRepository: config.SlotsPerRepository, slotFolder: config.SlotFolder, slotPaths: config.SlotPaths,
 		held: config.Held, owners: config.Owners, states: config.States, queue: config.Queue, live: config.Live,
 		clock: config.Clock, countTimeout: CountTimeout, resolveTimeout: ResolveTimeout, gate: make(chan struct{}, 1),
+		builders: config.Builders, eligible: config.Eligible,
+	}
+	if (config.Builders == nil) != (config.Eligible == nil) {
+		return nil, errors.New("capacity needs both the builder pool's numbers and its eligibility, or neither")
 	}
 	for _, repository := range config.Repositories {
 		if !serviceapi.ValidCapacityRepositoryKey(repository.Key) || repository.Path == "" {
@@ -258,6 +275,9 @@ func (r *Reader) resolveSlots() error {
 type tally struct {
 	slots, running, waiting, queued, unknown int
 	oldest                                   time.Time
+	// waitingForBuilder counts the waiting runs a builder could take now, oldestForBuilder the first of them.
+	waitingForBuilder int
+	oldestForBuilder  time.Time
 }
 
 func (t *tally) waitedSince(since time.Time) {
@@ -309,6 +329,10 @@ func (r *Reader) count(ctx context.Context, now time.Time) (serviceapi.CapacityV
 	if err != nil {
 		return serviceapi.CapacityV1{}, err
 	}
+	var pool Builders
+	if r.builders != nil {
+		pool = r.builders()
+	}
 	slots, err := r.held(paths)
 	if err != nil {
 		return serviceapi.CapacityV1{}, err
@@ -334,8 +358,9 @@ func (r *Reader) count(ctx context.Context, now time.Time) (serviceapi.CapacityV
 			continue
 		}
 		live[owner.RunID] = true
-		// A run holding a slot is counted in running, whatever its ledger says, and is not read.
-		if holders[owner.Process.PID] {
+		// A run holding a slot is counted in running, whatever its ledger says, and is not read; a run holding a builder
+		// slot is counted in the pool's running, and never waits.
+		if holders[owner.Process.PID] || pool.Leased[owner.RunID] {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -358,11 +383,21 @@ func (r *Reader) count(ctx context.Context, now time.Time) (serviceapi.CapacityV
 			continue
 		}
 		phase, since := phaseOf(snapshot, owner.WrittenAt)
+		// Only a new build's first slot may be a builder's (internal/run, acquireLease): a resumed run, or a fresh
+		// attempt of a local run, waits for a local slot.
+		forBuilder := phase == phaseWaiting && r.eligible != nil && domain.State(snapshot.Projection.CurrentState) == domain.StateRunCreated &&
+			r.eligible(owner.RunID)
 		for _, tally := range each(snapshot.Projection.RepositoryIdentityDigest) {
 			switch phase {
 			case phaseWaiting:
 				tally.waiting++
 				tally.waitedSince(since)
+				if forBuilder {
+					tally.waitingForBuilder++
+					if !since.IsZero() && (tally.oldestForBuilder.IsZero() || since.Before(tally.oldestForBuilder)) {
+						tally.oldestForBuilder = since
+					}
+				}
 			case phaseUnknown:
 				tally.unknown++
 			}
@@ -388,16 +423,27 @@ func (r *Reader) count(ctx context.Context, now time.Time) (serviceapi.CapacityV
 	}
 	answer := serviceapi.CapacityV1{
 		SchemaVersion: serviceapi.CapacitySchemaV1, At: now.UTC().Format(time.RFC3339),
-		Slots:   serviceapi.CapacitySlotsV1{Local: total.slots, Builders: 0},
+		Slots:   serviceapi.CapacitySlotsV1{Local: total.slots},
 		Running: total.running, WaitingForSlot: total.waiting, QueuedForCause: total.queued,
 		OldestWaitSeconds: waitSeconds(now, total.oldest), Unknown: total.unknown,
 		Repositories: make([]serviceapi.CapacityRepositoryV1, 0, len(repositories)),
 	}
+	if r.builders != nil {
+		waiting, oldest := total.waitingForBuilder, waitSeconds(now, total.oldestForBuilder)
+		answer.WaitingForBuilder, answer.OldestBuilderWaitSeconds = &waiting, &oldest
+		answer.Slots.Builders = pool.Open
+		answer.Builders = &serviceapi.CapacityBuildersV1{Registered: pool.Registered, Draining: pool.Draining, Slots: pool.Slots, Running: pool.Running, Free: pool.Free}
+	}
 	for key, tally := range repositories {
-		answer.Repositories = append(answer.Repositories, serviceapi.CapacityRepositoryV1{
+		repository := serviceapi.CapacityRepositoryV1{
 			Key: key, Slots: tally.slots, Running: tally.running, WaitingForSlot: tally.waiting, QueuedForCause: tally.queued,
 			OldestWaitSeconds: waitSeconds(now, tally.oldest), Unknown: tally.unknown,
-		})
+		}
+		if r.builders != nil {
+			waiting := tally.waitingForBuilder
+			repository.WaitingForBuilder = &waiting
+		}
+		answer.Repositories = append(answer.Repositories, repository)
 	}
 	sort.Slice(answer.Repositories, func(i, j int) bool { return answer.Repositories[i].Key < answer.Repositories[j].Key })
 	return answer, nil

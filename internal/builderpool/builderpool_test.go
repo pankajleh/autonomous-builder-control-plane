@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"syscall"
@@ -1429,5 +1430,42 @@ func TestOnlyTheRunsOfTheTasksOrActorsThePoolFileNamesTakeABuilder(t *testing.T)
 	client, _ = NewClient(open.socket(), strings.Repeat("1", 64))
 	if _, err := client.Reserve(context.Background(), builderproto.Reserve{RunID: "run-any", Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("2", 64), Account: "operator-p1", ProductTaskID: "11111111-2222-4333-8444-555555555555"}); err != nil {
 		t.Fatalf("with both lists empty: %v", err)
+	}
+}
+
+// GET /v1/capacity's builder numbers (PR 3): every registered builder's slots, the held and free ones, and the slots
+// any build may use, which are 0 while dispatch is limited by dispatch_tasks or dispatch_accounts.
+func TestThePoolsCapacityNumbersKnowWhetherDispatchIsLimited(t *testing.T) {
+	for _, limited := range []bool{true, false} {
+		h := start(t, func(c *Config) {
+			if limited {
+				c.Pool.File.DispatchTasks = []string{qaTask}
+			}
+		})
+		first, _ := h.connect(goodHello("i-0123456789abcdef0"))
+		second, _ := h.connect(goodHello("i-0123456789abcdef1"))
+		if first == nil || second == nil {
+			t.Fatalf("refused:\n%s", h.log)
+		}
+		client, _ := NewClient(h.socket(), strings.Repeat("1", 64))
+		if _, err := client.Reserve(context.Background(), builderproto.Reserve{RunID: "run-qa", Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("2", 64), ProductTaskID: qaTask}); err != nil {
+			t.Fatal(err)
+		}
+		_ = second.conn.Send(&builderproto.Heartbeat{Seq: 1, Draining: true, Dispatches: []builderproto.DispatchState{}}, nil)
+		waitFor(t, func() bool { return h.server.Capacity().Draining == 1 })
+		numbers := h.server.Capacity()
+		want := Capacity{Registered: 2, Draining: 1, Slots: 4, Running: 1, Free: 1, OpenSlots: 2}
+		if limited {
+			want.OpenSlots = 0
+		}
+		leased := numbers.Leased
+		numbers.Leased = nil
+		if !reflect.DeepEqual(numbers, want) || !leased["run-qa"] || len(leased) != 1 {
+			t.Fatalf("limited %t: %+v, want %+v", limited, numbers, want)
+		}
+		if h.server.Dispatches("codex-api", "operator-p1", qaTask) != true || h.server.Dispatches("claude-own", "operator-p1", qaTask) ||
+			h.server.Dispatches("codex-api", "operator-p1", "11111111-2222-4333-8444-555555555555") == limited {
+			t.Fatalf("limited %t: who a builder could take", limited)
+		}
 	}
 }

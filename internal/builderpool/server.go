@@ -130,6 +130,56 @@ func maxOwed(slots int) int64 {
 	return int64(builderproto.DefaultMaxQueued / 2 / max(slots, 1))
 }
 
+// Capacity is the pool's numbers for GET /v1/capacity (PR 3): the builders registered, those draining, every
+// registered builder's slots whatever dispatch's limit (Slots), the leases held (Running) and the free slots of the
+// builders not draining (Free); OpenSlots, the slots of the builders not draining that any build may use (0 while
+// dispatch is off or limited by dispatch_tasks or dispatch_accounts); and the runs holding a lease.
+type Capacity struct {
+	Registered, Draining, Slots, Running, Free, OpenSlots int
+	Leased                                                map[string]bool
+}
+
+// Capacity answers the pool's numbers now.
+func (s *Server) Capacity() Capacity {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	open := s.cfg.Dispatch && len(s.cfg.Pool.File.DispatchTasks) == 0 && len(s.cfg.Pool.File.DispatchAccounts) == 0
+	out := Capacity{Leased: map[string]bool{}}
+	for _, b := range s.builders {
+		if b.lost {
+			continue
+		}
+		out.Registered++
+		out.Slots += b.hello.Slots
+		out.Running += len(b.used)
+		if b.draining {
+			out.Draining++
+			continue
+		}
+		out.Free += b.hello.Slots - len(b.used)
+		if open {
+			out.OpenSlots += b.hello.Slots
+		}
+	}
+	for run := range s.byRun {
+		out.Leased[run] = true
+	}
+	return out
+}
+
+// Dispatches reports whether a run of this lane, delegated actor and product task could take a builder slot: dispatch
+// is on, its lane is pooled, and dispatch_tasks or dispatch_accounts names it, or neither names anything.
+func (s *Server) Dispatches(lane, account, task string) bool {
+	if !s.cfg.Dispatch {
+		return false
+	}
+	pooled := false
+	for _, pooledLane := range s.cfg.Pool.File.Lanes {
+		pooled = pooled || pooledLane == lane
+	}
+	return pooled && s.cfg.Pool.File.dispatchRefused(account, task) == ""
+}
+
 // BuilderInfo is one registered builder, for tests and the capacity read (PR 3).
 type BuilderInfo struct {
 	InstanceID string

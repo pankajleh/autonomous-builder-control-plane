@@ -634,3 +634,68 @@ func TestCapacityFailsClosedWithoutItsSources(t *testing.T) {
 		t.Fatal("a nil reader answered")
 	}
 }
+
+// PR 3, with the builder pool: slots.builders is the slots of the builders not draining that ANY build may use, 0
+// while dispatch is limited; builders.slots every registered builder's; waiting_for_builder the new builds waiting that
+// a builder could take now (a resumed build, or a fresh attempt, waits for a local slot), with the oldest's wait; a run
+// holding a builder slot never waits.
+func TestWithTheBuilderPoolTheCapacityCountsBuildersAndTheBuildsTheyCouldTake(t *testing.T) {
+	now := start
+	ago := func(minutes int) time.Time { return now.Add(-time.Duration(minutes) * time.Minute) }
+	runs := newFakeRuns(map[string]*fakeRun{
+		"holder":          run(product, history(minutesAgo(now, 9, 8), "authority-validator", domain.StateAuthorityValidated), ago(9)).holding(0),
+		"on-a-builder":    run(product, history(minutesAgo(now, 9, 8, 7, 6), "ralphex-adapter", domain.StateAuthorityValidated, domain.StateExecutionStarting, domain.StateImplementing), ago(9)),
+		"new-qa":          run(product, history(minutesAgo(now, 6), ""), ago(6)),
+		"new-customer":    run(product, history(minutesAgo(now, 8), ""), ago(8)),
+		"new-development": run(development, history(minutesAgo(now, 3), ""), ago(3)),
+		"resumed-qa":      run(product, history(minutesAgo(now, 50, 49, 48, 47, 20), "resume-controller", domain.StateAuthorityValidated, domain.StateExecutionStarting, domain.StateImplementing, domain.StateRecoveryRequired), ago(21)),
+	})
+	eligible := map[string]bool{"new-qa": true, "new-development": true, "resumed-qa": true}
+	pool := Builders{Registered: 3, Draining: 1, Slots: 6, Running: 1, Free: 3, Leased: map[string]bool{"on-a-builder": true}}
+	count := func(open int) serviceapi.CapacityV1 {
+		t.Helper()
+		pool.Open = open
+		reader, err := New(Config{
+			SlotsPerRepository: 3, Repositories: []Repository{{Key: product, Path: product}, {Key: development, Path: development}}, SlotFolder: findFolder,
+			SlotPaths: slotPaths, Held: runs.held, Owners: runs, States: runs, Live: runs.live, Clock: func() time.Time { return now },
+			Builders: func() Builders { return pool }, Eligible: func(runID string) bool { return eligible[runID] },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		answer, err := reader.Capacity(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := serviceapi.ValidateCapacityV1(answer); err != nil {
+			t.Fatalf("the answer does not check: %+v", answer)
+		}
+		return answer
+	}
+	// Limited (dispatch_tasks names QA's task): no builder slot for any build, every registered builder's in builders.
+	limited := count(0)
+	if limited.Slots.Builders != 0 || limited.Builders == nil || *limited.Builders != (serviceapi.CapacityBuildersV1{Registered: 3, Draining: 1, Slots: 6, Running: 1, Free: 3}) {
+		t.Fatalf("limited: slots %+v builders %+v", limited.Slots, limited.Builders)
+	}
+	if limited.WaitingForSlot != 4 || *limited.WaitingForBuilder != 2 || *limited.OldestBuilderWaitSeconds != 6*60 || limited.Running != 1 {
+		t.Fatalf("limited: waiting %d for a builder %d oldest %d running %d", limited.WaitingForSlot, *limited.WaitingForBuilder, *limited.OldestBuilderWaitSeconds, limited.Running)
+	}
+	for _, repository := range limited.Repositories {
+		if want := map[string]int{product: 1, development: 1}[repository.Key]; *repository.WaitingForBuilder != want {
+			t.Fatalf("repository %s waits %d for a builder, want %d", repository.Key, *repository.WaitingForBuilder, want)
+		}
+	}
+	// Open (neither list names anything): the builders not draining's slots, the same as builders.slots without them.
+	if open := count(4); open.Slots.Builders != 4 || open.Builders.Slots != 6 {
+		t.Fatalf("open: slots %+v builders %+v", open.Slots, open.Builders)
+	}
+	pool.Draining, pool.Free = 0, 5
+	if open := count(6); open.Slots.Builders != 6 || open.Builders.Slots != 6 {
+		t.Fatalf("open, none draining: slots %+v builders %+v", open.Slots, open.Builders)
+	}
+	for _, runID := range runs.read {
+		if runID == "on-a-builder" || runID == "holder" {
+			t.Fatalf("a run holding a slot was read: %v", runs.read)
+		}
+	}
+}

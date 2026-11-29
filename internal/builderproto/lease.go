@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/supervisor"
 )
@@ -76,4 +77,39 @@ type Lease interface {
 	Attempt(ctx context.Context, attempt Attempt, streams []StreamSource) (Prepared, error)
 	// Head answers the run's branch on the builder at the last command's exit, "" when it named none.
 	Head() string
+}
+
+// ParseAdmissionPlan answers whom and what a run is for, from the lines admission writes in the governed plan's header
+// before its first task (runadmission.admissionPlan): its delegated actor's subject ID ("- Delegated actor: `<id>`
+// (`<type>`)") and its product task ID ("- Product task ID: `<id>`", a product admission's only). A line missing,
+// malformed or there twice answers "" for it. abcp run sends both in reserve; serve's capacity read counts the runs
+// that a builder could take by them.
+func ParseAdmissionPlan(plan []byte) (account, task string) {
+	accounts, tasks := []string{}, []string{}
+	for _, line := range strings.Split(string(plan), "\n") {
+		if strings.HasPrefix(line, "### ") {
+			break
+		}
+		if rest, ok := strings.CutPrefix(line, "- Delegated actor: `"); ok {
+			id, kind, ok := strings.Cut(rest, "` (`")
+			if !ok || !strings.HasSuffix(kind, "`)") || strings.ContainsAny(kind[:len(kind)-2], "` ") {
+				id = ""
+			}
+			accounts = append(accounts, id)
+		}
+		if rest, ok := strings.CutPrefix(line, "- Product task ID: `"); ok {
+			id, ok := strings.CutSuffix(rest, "`")
+			if !ok {
+				id = ""
+			}
+			tasks = append(tasks, id)
+		}
+	}
+	one := func(values []string) string {
+		if len(values) != 1 || values[0] == "" || strings.ContainsAny(values[0], "` ") {
+			return ""
+		}
+		return values[0]
+	}
+	return one(accounts), one(tasks)
 }

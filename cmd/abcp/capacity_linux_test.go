@@ -67,7 +67,7 @@ func capacityTestReader(t *testing.T, f resumeServiceFixture) (*runtimecatalog.C
 		t.Fatal(err)
 	}
 	return catalog, func() (serviceapi.CapacityV1, error) {
-		reader, err := newCapacity(3, productRepositories(f), catalog, cursors, nil)
+		reader, err := newCapacity(3, productRepositories(f), catalog, cursors, nil, nil)
 		if err != nil {
 			return serviceapi.CapacityV1{}, err
 		}
@@ -239,7 +239,7 @@ func TestAHungGitNeverDelaysServesStartAndTheReadCountsOnceItAnswers(t *testing.
 	t.Setenv("PATH", hung+string(os.PathListSeparator)+path)
 
 	started := time.Now()
-	reader, err := newCapacity(3, productRepositories(f), catalog, cursors, nil)
+	reader, err := newCapacity(3, productRepositories(f), catalog, cursors, nil, nil)
 	if err != nil || time.Since(started) > 100*time.Millisecond {
 		t.Fatalf("setting the read up with a hung git = %v after %s", err, time.Since(started))
 	}

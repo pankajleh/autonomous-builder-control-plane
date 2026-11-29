@@ -3,6 +3,7 @@ package serviceapi
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -165,5 +166,64 @@ func TestCapacityRefusesAnAnswerThatDoesNotCheck(t *testing.T) {
 	}
 	if err := ValidateCapacityV1(testCapacityAnswer()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// testPoolAnswer is an answer while the builder pool runs: 3 builders of 2 slots, one draining, 2 slots held.
+func testPoolAnswer(open bool) CapacityV1 {
+	answer := testCapacityAnswer()
+	waiting, oldest, one, zero := 1, int64(60), 1, 0
+	answer.WaitingForBuilder, answer.OldestBuilderWaitSeconds = &waiting, &oldest
+	answer.Builders = &CapacityBuildersV1{Registered: 3, Draining: 1, Slots: 6, Running: 2, Free: 3}
+	answer.Repositories[0].WaitingForBuilder, answer.Repositories[1].WaitingForBuilder = &zero, &one
+	if open {
+		answer.Slots.Builders = 4
+	}
+	return answer
+}
+
+// PR 3: slots.builders is what ANY build may use (0 while dispatch is limited); builders.slots every registered
+// builder's slots; waiting_for_builder Stream B's scaling signal. Each is checked before it leaves.
+func TestTheBuilderPoolsCapacityIsCheckedBeforeItLeaves(t *testing.T) {
+	for _, open := range []bool{false, true} {
+		if err := ValidateCapacityV1(testPoolAnswer(open)); err != nil {
+			t.Fatalf("open %t: %v", open, err)
+		}
+	}
+	data, _ := json.Marshal(testPoolAnswer(false))
+	for _, field := range []string{`"waiting_for_builder":1`, `"oldest_builder_wait_seconds":60`, `"builders":{"registered":3,"draining":1,"slots":6,"running":2,"free":3}`, `"builders":0`} {
+		if !strings.Contains(string(data), field) {
+			t.Fatalf("the answer has no %s: %s", field, data)
+		}
+	}
+	// Without the pool, none of its fields, as #216 answered.
+	plain, _ := json.Marshal(testCapacityAnswer())
+	if strings.Contains(string(plain), "waiting_for_builder") || strings.Contains(string(plain), `"builders":{`) {
+		t.Fatalf("an answer without the pool: %s", plain)
+	}
+	n := func(v int) *int { return &v }
+	refused := map[string]func(*CapacityV1){
+		"builder slots without the pool":    func(a *CapacityV1) { a.Builders, a.WaitingForBuilder, a.OldestBuilderWaitSeconds = nil, nil, nil },
+		"more draining than registered":     func(a *CapacityV1) { a.Builders.Draining = 4 },
+		"more slots than 8 a builder":       func(a *CapacityV1) { a.Builders.Slots = 25 },
+		"more free than not held":           func(a *CapacityV1) { a.Builders.Free = 5 },
+		"more open slots than registered":   func(a *CapacityV1) { a.Slots.Builders = 7 },
+		"open slots under the free ones":    func(a *CapacityV1) { a.Slots.Builders = 2 },
+		"more waiting for a builder":        func(a *CapacityV1) { a.WaitingForBuilder = n(3) },
+		"no waiting for a builder":          func(a *CapacityV1) { a.WaitingForBuilder = nil },
+		"older than the oldest wait":        func(a *CapacityV1) { v := int64(1501); a.OldestBuilderWaitSeconds = &v },
+		"a repository without its share":    func(a *CapacityV1) { a.Repositories[0].WaitingForBuilder = nil },
+		"a repository's share past its own": func(a *CapacityV1) { a.Repositories[0].WaitingForBuilder = n(2) },
+		"shares past the total":             func(a *CapacityV1) { a.Repositories[0].WaitingForBuilder = n(1) },
+	}
+	for name, edit := range refused {
+		answer := testPoolAnswer(true)
+		if name == "builder slots without the pool" {
+			answer.Repositories[0].WaitingForBuilder, answer.Repositories[1].WaitingForBuilder = nil, nil
+		}
+		edit(&answer)
+		if ValidateCapacityV1(answer) == nil {
+			t.Errorf("%s was accepted", name)
+		}
 	}
 }

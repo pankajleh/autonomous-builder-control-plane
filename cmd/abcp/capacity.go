@@ -1,6 +1,9 @@
 package main
 
 import (
+	"sync"
+
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderpool"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/capacity"
 	runctl "github.com/pankajleh/autonomous-builder-control-plane/internal/run"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/runadmission"
@@ -12,7 +15,10 @@ import (
 // repository the profiles build in (--parallel-runs each) and who holds them, the catalog's owners of the runs that have
 // not ended and their ledgers, and the admission queue. It runs no Git: each repository's slot folder is found at the
 // first count, within capacity.ResolveTimeout, so serve's start never waits on it.
-func newCapacity(slots int, repositories []runadmission.ProductRepository, catalog *runtimecatalog.Catalog, cursors *serviceapi.CursorSigner, admissions *runadmission.Controller) (*capacity.Reader, error) {
+// With the builder pool (pool not nil), the count also reads its builders and leases and counts the new builds a
+// builder could take now.
+func newCapacity(slots int, repositories []runadmission.ProductRepository, catalog *runtimecatalog.Catalog, cursors *serviceapi.CursorSigner, admissions *runadmission.Controller,
+	pool *builderpool.Server) (*capacity.Reader, error) {
 	states, err := capacity.NewStates(catalog, cursors)
 	if err != nil {
 		return nil, err
@@ -21,10 +27,49 @@ func newCapacity(slots int, repositories []runadmission.ProductRepository, catal
 	for _, repository := range repositories {
 		checkouts = append(checkouts, capacity.Repository{Key: repository.IdentityDigest, Path: repository.Path})
 	}
-	return capacity.New(capacity.Config{
+	config := capacity.Config{
 		SlotsPerRepository: slots, Repositories: checkouts, SlotFolder: runctl.RunSlotDirectory, SlotPaths: runctl.RunSlotPaths,
 		Owners: catalog, States: states, Queue: capacityQueue(admissions),
-	})
+	}
+	if pool != nil {
+		config.Builders = func() capacity.Builders {
+			numbers := pool.Capacity()
+			return capacity.Builders{Registered: numbers.Registered, Draining: numbers.Draining, Slots: numbers.Slots, Running: numbers.Running,
+				Free: numbers.Free, Open: numbers.OpenSlots, Leased: numbers.Leased}
+		}
+		config.Eligible = builderEligible(admissions, pool.Dispatches)
+	}
+	return capacity.New(config)
+}
+
+// maxEligibleKept bounds the runs whose eligibility is kept.
+const maxEligibleKept = 4096
+
+// builderEligible answers whether a run could take a builder slot by its lane, delegated actor and product task, read
+// once from its admission (they never change for a run, nor does the pool file while serve runs).
+func builderEligible(admissions *runadmission.Controller, dispatches func(lane, account, task string) bool) func(string) bool {
+	var mu sync.Mutex
+	kept := map[string]bool{}
+	return func(runID string) bool {
+		mu.Lock()
+		eligible, known := kept[runID]
+		mu.Unlock()
+		if known {
+			return eligible
+		}
+		lane, account, task, err := admissions.RunDispatchFacts(runID)
+		if err != nil {
+			return false
+		}
+		eligible = dispatches(lane, account, task)
+		mu.Lock()
+		if len(kept) >= maxEligibleKept {
+			kept = map[string]bool{}
+		}
+		kept[runID] = eligible
+		mu.Unlock()
+		return eligible
+	}
 }
 
 // capacityQueue lists the admissions queued for a passing cause.

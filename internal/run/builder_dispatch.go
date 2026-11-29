@@ -216,10 +216,8 @@ func (r *Runner) acquireSlotOrBuilder(ctx context.Context, parallel int) (*execu
 // maxAccountPlanBytes bounds the governed plan read for its account.
 const maxAccountPlanBytes = 4 << 20
 
-// runAdmission answers whom and what the run is for, from the lines admission writes in the governed plan's header
-// before its first task (runadmission.admissionPlan): its delegated actor's subject ID ("- Delegated actor: `<id>`
-// (`<type>`)") and its product task ID ("- Product task ID: `<id>`", a product admission's only). The plan is the run's
-// pinned authority (its SHA-256 is the manifest's). A line missing, malformed or there twice answers "" for it.
+// runAdmission answers whom and what the run is for, from its governed plan's header (builderproto.ParseAdmissionPlan).
+// The plan is the run's pinned authority (its SHA-256 is the manifest's).
 func runAdmission(plan string) (account, task string) {
 	file, err := os.Open(plan)
 	if err != nil {
@@ -230,33 +228,7 @@ func runAdmission(plan string) (account, task string) {
 	if err != nil {
 		return "", ""
 	}
-	accounts, tasks := []string{}, []string{}
-	for _, line := range strings.Split(string(data), "\n") {
-		if strings.HasPrefix(line, "### ") {
-			break
-		}
-		if rest, ok := strings.CutPrefix(line, "- Delegated actor: `"); ok {
-			id, kind, ok := strings.Cut(rest, "` (`")
-			if !ok || !strings.HasSuffix(kind, "`)") || strings.ContainsAny(kind[:len(kind)-2], "` ") {
-				id = ""
-			}
-			accounts = append(accounts, id)
-		}
-		if rest, ok := strings.CutPrefix(line, "- Product task ID: `"); ok {
-			id, ok := strings.CutSuffix(rest, "`")
-			if !ok {
-				id = ""
-			}
-			tasks = append(tasks, id)
-		}
-	}
-	one := func(values []string) string {
-		if len(values) != 1 || values[0] == "" || strings.ContainsAny(values[0], "` ") {
-			return ""
-		}
-		return values[0]
-	}
-	return one(accounts), one(tasks)
+	return builderproto.ParseAdmissionPlan(data)
 }
 
 // runAccount answers the run's delegated actor (runAdmission).

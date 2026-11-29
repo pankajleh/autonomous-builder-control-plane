@@ -2,8 +2,13 @@ package runadmission
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
 	"strings"
 
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/runtimecatalog"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/serviceapi"
 )
@@ -106,4 +111,47 @@ func (c *Controller) ResumeRun(ctx context.Context, runID string) error {
 		return serviceapi.ErrAdmissionUnavailable
 	}
 	return nil
+}
+
+// maxDispatchFactsBytes bounds the manifest and the plan read for a run's dispatch facts.
+const maxDispatchFactsBytes = 4 << 20
+
+// RunDispatchFacts answers what decides whether a run could go to a builder (builder pool PR 3, GET /v1/capacity's
+// waiting_for_builder): its engine lane, from its admitted manifest, and its delegated actor and product task, from its
+// admitted plan's header. They never change for a run.
+func (c *Controller) RunDispatchFacts(runID string) (lane, account, task string, err error) {
+	binding, err := c.bindingForRunID(runID)
+	if err != nil {
+		return "", "", "", err
+	}
+	read := func(path string) ([]byte, error) {
+		file, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer file.Close()
+		data, err := io.ReadAll(io.LimitReader(file, maxDispatchFactsBytes+1))
+		if err == nil && len(data) > maxDispatchFactsBytes {
+			err = errors.New("larger than its limit")
+		}
+		return data, err
+	}
+	manifestData, err := read(binding.ManifestPath)
+	if err != nil {
+		return "", "", "", err
+	}
+	var manifest struct {
+		Executor struct {
+			Lane string `json:"lane"`
+		} `json:"executor"`
+	}
+	if err := json.Unmarshal(manifestData, &manifest); err != nil {
+		return "", "", "", err
+	}
+	plan, err := read(binding.PlanPath)
+	if err != nil {
+		return "", "", "", err
+	}
+	account, task = builderproto.ParseAdmissionPlan(plan)
+	return manifest.Executor.Lane, account, task, nil
 }
