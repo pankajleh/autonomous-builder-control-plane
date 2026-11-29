@@ -1037,7 +1037,8 @@ func serveCommand(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "open run forget store safely")
 		return 1
 	}
-	var previewOptions []preview.Option
+	// One line per preview profile whose proof failed at start, saying which step and how long it took.
+	previewOptions := []preview.Option{preview.WithProofLog(stderr)}
 	if *appRelayURL != "" || *appRelayTokenFile != "" {
 		token, tokenErr := serviceapi.ReadProtectedToken(*appRelayTokenFile)
 		relay := preview.AppRelay{URL: *appRelayURL, Token: token}
