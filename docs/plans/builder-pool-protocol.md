@@ -4,7 +4,8 @@ Date: 2026-11-29
 
 Exact base: `e18f30d` (PR #215), with `main` at `1059ae3` (#216, `GET /v1/capacity`) merged in before the code.
 
-Status: **agreed by Stream B (2026-11-29); PR 2's code is in this PR (§11), off by default.** Merging and any restart
+Status: **agreed by Stream B (2026-11-29); PR 2 is live since 17:47Z with `"dispatch": false` (§11); PR 3's code (the
+fetch-back, the mirror, dispatch and the capacity numbers) is in its draft PR (§12), not live.** Merging and any restart
 need the owner's word. Repo C design note `BUILDER_POOL.md`: §4 is ABCP's side, §5 is AWS's. PR 1 of the five is
 `GET /v1/capacity` (#216, live). Stream B's review and the facts measured on `df-live-1` are folded in below; §10's
 questions are settled.
@@ -720,8 +721,8 @@ In PR 2 each of these ends the run. `builder_lost` fails it, and the builder's f
   Stream B, whose pin goes in the launch template. `credential_files` are serve's copies of the pool credential in
   `abcp-config` (0600, devagent). `sync_manifest_file` is the packer's manifest (§3.4), that path when not given.
 - `lanes` must be API-key engine lanes that a profile names, and never account lanes.
-- **PR 2 refuses `"dispatch": true`:** the file does not load (`ready=false`, below). Its builds would bring nothing
-  back. PR 3 accepts it.
+- **PR 2 refused `"dispatch": true`;** PR 3 accepts it, with `dispatch_tasks` and `dispatch_accounts` to limit it
+  (§12.1).
 - **Without the flag, nothing changes:**
   - no listener and no socket;
   - no `builders/` folder in the service root;
@@ -959,3 +960,192 @@ file checked against `wall_file_sha256`, and the manifest is read once through `
 of a dropped dispatch says `removed: false` while its run's folder is still there; the relay counts credit only on the
 dispatch's declared streams, with a total per lease (half the builder's queue shared by its slots); the previous start's
 leases are kept aside.
+
+## 12. PR 3 as built
+
+What PR 3's code does, and what it decided where the plan above was silent or wrong. Everything stays behind the pool
+file: without it, nothing changes; with `"dispatch": false`, nothing is dispatched (PR 2's live state).
+
+### 12.1 Dispatch and who may go to a builder
+
+- **`"dispatch": true` loads.** serve then gives every run it launches `--builder-dispatch-socket` (`runArgs`).
+- **Two lists limit it, read only at serve's start:** a change to the pool file, a new task among them, takes an ABCP
+  restart, as the wall file does (§8). No reload.
+  - `dispatch_tasks`: product task IDs, lowercase UUIDs, each once, at most 64.
+  - `dispatch_accounts`: delegated actors' subject IDs (the principal grammar), each once, at most 64.
+  - A run may go when both are empty, or its product task is in `dispatch_tasks`, or its delegated actor is in
+    `dispatch_accounts`. Refused, serve answers `no_builder` `task` (it limits by tasks and the run has one, or by tasks
+    only) or `account`, and logs `reason=task|account`. The ready line names `dispatch_accounts=N dispatch_tasks=N`.
+- **What ABCP knows of whom a run is for (for Repo C):** abcp run reads both from its governed plan's header, the lines
+  admission writes (`runadmission.admissionPlan`), ``- Product task ID: `<id>` `` and
+  ``- Delegated actor: `<id>` (`<type>`) ``, before `### Task 1` (`builderproto.ParseAdmissionPlan`). The plan is pinned by the manifest's
+  digest. When the manifest's `isolation.product_task_id` is set and differs, the run names no task. reserve carries
+  them as `product_task_id` and `account`.
+  - **The delegated actor does not name the person:** 654 of 676 live product admissions say `operator-p1`
+    (`operator`), since Repo C submits every customer build with its operator credential. So the go-live limit is
+    `dispatch_tasks` (QA's own task); `dispatch_accounts` serves direct admissions (a proof's own actor). A development
+    run has no product task and matches through `dispatch_accounts` only.
+- **A refusal for the run's whole life** (`off`, `lane`, `account`, `task`, `not_owner`, `held`:
+  `builderproto.PermanentNoBuilder`) makes abcp run wait for a local slot only and ask serve no more. `all_busy` and
+  `none_registered` keep the 250 ms poll and are no longer logged at every ask (four lines a second per waiting run).
+- **Not dispatched, as before:** resumed runs, account lanes, open models, exact edits, V3 (§4.1).
+
+### 12.2 The messages PR 3 adds (§3.7)
+
+| Message | From | Fields |
+|---|---|---|
+| `fetch` | builder | `seq` (1, 2, ...), `head`, `previous` (the last head applied), `bundle` (a stream `fetch:<seq>` follows), `worktree` (the report) |
+| `fetched` | run | `seq`, `head` (the branch in the product repository after it), `refused` (`non_fast_forward`, `stale`, `bundle`, `previous`, `unavailable`, or none) |
+| `move_ref` | run | `branch` (the dispatch's review base only), `sha` |
+| `append` | builder | `kind` (`progress`, `sessions`), `name`, `offset`, `size` (the file's on the builder), `prefix_sha256`; body: the bytes |
+| `attempt` | run | `attempt`, `files` (roles `plan_copy`, `ralphex_config`), `folders` (`ralphex_config`); streams `file:<id>` follow |
+
+`exit` gains `head`: the run's branch on the builder once its last fetch was answered. `reserved` gains
+`lease_window_bytes` (below); `reserve` gains `account` and `product_task_id`. A fetch whose `head` is its `previous`
+carries only the report. One fetch is in flight at a time. Both ends are the same binary, so the strict headers' new
+fields need no version.
+
+### 12.3 On the builder (`internal/builder/bringback.go`)
+
+- **The shadow repository** is `<staging>/shadow.git` (bare), outside the run folder, made at prepare and seeded from the
+  base bundle, so the start commit is there for the first bundle to build on. Each pass: `ls-remote` and `fetch
+  +refs/heads/<run branch>` from `<run folder>/repo/.git` (upload-pack, after checking it is a real folder), then
+  `git bundle create <ref> ^<last applied>` from the shadow. A branch moved back onto what was applied (its head an
+  ancestor of it) carries no bundle: abcp run counts it a rewrite. A bundle that cannot be made is tried again at the
+  next pass. A fetch already refused is not sent again for the same head.
+- **Passes:** every `FetchEvery` (2 s) while the command runs, and once more after it ends, before `exit`: the final
+  pass waits for each fetch's answer (at most `FinalWait`, 2 min, since abcp run may wait for the setup lease). Then
+  the attempt's plan copy is removed, as on df-live-1. The final pass is skipped once the dispatch has ended (stale,
+  released, controller gone).
+- **`fetched`:** an applied head becomes the next bundle's base and the brought-back mark
+  (`run.MarkBuilderBroughtBack`), so the rewrite guard works there as here. **`move_ref`** points the review base with
+  `pointRunBranch`, no Git run; another branch than the dispatch's review base breaks the dispatch.
+- **The worktree report** is `activity.ReportWorktree`: `resolveWorktree`'s and `checkpointClean`'s own code, every Git
+  read inside the builder's observer wall (`Wall.ObserverArgs`), with `state` (`present`, `missing`, `integrity`,
+  `unavailable`), `path`, `branch`, `head`, `clean`, `listed` (Git's worktrees, at most 64) and `branch_head`. Its paths
+  are the dispatch's. It goes with each moved fetch and at the end, and alone (a fetch with no bundle) when it changed
+  (looked at every `ReportEvery`, 10 s, while the branch stays still).
+- **The appends** read through folders opened with `O_NOFOLLOW` component by component (`safefs_linux.go`), each file
+  regular with one link, so a link the build put there leads nowhere: the progress files of
+  `<run folder>/repo/.ralphex/progress` (at most 64, 64 MiB each) and the session logs under the staged session folder,
+  the source of the wall's bind (at most 1024 files, 4 levels, 1 GiB each). Names are plain (`ValidAppendName`).
+  - A progress file is read again from its start at each growth, so a byte changed before its end is sent as such (the
+    prefix's real digest) and refused; a session log is not re-read (it can be large): its appends carry the digest of
+    what was sent. A file shorter than what was sent is sent as a notice with no body. Either way the builder sends
+    nothing more of that file.
+- **Windows:** each dispatch has its own window for what it sends (output, bundles, appends), 1 MiB per stream and
+  `DefaultMaxQueued / 2 / slots` in all, so many growing files never fill the builder's connection.
+- **R3's `attempt`:** after the command, the builder checks the attempt's files as a dispatch's (the plan copy new in the
+  run's repository, the settings folder `/tmp/abcp-ralphex-config-*`), removes the first attempt's worktree inside its
+  wall (`git worktree remove --force` when it is there, then `git worktree prune`, prefix of the first prepare), writes
+  the attempt's plan copy (`PrepareFolder`), stages its settings folder as `folders/ralphex_config-<n>` beside the
+  first's, builds and checks the wall again (read paths, sign-in and sessions as staged before) and answers
+  `prepared`; the second `start` follows. One builder slot serves both attempts.
+- **Drain (Stream B's drain test):** a `terminating` or `spot_interruption` notice, or serve's `drain`, makes the builder
+  take no new dispatch until it exits: `state.json` says `draining: true` from then on, across reconnects, and every
+  heartbeat carries it, so serve leases it nothing more. Moving the running dispatches stays PR 4's. It logs each event
+  once: `notice sent kind= action_at=`, `draining reason=`, `drained` (its last dispatch ended), `bye sent
+  reason=stopping` or `connection lost reason=connection|controller_gone|bye_from_serve`, and one `exit code= reason=`.
+
+### 12.4 On df-live-1 (`internal/run/builder_bringback.go`, the client in `internal/builderpool/client.go`)
+
+- **The client** takes `fetch`, its chunks (written to a 0700 temp folder, credited as written) and `append` frames in
+  its reader; a frame out of order (a fetch while one is in flight, data for no fetch) ends the lease. Fetches are
+  applied one at a time apart from the reader, so the setup lease never holds a heartbeat or the output; `exit` waits
+  for whatever is still being applied.
+- **Applying a bundle:** `previous` must be the branch's head in the product repository (`previous`); `git bundle
+  list-heads` must name exactly `<head> refs/heads/<run branch>` (else `bundle`: another run's bundle names another
+  branch); then, under the setup lease, the epoch must still be the lease's (not lost, not stale, not retired:
+  `stale`), and `git -c transfer.fsckObjects=true -c fetch.fsckObjects=true fetch <bundle> <ref>:<ref>` (no `+`) in the
+  product repository; a rejection is `non_fast_forward` and a rewrite. **Then the same bundle into the run's own
+  repository in its local folder** (decision: the local folder holds the branch as a local walled run's does, so a run
+  paused for a person, resumed here, starts from it; no build ever ran in that repository), the brought-back mark, and
+  `moveReviewBase`, which now answers its move, sent as `move_ref`.
+- **The worktree report** is written as `<run folder>/abcp-builder-worktree.json` (`BuilderWorktreeV1`, 0600, beside it
+  then renamed) after the apply, only when it checks (`builderWorktreeReportChecks`, the collector's rules).
+- **The mirror** writes the progress files into `<run folder>/repo/.ralphex/progress/` and the session logs under the
+  start evidence's `sessions` (the meter's `<sessions>/runs/<run>/`), made new at offset 0 and then only appended
+  (`O_APPEND`, the size checked), never through a link. Refused: a name not plain, a file not starting at 0, more files
+  than the limits, a shorter file, an offset other than the file's size, a prefix digest other than the file's own, an
+  append past the file's size or the limit, and a progress file whose first line is another mirrored file's (another
+  name for the same session). A refused file takes nothing more. **Decision: a refusal does not fail the run** (the
+  branch is what is accepted); the count goes in the process metadata (`builder.mirror_refused`).
+- **After the command** (`remote.finally`): a bring-back that failed for another reason than a rewrite, or an `exit`
+  head that never came back, is `builder_bring_back_unavailable` (`BUILDER_BRING_BACK_UNAVAILABLE`, kept for exactly
+  that); a rewrite is `BRANCH_REWRITTEN`, as for a local walled run. Otherwise **the remote run goes on as a local
+  walled run does after its bring-back**: its outcome, R1's reading, a human decision, R3, acceptance here.
+  - The builder slot is released before acceptance and before a human decision, kept for R3's fresh attempt; any other
+    return releases it on its way out. A release error is the run's returned error, never its state.
+  - **An interrupted remote run (SIGTERM) still ends `CANCELLED`:** resuming it is PR 4's. A run paused for a person is
+    resumed here, from the mirrored branch and progress (its resume is never dispatched).
+  - The process metadata's `builder` gains `head`, `brought_back` and `fetches`.
+- **A retained worktree** (live manifests say `"retain": true`): the builder's folder goes at release, so a remote run's
+  worktree is its last report. The collector, eviction and forget read it there; eviction removes the local folder by
+  its policy, the report with it.
+
+### 12.5 The activity collector (`internal/activity/builder_worktree.go`)
+
+- **Read only for a run whose attempt runs on a builder:** a local build could write that file in its own folder. A run
+  with the file in its folder has its ledger read: its last `EXECUTION_STARTING` must name `runs_on` `builder`
+  (`Scope.OnBuilder`, not part of the scope's identity). A local run never pays for it; a later local attempt (a resume)
+  reads its own folder again.
+- **For such a run:** the worktree, its HEAD and clean state come from the report (no file yet: missing, as before
+  Ralphex makes it); a checkpoint's ancestry is checked on the product repository, the report read again after;
+  off-branch is the report's `missing` with the bound path listed and the branch there; the history check runs on the
+  product repository, where the branch only moves fast-forward. The sidecar and the provider proofs run on the mirrored
+  progress files unchanged (§5.2), and §10's question 1 is answered: the sidecar needs only the progress folder.
+
+### 12.6 `GET /v1/capacity` (docs/plans/capacity-read.md)
+
+Only with the pool, so the answer without it is #216's:
+- `slots.builders`: the slots of the registered builders not draining that ANY build may use, 0 while dispatch is off
+  or limited by either list (Repo C #1624 adds it to a repository's slots; during the QA-only phase it promises
+  customers nothing);
+- `builders`: `registered`, `draining`, `slots` (every registered builder's, whatever the limit: Stream B's metrics),
+  `running` (builder slots held), `free` (of the builders not draining);
+- `waiting_for_builder` and `oldest_builder_wait_seconds`, in all and per repository: the new builds (`RUN_CREATED`)
+  waiting that a builder could take now (dispatch on, lane pooled, task or actor named, or neither list naming
+  anything; read once per run from its admission and kept). Stream B's scaling signal.
+- A run holding a builder slot is never `waiting_for_slot`. **Decision: `running` stays this host's slots** (§6.3 had it
+  add the leases): its repositories still add up to it, and `builders.running` is apart. `running_on_builders` per
+  repository is not built.
+
+### 12.7 Stream B's three points from PR 2's review, and serve's log
+
+- The client holds the lease's streams together to serve's per-lease cap, which `reserved` now answers
+  (`lease_window_bytes`, `maxOwed(slots)`), besides each stream's 1 MiB: an honest run on an 8-slot builder (cap 2 MiB)
+  is never cut off.
+- `leases/` is moved aside to `leases.previous/` only when it held lease files; otherwise the set kept stays and only
+  a write's leftovers go.
+- A sync manifest's `ralphex` file whose `target` differs from its `path` is refused.
+- serve's lost line names why: `abcp builder lost instance= reason=heartbeat|connection|bye after= dispatches=
+  draining=`; a run's `lost` frame keeps `connection` for a bye. serve logs `abcp builder draining instance=` once on
+  each change to draining, never per heartbeat.
+
+### 12.8 Tests
+
+- Unit: the lease window; the Ralphex target; leases set aside; the pool file's lists (bad UUID, duplicate, too many
+  refused); reserve by task, actor, both empty, development runs; the quiet `all_busy`; serve's lost reasons and
+  draining line; the pool's capacity numbers limited and open; reading a run's task and actor; applying a fast-forward
+  into both repositories, and refusing a stale epoch, another run's bundle, another base and a non-fast-forward; a last
+  commit that never came; every append refusal and a mirrored file's kept identity; a report that does not check; the
+  builder's bundles, appends, mark, plan copy removal and `move_ref` against a fake serve; its drain and log lines; the
+  collector reading a report, and never a local run's; the capacity count and its checks.
+- In-process (the builder in the test's process, its folder a double): a build that commits comes back fast-forward
+  while it runs and at its end, its progress grows by appends with one identity, its session log is in the meter's
+  folder, its report is written, and it is accepted here; R3 on a builder through one slot; a run outside
+  `dispatch_tasks` asks once and stays local; cancel, SIGTERM, timeout, output limit and a lost builder as before.
+- Two processes (the real `abcp builder`, bubblewrap, TLS on 127.0.0.1): the canary run's wall report matches a local
+  wall's and the run ends as the local one does; a run that commits in its wall comes back fast-forward, its progress
+  grows by appends with one identity, its session log appears in the mirror, and its worktree report is written and
+  read by the collector (`activity.WorktreePath`); cancel and `kill -9` as before.
+- `-race` on builderproto, builderpool, builder, activity and run; `go vet ./...`; `GOOS=darwin go build ./...`; gofmt.
+
+### 12.9 Left for review, and for PR 4
+
+- A builder lost or a serve restart still fails the run (`BUILDER_LOST`) or cancels it; an interrupted remote run is not
+  resumed; a draining builder's running dispatches are not moved (PR 4).
+- The mirror trusts a session log's bytes before its end (no re-read); a progress file is re-read at each growth.
+- A human-decision resume of a remote run runs here from the mirrored branch without its worktree, as R3's fresh
+  attempt does after removing one; it has not run against a real Ralphex.
+- Acceptance still runs on df-live-1 (PR 5).
