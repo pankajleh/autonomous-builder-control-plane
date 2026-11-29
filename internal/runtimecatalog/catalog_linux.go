@@ -820,6 +820,57 @@ func (g *OwnerLeaseGuard) verifyAuthority() error {
 	return g.catalog.verifyNamespaceAuthority()
 }
 
+// OwnerLeases answers the owner of every run whose lease is not retired (ACTIVE or CLOSING), in run-ID order, and when
+// its record was last written: the runs whose abcp run registered and has not ended (GET /v1/capacity,
+// docs/plans/capacity-read.md). An owner whose process died keeps its lease until a resume takes it over, so a caller
+// asks VerifyLiveOwner which ones still run. Each active-owner record is read once, under the catalog lock like every
+// catalog read; no run's namespace or ledger is opened.
+func (c *Catalog) OwnerLeases() (result []OwnerRecord, resultErr error) {
+	lockFD, err := c.acquireLock()
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		resultErr = errors.Join(resultErr, c.releaseLock(lockFD))
+		if resultErr != nil {
+			result = nil
+		}
+	}()
+	activeFD, err := c.duplicatePinnedDirectory(&c.active)
+	if err != nil {
+		return nil, err
+	}
+	defer syscall.Close(activeFD)
+	// directoryNames recovers an interrupted write once, as every catalog read does; each record is then read as is.
+	names, err := directoryNames(activeFD)
+	if err != nil || len(names) > MaxRuns {
+		return nil, ErrIntegrity
+	}
+	result = []OwnerRecord{}
+	for _, name := range names {
+		if !strings.HasSuffix(name, ".json") || !validStorageComponent(strings.TrimSuffix(name, ".json")) {
+			return nil, ErrIntegrity
+		}
+		data, stat, err := readRecoveredAtGeneration(activeFD, name, MaxRegistrationSize)
+		if err != nil {
+			return nil, err
+		}
+		lease, err := decodeLeaseFile(name, data)
+		if err != nil {
+			return nil, err
+		}
+		if lease.State == OwnerLeaseActive || lease.State == OwnerLeaseClosing {
+			// A record is replaced whole at each write, so its modification time is when it took its state.
+			result = append(result, OwnerRecord{ActiveOwnerLeaseV1: lease, WrittenAt: time.Unix(int64(stat.Mtim.Sec), int64(stat.Mtim.Nsec)).UTC()})
+		}
+	}
+	if len(result) > MaxActiveOwners {
+		return nil, fmt.Errorf("%w: more owners than the active owner ceiling", ErrIntegrity)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].RunID < result[j].RunID })
+	return result, nil
+}
+
 func VerifyLiveOwner(lease ActiveOwnerLeaseV1) error {
 	if err := validateLease(lease); err != nil {
 		return err
@@ -2636,6 +2687,12 @@ func readProtectedAtGeneration(parent int, name string, max int) ([]byte, syscal
 	if err := recoverTemporaryArtifacts(parent); err != nil {
 		return nil, syscall.Stat_t{}, err
 	}
+	return readRecoveredAtGeneration(parent, name, max)
+}
+
+// readRecoveredAtGeneration is readProtectedAtGeneration in a directory whose interrupted writes the caller has just
+// recovered, under the catalog lock it still holds, so a directory of records is not listed again for each one.
+func readRecoveredAtGeneration(parent int, name string, max int) ([]byte, syscall.Stat_t, error) {
 	fd, err := syscall.Openat(parent, name, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, syscall.Stat_t{}, err
@@ -2923,6 +2980,11 @@ func readLeaseFile(activeFD int, name string) (ActiveOwnerLeaseV1, error) {
 	if err != nil {
 		return ActiveOwnerLeaseV1{}, err
 	}
+	return decodeLeaseFile(name, data)
+}
+
+// decodeLeaseFile checks one active-owner record's bytes against its name.
+func decodeLeaseFile(name string, data []byte) (ActiveOwnerLeaseV1, error) {
 	var lease ActiveOwnerLeaseV1
 	if err := decodeCanonical(data, &lease); err != nil || validateLease(lease) != nil || storageComponent(lease.RunID)+".json" != name {
 		return ActiveOwnerLeaseV1{}, ErrIntegrity

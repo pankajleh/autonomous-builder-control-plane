@@ -1269,6 +1269,17 @@ func serveCommand(args []string, stderr io.Writer) int {
 	if admissions != nil {
 		engines, buildIsolation = admissions, admissions
 	}
+	// GET /v1/capacity (docs/plans/capacity-read.md): run slots taken and builds waiting, for a gauge. Only a controller
+	// that launches builds answers it; without one the route says it is unsupported. Nothing here runs Git: a
+	// repository's slots are found at the first count, and until they are the route answers 503.
+	var capacityReader serviceapi.CapacityReader
+	if admissions != nil {
+		if reader, err := newCapacity(*parallelRuns, admissions.Repositories(), catalog, cursors, admissions); err != nil {
+			fmt.Fprintf(stderr, "abcp capacity read ready=false reason=%q\n", err.Error())
+		} else {
+			capacityReader = reader
+		}
+	}
 	server, err := serviceapi.NewServer(serviceapi.ServerConfig{
 		RequestLog:    stderr,
 		Activity:      activityService,
@@ -1280,7 +1291,7 @@ func serveCommand(args []string, stderr io.Writer) int {
 		RunProjections: readService, Events: readService, Timeline: timelineService, Evidence: timelineService, Failures: timelineService, Actions: actions,
 		RunAdmission: admissions, DevelopmentRunAdmission: admissions, AdmissionQueue: admissionQueue, Engines: engines, AccountLanes: accountLanes, LaneKeys: laneKeys, Targets: targets,
 		Deployments: deployments, AppHealth: appHealth, StackJobs: stackJobs, ChangeJobs: changeJobs,
-		BuildIsolation: buildIsolation,
+		BuildIsolation: buildIsolation, Capacity: capacityReader,
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, "construct service API")

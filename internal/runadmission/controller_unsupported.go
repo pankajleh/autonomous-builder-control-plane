@@ -27,3 +27,5 @@ func (c *Controller) QueuedRun(string) (serviceapi.QueuedRunV1, bool) {
 func (c *Controller) RunQueue(context.Context) {}
 
 func (c *Controller) QueuePass(context.Context) int { return 0 }
+
+func (c *Controller) QueuedAdmissions() ([]QueuedAdmission, int, error) { return nil, 0, nil }

@@ -36,6 +36,17 @@ func (l *ReadOnlyJSONLLedger) Snapshot() ([]byte, string, error) {
 	return l.ledger.Snapshot()
 }
 
+// WholeLines returns the ledger's complete lines and the pinned physical identity, read without the lock its appenders
+// take, for a reader that must never make a run wait (GET /v1/capacity, docs/plans/capacity-read.md). The ledger only
+// grows, by whole lines: bytes past its last newline are a line still being appended and are left out, so the image is
+// the ledger as it was at a moment of the read. The pinned identities are checked before and after, as for Snapshot.
+func (l *ReadOnlyJSONLLedger) WholeLines() ([]byte, string, error) {
+	if l == nil || l.ledger == nil {
+		return nil, "", errors.New("read-only ledger is required")
+	}
+	return l.ledger.wholeLines()
+}
+
 // PhysicalIdentity returns the verified pinned physical identity.
 func (l *ReadOnlyJSONLLedger) PhysicalIdentity() (string, error) {
 	if l == nil || l.ledger == nil {
