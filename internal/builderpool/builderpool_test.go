@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -1155,11 +1156,91 @@ func TestThePreviousStartsLeasesAreKeptAside(t *testing.T) {
 	if info, err := os.Stat(filepath.Join(config.Root, previousLeasesName)); err != nil || info.Mode().Perm() != 0o700 {
 		t.Fatalf("leases.previous: %v", err)
 	}
+	// A start that finds no lease file keeps the set an earlier start kept aside (Stream B's review of PR 2), and removes
+	// only a write's leftovers.
 	second.server.Close()
+	if err := os.WriteFile(filepath.Join(config.Root, leasesName, ".lease.json.tmp-1"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config.Listener = nil
+	third := startWith(t, config)
+	if strings.Contains(third.log.String(), "stale_leases=") {
+		t.Fatalf("a start with nothing leased logged stale leases:\n%s", third.log)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(config.Root, previousLeasesName)); len(entries) != 1 {
+		t.Fatalf("leases.previous lost the set kept aside: %v", entries)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(config.Root, leasesName)); len(entries) != 0 {
+		t.Fatalf("a write's leftover was kept: %v", entries)
+	}
+	// Only the last set is kept: a start that finds lease files replaces it.
+	third.server.Close()
+	lease.RunID = "run-2"
+	if err := writeLease(config.Root, lease); err != nil {
+		t.Fatal(err)
+	}
 	config.Listener = nil
 	startWith(t, config)
-	// Only the last set is kept: the second start left none.
-	if entries, _ := os.ReadDir(filepath.Join(config.Root, previousLeasesName)); len(entries) != 0 {
-		t.Fatalf("leases.previous holds an older start's: %v", entries)
+	entries, _ := os.ReadDir(filepath.Join(config.Root, previousLeasesName))
+	if len(entries) != 1 || entries[0].Name() != leaseName("run-2") {
+		t.Fatalf("leases.previous = %v, want only run-2's", entries)
+	}
+}
+
+// Stream B's review of PR 2: the run's client held each stream to its window but not the lease's streams together, so
+// an honest run on a builder of many slots (serve's per-lease cap is then small) could go past serve's cap while its
+// earlier streams waited for credit, and lose its relay. The client now holds them to the cap serve answers.
+func TestAnHonestRunOnABuilderOfManySlotsIsNeverCutOff(t *testing.T) {
+	h := start(t, func(c *Config) {
+		c.Pool.File.SlotsPerBuilder = 8
+		c.Timing.LostAfter = time.Minute
+	})
+	hello := goodHello("i-0123456789abcdef0")
+	hello.Slots = 8
+	b, _ := h.connect(hello)
+	if b == nil {
+		t.Fatalf("refused:\n%s", h.log)
+	}
+	lease, err := h.reserve("run-many-slots")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lease.Reserved().LeaseWindowBytes; got != maxOwed(8) || got >= 6*builderproto.WindowBytes {
+		t.Fatalf("lease window = %d", got)
+	}
+	// Six declared files of 1 MiB each: their windows together are three times what the lease may owe.
+	var files []builderproto.FileSpec
+	var streams []builderproto.StreamSource
+	data := bytes.Repeat([]byte("x"), builderproto.WindowBytes)
+	for i := 0; i < 6; i++ {
+		id := fmt.Sprintf("f%d", i)
+		files = append(files, builderproto.FileSpec{ID: id})
+		streams = append(streams, builderproto.StreamSource{Name: builderproto.FileStream(id), Limit: int64(len(data)),
+			Open: func(context.Context) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil }})
+	}
+	// The builder gives credit back late, as a slow disk does.
+	go func() {
+		ended := 0
+		for frame := range b.frames {
+			switch message := frame.Message.(type) {
+			case *builderproto.Data:
+				go func(message *builderproto.Data, n int) {
+					time.Sleep(30 * time.Millisecond)
+					_ = b.conn.Send(&builderproto.Credit{Ref: message.Ref, Stream: message.Stream, Bytes: int64(n)}, nil)
+				}(message, len(frame.Body))
+			case *builderproto.End:
+				if ended++; ended == len(files) {
+					_ = b.conn.Send(&builderproto.Prepared{Ref: message.Ref, ArgvPrefix: []string{"--"}, Isolation: map[string]any{}}, nil)
+				}
+			}
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := lease.Prepare(ctx, builderproto.Dispatch{RunID: "run-many-slots", Files: files}, streams); err != nil {
+		t.Fatalf("an honest dispatch: %v\n%s", err, h.log)
+	}
+	if strings.Contains(h.log.String(), "closed") {
+		t.Fatalf("serve cut the run off:\n%s", h.log)
 	}
 }

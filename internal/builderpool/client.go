@@ -62,8 +62,13 @@ func (c *Client) Reserve(ctx context.Context, reserve builderproto.Reserve) (bui
 		raw.Close()
 		return nil, &builderproto.ErrNoBuilder{Reason: answer.Reason}
 	case *builderproto.Reserved:
-		l := &clientLease{client: c, reserved: *answer, ref: answer.Ref, conn: builderproto.NewConn(raw), window: builderproto.NewWindow(builderproto.WindowBytes),
-			events: make(chan builderproto.Message, 64)}
+		if answer.LeaseWindowBytes < builderproto.ChunkBytes {
+			raw.Close()
+			return nil, fmt.Errorf("%w: serve reserved a lease with a window of %d bytes", builderproto.ErrFrame, answer.LeaseWindowBytes)
+		}
+		// Every stream the run sends is held to its own window and, together, to what serve lets the lease owe.
+		l := &clientLease{client: c, reserved: *answer, ref: answer.Ref, conn: builderproto.NewConn(raw),
+			window: builderproto.NewLeaseWindow(builderproto.WindowBytes, answer.LeaseWindowBytes), events: make(chan builderproto.Message, 64)}
 		go l.read()
 		return l, nil
 	default:

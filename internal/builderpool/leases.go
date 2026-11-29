@@ -147,7 +147,9 @@ func removeLease(root, runID string) error {
 
 // setAsideLeases moves the lease files the previous serve left into leases.previous (replacing the set an older start
 // left there) and starts this one with an empty leases folder. Their generation is fenced, so none of them can act;
-// PR 4's resume reads them. It answers how many there were.
+// PR 4's resume reads them. A start that finds no lease file leaves leases.previous as it is (Stream B's review of PR
+// 2: a restart with nothing leased must not throw away the set an earlier start kept), and removes only a write's
+// leftovers. It answers how many there were.
 func setAsideLeases(root string) (int, error) {
 	folder, previous := filepath.Join(root, leasesName), filepath.Join(root, previousLeasesName)
 	if err := privateFolder(folder); err != nil {
@@ -158,13 +160,24 @@ func setAsideLeases(root string) (int, error) {
 		return 0, err
 	}
 	kept := 0
+	var leftovers []string
 	for _, entry := range entries {
 		if !strings.HasSuffix(entry.Name(), ".json") && !strings.HasPrefix(entry.Name(), ".") {
 			return 0, fmt.Errorf("the builder pool's lease folder holds %q, which it did not write", entry.Name())
 		}
-		if strings.HasSuffix(entry.Name(), ".json") && !strings.HasPrefix(entry.Name(), ".") {
-			kept++
+		if strings.HasPrefix(entry.Name(), ".") {
+			leftovers = append(leftovers, entry.Name())
+			continue
 		}
+		kept++
+	}
+	if kept == 0 {
+		for _, name := range leftovers {
+			if err := os.Remove(filepath.Join(folder, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return 0, err
+			}
+		}
+		return 0, syncFolder(folder)
 	}
 	if err := os.RemoveAll(previous); err != nil {
 		return 0, err

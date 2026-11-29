@@ -39,7 +39,7 @@ func everyMessage() []Message {
 		&Notice{Kind: "spot_interruption", ActionAt: "2026-11-29T10:02:00Z"},
 		&Bye{Reason: "stopping"},
 		&Reserve{RunID: "admission-1", OwnerLeaseID: strings.Repeat("6", 64), Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("7", 64)},
-		&Reserved{Ref: ref, InstanceID: "i-0123456789abcdef0", Slot: 1, AbcpSHA256: strings.Repeat("3", 64), Wall: wall},
+		&Reserved{Ref: ref, InstanceID: "i-0123456789abcdef0", Slot: 1, AbcpSHA256: strings.Repeat("3", 64), Wall: wall, LeaseWindowBytes: 2 << 20},
 		&NoBuilder{Reason: "all_busy", Free: 0},
 		&Dispatch{Ref: ref, RunID: "admission-1", Slot: 1, RunFolder: "/b/admission-1",
 			Repository:     RepositorySpec{Branch: "main", RunBranch: "abcp/x", StartSHA: strings.Repeat("8", 40), HistorySHA256: strings.Repeat("9", 64), UserName: "n", UserEmail: "e"},
@@ -178,6 +178,35 @@ func TestASenderStopsAtItsWindowUntilCredit(t *testing.T) {
 	window.Close()
 	if err := window.Acquire(ctx, "stdout", 1); !errors.Is(err, ErrClosed) {
 		t.Fatalf("a closed window: %v", err)
+	}
+}
+
+// Stream B's review of PR 2: a lease's streams together stay within what serve lets the lease owe, so a run whose
+// earlier streams are not credited back yet waits rather than going past serve's cap.
+func TestALeaseWindowHoldsEveryStreamTogether(t *testing.T) {
+	window := NewLeaseWindow(8, 10)
+	ctx := context.Background()
+	if err := window.Acquire(ctx, "file:f0", 8); err != nil {
+		t.Fatal(err)
+	}
+	if err := window.Acquire(ctx, "file:f1", 2); err != nil {
+		t.Fatal(err)
+	}
+	acquired := make(chan error, 1)
+	go func() { acquired <- window.Acquire(ctx, "file:f2", 1) }()
+	select {
+	case err := <-acquired:
+		t.Fatalf("a stream went past the lease's total: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if err := window.Credit("file:f0", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-acquired; err != nil {
+		t.Fatal(err)
+	}
+	if err := window.Acquire(ctx, "file:f3", 11); !errors.Is(err, ErrFrame) {
+		t.Fatalf("a chunk larger than the lease's total: %v", err)
 	}
 }
 

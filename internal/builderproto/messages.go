@@ -189,6 +189,10 @@ type Reserved struct {
 	Slot       int       `json:"slot"`
 	AbcpSHA256 string    `json:"abcp_sha256"`
 	Wall       WallFacts `json:"wall"`
+	// LeaseWindowBytes is what serve lets this lease owe its builder in all, every stream together (half the
+	// builder's connection queue, shared by its slots): the run holds its streams to it, so an honest run on a builder
+	// of many slots is never cut off.
+	LeaseWindowBytes int64 `json:"lease_window_bytes"`
 }
 
 type NoBuilder struct {

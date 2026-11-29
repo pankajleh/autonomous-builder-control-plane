@@ -754,8 +754,10 @@ func (s *Server) serveRun(raw net.Conn) {
 	s.mu.Lock()
 	facts := l.builder.hello.Wall
 	abcp := l.builder.hello.AbcpSHA256
+	slots := l.builder.hello.Slots
 	s.mu.Unlock()
-	_ = conn.Send(&builderproto.Reserved{Ref: l.ref, InstanceID: l.record.InstanceID, Slot: l.record.Slot, AbcpSHA256: abcp, Wall: facts}, nil)
+	_ = conn.Send(&builderproto.Reserved{Ref: l.ref, InstanceID: l.record.InstanceID, Slot: l.record.Slot, AbcpSHA256: abcp, Wall: facts,
+		LeaseWindowBytes: maxOwed(slots)}, nil)
 	s.logf("abcp builder pool reserved run=%s instance=%s slot=%d epoch=%d", l.record.RunID, l.record.InstanceID, l.record.Slot, l.ref.Epoch)
 	s.relayFromRun(l, conn)
 }
