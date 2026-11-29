@@ -110,6 +110,9 @@ type lease struct {
 	ref     builderproto.Ref
 	builder *session
 	run     *builderproto.Conn
+	// sent is each of the run's streams' bytes relayed to the builder and not yet credited back: a run past its window
+	// loses its own relay, never the builder's session (another slot's run shares it).
+	sent map[string]int64
 }
 
 // BuilderInfo is one registered builder, for tests and the capacity read (PR 3).
@@ -629,6 +632,13 @@ func (s *Server) fromBuilder(b *session, frame builderproto.Frame) {
 		}
 		return
 	}
+	if credit, ok := message.(*builderproto.Credit); ok {
+		s.mu.Lock()
+		if l.sent != nil {
+			l.sent[credit.Stream] = max(l.sent[credit.Stream]-credit.Bytes, 0)
+		}
+		s.mu.Unlock()
+	}
 	if run != nil {
 		_ = run.SendRaw(frame.Header, frame.Body)
 	}
@@ -837,6 +847,18 @@ func (s *Server) relayFromRun(l *lease, conn *builderproto.Conn) {
 			continue
 		}
 		switch message := message.(type) {
+		case *builderproto.Data:
+			s.mu.Lock()
+			if l.sent == nil {
+				l.sent = map[string]int64{}
+			}
+			l.sent[message.Stream] += int64(len(frame.Body))
+			over := l.sent[message.Stream] > builderproto.WindowBytes
+			s.mu.Unlock()
+			if over {
+				s.logf("abcp builder pool run=%s closed: its stream %q went past its credit", l.record.RunID, message.Stream)
+				return
+			}
 		case *builderproto.Dispatch:
 			if message.RunID != l.record.RunID || message.Slot != l.record.Slot {
 				return

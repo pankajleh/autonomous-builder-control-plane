@@ -961,3 +961,50 @@ func TestServeRereadsItsOwnAddresses(t *testing.T) {
 		t.Fatal("an address serve gained after it started listening was accepted as a builder's")
 	}
 }
+
+// Stream B's review, finding 7: the relay did not hold a run to its credit, so a run sending past its window filled the
+// builder's queue (32 MiB) and closed the whole builder session, the other slot's run with it.
+func TestARunPastItsCreditLosesItsOwnRelayNotTheBuilders(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = time.Minute })
+	// A builder that registers and then reads nothing more.
+	raw, err := net.Dial("tcp", h.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	header, _ := builderproto.Encode(goodHello("i-0123456789abcdef0"))
+	builderproto.WriteFrame(raw, header, nil)
+	if frame, err := builderproto.ReadFrame(raw); err != nil {
+		t.Fatal(err)
+	} else if _, ok := frame.Message.(*builderproto.Welcome); !ok {
+		t.Fatalf("answer %#v", frame.Message)
+	}
+	flooding, floodRef := rawRun(t, h, "run-flood")
+	other, otherRef := rawRun(t, h, "run-other")
+	_ = other.Send(&builderproto.Dispatch{Ref: otherRef, RunID: "run-other", Slot: 1}, nil)
+	_ = flooding.Send(&builderproto.Dispatch{Ref: floodRef, RunID: "run-flood", Slot: 0}, nil)
+	chunk := make([]byte, builderproto.ChunkBytes)
+	for offset := int64(0); offset < 40<<20; offset += int64(len(chunk)) {
+		if flooding.Send(&builderproto.Data{Ref: floodRef, Stream: builderproto.StreamBundle, Offset: offset}, chunk) != nil {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case <-flooding.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve kept relaying a run past its credit")
+	}
+	time.Sleep(200 * time.Millisecond)
+	if builders := h.server.Builders(); len(builders) != 1 {
+		t.Fatalf("one run past its credit closed the builder's session:\n%s", h.log)
+	}
+	select {
+	case <-other.Done():
+		t.Fatal("the other slot's run lost its relay")
+	default:
+	}
+	if !strings.Contains(h.log.String(), "past its credit") {
+		t.Fatalf("log:\n%s", h.log)
+	}
+}
