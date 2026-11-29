@@ -83,6 +83,8 @@ manifest's SHA-256, which the operator carries to the new host apart from the ma
      path it names;
    - the heads: the catalog's run-namespace chain, the journal's run and shard chains, the activity sequence, the
      preview journal's `head` and each ledger's size and SHA-256.
+   - since version 2, the activity collector's provider proofs and the progress file each names, found as the collector
+     finds it, outside every namespace (`docs/plans/relocate-provider-proofs.md`).
 
 ## `abcp relocate --service-root <root> --manifest <file> --expect-manifest-sha256 <sha256>`
 
@@ -161,8 +163,10 @@ and journal histories, a few MiB on the live root). `relocate` refuses a plan ho
   change once, for every run, at the move; a cursor taken before it answers that the lineage changed. Repo C must take a
   new revision with no new events as the same run, and read again from the start.
 - **A build interrupted by the move.** Activity's provider proofs record the identity of Ralphex's progress file in the
-  build's worktree, outside the root. A build stopped by the move and resumed on the new host would record its provider
-  detail as unknown. Move with no build running.
+  run's worktree repository, outside the root. This release left them naming the old disk's file, so every run with a
+  proof whose file came across failed its next provider check. Since `docs/plans/relocate-provider-proofs.md`,
+  `relocate-manifest` lists each proof's file (manifest version 2) and `relocate` translates it; a root already moved
+  without them is put right with `provider-proof-sheet` and `relocate-provider-proofs`. Move with no build running.
 - **Docker.** A hosted app's data volumes and the preview images live in Docker, not in the root; the move copies them on
   its own. Previews of the old host are ended as at every restart.
 - **The new host's filesystem.** Activity anchors its logs by birth time (`statx`) and inode generation

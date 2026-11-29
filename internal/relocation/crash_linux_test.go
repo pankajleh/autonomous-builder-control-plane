@@ -30,6 +30,13 @@ func TestRelocationCrashHelper(t *testing.T) {
 	if os.Getenv("ABCP_RELOCATION_CRASH_FAIL_CHECK") == "1" {
 		verifyHook = func() error { return errors.New("injected check failure") }
 	}
+	if sheet := os.Getenv("ABCP_RELOCATION_CRASH_SHEET"); sheet != "" {
+		data, _ := os.ReadFile(sheet)
+		_, err := RelocateProviderProofs(Options{ServiceRoot: os.Getenv("ABCP_RELOCATION_CRASH_ROOT"), Sheet: sheet, ExpectSheetSHA256: sha256Hex(data),
+			Command: []string{"abcp", "relocate-provider-proofs"}})
+		fmt.Fprintln(os.Stderr, "relocate-provider-proofs returned without reaching", boundary, err)
+		os.Exit(0)
+	}
 	manifest := os.Getenv("ABCP_RELOCATION_CRASH_MANIFEST")
 	data, _ := os.ReadFile(manifest)
 	_, err := Relocate(Options{ServiceRoot: os.Getenv("ABCP_RELOCATION_CRASH_ROOT"), Manifest: manifest, ExpectManifestSHA256: sha256Hex(data)})

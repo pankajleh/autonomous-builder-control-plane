@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -298,31 +299,72 @@ func sessionID(path string) string {
 	return fmt.Sprintf("%s-%016x", name, hash.Sum64())
 }
 
-// Only file identity/append continuity is inspected here; provider events are
-// obtained exclusively through the sidecar's SSE machine contract.
-func progressProof(scope Scope, selected session, previous *providerProof) (providerProof, error) {
+// progressFile answers the run's progress file of one session: the one entry of
+// <worktree repository>/.ralphex/progress whose session ID (sessionID) matches.
+// None, more than one, or a folder that cannot be read is ErrIntegrity. The
+// collector matches the provider's session; relocate-manifest and relocate find
+// a stored provider proof's file by the same rule, matching its session digest
+// (docs/plans/relocate-provider-proofs.md).
+func progressFile(scope Scope, matches func(sessionID string) bool) (string, error) {
 	dirPath := filepath.Join(scope.worktreeRepository(), ".ralphex", "progress")
 	dir, err := openDirectory(dirPath)
 	if err != nil {
-		return providerProof{}, ErrIntegrity
+		return "", ErrIntegrity
 	}
 	entries, err := dir.ReadDir(10001)
 	dir.Close()
 	if err != nil && err != io.EOF || len(entries) > 10000 {
-		return providerProof{}, ErrIntegrity
+		return "", ErrIntegrity
 	}
 	path := ""
 	for _, entry := range entries {
 		candidate := filepath.Join(dirPath, entry.Name())
-		if sessionID(candidate) == selected.ID {
+		if matches(sessionID(candidate)) {
 			if path != "" {
-				return providerProof{}, ErrIntegrity
+				return "", ErrIntegrity
 			}
 			path = candidate
 		}
 	}
 	if path == "" {
-		return providerProof{}, ErrIntegrity
+		return "", ErrIntegrity
+	}
+	return path, nil
+}
+
+// prefixesHold reports whether f, of size bytes, begins with what each proof
+// recorded: its first Size bytes hash to its PrefixDigest. It reads f once from
+// its start and leaves it there.
+func prefixesHold(f *os.File, size int64, proofs []providerProof) bool {
+	sorted := append([]providerProof(nil), proofs...)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Size < sorted[j].Size })
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return false
+	}
+	hash := sha256.New()
+	read := int64(0)
+	for _, p := range sorted {
+		if p.Size < 0 || p.Size > size {
+			return false
+		}
+		if _, err := io.CopyN(hash, f, p.Size-read); err != nil {
+			return false
+		}
+		read = p.Size
+		if hex.EncodeToString(hash.Sum(nil)) != p.PrefixDigest {
+			return false
+		}
+	}
+	_, err := f.Seek(0, io.SeekStart)
+	return err == nil
+}
+
+// Only file identity/append continuity is inspected here; provider events are
+// obtained exclusively through the sidecar's SSE machine contract.
+func progressProof(scope Scope, selected session, previous *providerProof) (providerProof, error) {
+	path, err := progressFile(scope, func(id string) bool { return id == selected.ID })
+	if err != nil {
+		return providerProof{}, err
 	}
 	f, err := openRegular(path, os.O_RDONLY, false)
 	if err != nil {
@@ -341,11 +383,7 @@ func progressProof(scope Scope, selected session, previous *providerProof) (prov
 		if p.Session != previous.Session || p.Generation != previous.Generation || p.FileIdentity != previous.FileIdentity || p.Size < previous.Size {
 			return providerProof{}, ErrIntegrity
 		}
-		hash := sha256.New()
-		if _, err = io.CopyN(hash, f, previous.Size); err != nil || hex.EncodeToString(hash.Sum(nil)) != previous.PrefixDigest {
-			return providerProof{}, ErrIntegrity
-		}
-		if _, err = f.Seek(0, io.SeekStart); err != nil {
+		if !prefixesHold(f, p.Size, []providerProof{*previous}) {
 			return providerProof{}, ErrIntegrity
 		}
 	}

@@ -5,6 +5,9 @@ package activity
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,8 +56,19 @@ func relocatedGeneration(t anchor.Translator, path string) (string, error) {
 // anchor, and each provider sidecar's owner record. Each is checked against what it names (the identities by t.Old, the
 // registrations by runs[run].Old) and encoded again for the relocated objects (t.New, t.Open) and registrations
 // (runs[run].New). A root whose activity store was never created answers an empty plan.
-func RelocationPlan(root string, runs map[string]runtimecatalog.RelocatedRun, t anchor.Translator) (anchor.Plan, error) {
+//
+// proofs are the provider proofs' progress files relocate-manifest recorded (ProviderProofFiles): each listed run's
+// proofs are checked against its entry and the progress file here, and written naming that file (translateProofs). A
+// run's proofs that no entry lists are written as they are.
+func RelocationPlan(root string, runs map[string]runtimecatalog.RelocatedRun, t anchor.Translator, proofs []ProviderProofFile) (anchor.Plan, error) {
 	var plan anchor.Plan
+	listed := make(map[string]ProviderProofFile, len(proofs))
+	for _, entry := range proofs {
+		if _, duplicate := listed[entry.RunID]; duplicate {
+			return plan, anchor.Unexpected("run %s's provider proof is listed twice", entry.RunID)
+		}
+		listed[entry.RunID] = entry
+	}
 	store := root + "/activity"
 	witnessPath := store + ".namespace.json"
 	_, storeErr := os.Lstat(store)
@@ -64,9 +78,12 @@ func RelocationPlan(root string, runs map[string]runtimecatalog.RelocatedRun, t 
 	case storeErr != nil || witnessErr != nil:
 		return plan, anchor.Unexpected("the activity store and its namespace witness are not both present")
 	default:
-		if err := storePlan(&plan, store, witnessPath, runs, t); err != nil {
+		if err := storePlan(&plan, root, store, witnessPath, runs, t, listed); err != nil {
 			return plan, err
 		}
+	}
+	for run := range listed {
+		return plan, anchor.Unexpected("run %s's provider proof is listed, but the activity store holds no log of it", run)
 	}
 	if err := sidecarPlan(&plan, filepath.Join(root, SidecarDirectory), t); err != nil {
 		return plan, err
@@ -74,7 +91,8 @@ func RelocationPlan(root string, runs map[string]runtimecatalog.RelocatedRun, t 
 	return plan, nil
 }
 
-func storePlan(plan *anchor.Plan, store, witnessPath string, runs map[string]runtimecatalog.RelocatedRun, t anchor.Translator) error {
+// storePlan plans the store's anchors; it removes from listed each entry whose run's log it planned.
+func storePlan(plan *anchor.Plan, root, store, witnessPath string, runs map[string]runtimecatalog.RelocatedRun, t anchor.Translator, listed map[string]ProviderProofFile) error {
 	witnessData, err := anchor.ReadFile(witnessPath, 1024)
 	if err != nil {
 		return err
@@ -191,14 +209,19 @@ func storePlan(plan *anchor.Plan, store, witnessPath string, runs map[string]run
 		if !known {
 			return anchor.Unexpected("activity/%s belongs to no initialized run", name)
 		}
-		if err := logPlan(plan, filepath.Join(store, name), run, registry.Runs[run].Generation, runs[run], t); err != nil {
+		var entry *ProviderProofFile
+		if listedEntry, found := listed[run]; found {
+			entry = &listedEntry
+			delete(listed, run)
+		}
+		if err := logPlan(plan, root, filepath.Join(store, name), run, registry.Runs[run].Generation, runs[run], t, entry); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func logPlan(plan *anchor.Plan, path, run, generation string, relocated runtimecatalog.RelocatedRun, t anchor.Translator) error {
+func logPlan(plan *anchor.Plan, root, path, run, generation string, relocated runtimecatalog.RelocatedRun, t anchor.Translator, entry *ProviderProofFile) error {
 	anchorPath := path + ".anchor.json"
 	anchorData, err := anchor.ReadFile(anchorPath, 1024)
 	if err != nil {
@@ -217,7 +240,17 @@ func logPlan(plan *anchor.Plan, path, run, generation string, relocated runtimec
 		return err
 	}
 	oldSHA := anchor.SHA256(data)
-	_, anchoredTail, err := rechainLog(path, data, run, generation, relocated, head)
+	var translation *proofTranslation
+	if entry != nil {
+		proofs, err := logProofs(path, data)
+		if err != nil {
+			return err
+		}
+		if translation, err = translateProofs(root, run, relocated.New, proofs, *entry); err != nil {
+			return err
+		}
+	}
+	_, anchoredTail, err := rechainLog(path, data, run, generation, relocated, head, translation)
 	data = nil
 	if err != nil {
 		return err
@@ -230,7 +263,7 @@ func logPlan(plan *anchor.Plan, path, run, generation string, relocated runtimec
 		if anchor.SHA256(data) != oldSHA {
 			return nil, anchor.Unexpected("%s changed after it was checked", path)
 		}
-		next, _, err := rechainLog(path, data, run, generation, relocated, head)
+		next, _, err := rechainLog(path, data, run, generation, relocated, head, translation)
 		return next, err
 	})
 	physical, err := relocatedGeneration(t, path)
@@ -243,9 +276,10 @@ func logPlan(plan *anchor.Plan, path, run, generation string, relocated runtimec
 }
 
 // rechainLog checks one run's log against its anchor and its registration as the catalog held it, and answers the log
-// with the relocated registration in its header and its checksum chain computed again, and the new chain head at the
-// anchor's length.
-func rechainLog(path string, data []byte, run, generation string, relocated runtimecatalog.RelocatedRun, head logAnchor) ([]byte, string, error) {
+// with the relocated registration in its header, each provider proof naming translation.from naming translation.to
+// instead (none with no translation), and its checksum chain computed again, and the new chain head at the anchor's
+// length. A proof's file identity is a 64-digit digest either way, so the log keeps its length.
+func rechainLog(path string, data []byte, run, generation string, relocated runtimecatalog.RelocatedRun, head logAnchor, translation *proofTranslation) ([]byte, string, error) {
 	if head.Bytes > int64(len(data)) {
 		return nil, "", anchor.Unexpected("%s is shorter than its anchor", path)
 	}
@@ -291,6 +325,9 @@ func rechainLog(path string, data []byte, run, generation string, relocated runt
 		record.Checksum = ""
 		if checksum != identity(tail, jsonDigest(record)) {
 			return nil, "", anchor.Unexpected("%s's checksum chain does not check", path)
+		}
+		if translation != nil && record.Provider != nil && record.Provider.FileIdentity == translation.from {
+			record.Provider.FileIdentity = translation.to
 		}
 		record.Checksum = identity(nextTail, jsonDigest(record))
 		encoded, _ := json.Marshal(record)
@@ -404,8 +441,16 @@ func VerifyRelocatedSidecars(root string) error {
 }
 
 // VerifyRelocatedStore opens the activity store in the service root as ABCP does and loads every run's log through its
-// own checks, with each run's registration as the catalog now gives it.
-func VerifyRelocatedStore(root string, registrations []runtimecatalog.RunRegistrationV1) (resultErr error) {
+// own checks, with each run's registration as the catalog now gives it. For each run whose entry in proofs held where it
+// was recorded, the run's provider proof (the one the collector compares) must name its progress file here, as the
+// collector finds it, and that file must begin with what the proof recorded.
+func VerifyRelocatedStore(root string, registrations []runtimecatalog.RunRegistrationV1, proofs []ProviderProofFile) (resultErr error) {
+	holding := map[string]ProviderProofFile{}
+	for _, entry := range proofs {
+		if entry.Holds() {
+			holding[entry.RunID] = entry
+		}
+	}
 	store, err := OpenStore(root + "/activity")
 	if err != nil {
 		return fmt.Errorf("open the activity store: %w", err)
@@ -420,9 +465,242 @@ func VerifyRelocatedStore(root string, registrations []runtimecatalog.RunRegistr
 		if _, err := os.Lstat(store.path(registration.RunID)); errors.Is(err, os.ErrNotExist) {
 			continue // a forgotten run keeps its initialization, not its log
 		}
-		if _, err := store.load(registration.RunID, jsonDigest(registration)); err != nil {
+		log, err := store.load(registration.RunID, jsonDigest(registration))
+		if err != nil {
 			return fmt.Errorf("load run %s's activity: %w", registration.RunID, err)
 		}
+		entry, listed := holding[registration.RunID]
+		if !listed {
+			continue
+		}
+		delete(holding, registration.RunID)
+		if err := verifyProof(root, registration, entry, log.provider); err != nil {
+			return err
+		}
+	}
+	for run := range holding {
+		return fmt.Errorf("%w: run %s's provider proof is listed, but its activity log is not here", ErrIntegrity, run)
 	}
 	return nil
+}
+
+// verifyProof checks a run's provider proof against its progress file here as the collector's next batch does
+// (progressProof): the same file, by the same rules, with the proof's identity, at least the proof's size and its prefix.
+func verifyProof(root string, registration runtimecatalog.RunRegistrationV1, entry ProviderProofFile, proof *providerProof) error {
+	run := registration.RunID
+	if proof == nil {
+		return fmt.Errorf("%w: run %s's activity holds no provider proof", ErrIntegrity, run)
+	}
+	path, file, info, err := proofFile(root, registration, *proof)
+	if err != nil {
+		return fmt.Errorf("%w: run %s's provider proof: %v", ErrIntegrity, run, err)
+	}
+	defer file.Close()
+	held, read := prefixDigest(file, entry.Size)
+	if path != entry.Path || generationFileID(file) != proof.FileIdentity || info.Size() < proof.Size || info.Size() < entry.Size ||
+		!read || held != entry.SHA256 || !prefixesHold(file, info.Size(), []providerProof{*proof}) {
+		return fmt.Errorf("%w: run %s's provider proof does not hold for its progress file %s", ErrIntegrity, run, path)
+	}
+	return nil
+}
+
+// prefixDigest answers the SHA-256 of f's first size bytes, read from its start; f is left at its start.
+func prefixDigest(f *os.File, size int64) (string, bool) {
+	if _, err := f.Seek(0, io.SeekStart); err != nil || size < 0 {
+		return "", false
+	}
+	hash := sha256.New()
+	if _, err := io.CopyN(hash, f, size); err != nil {
+		return "", false
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return "", false
+	}
+	return hex.EncodeToString(hash.Sum(nil)), true
+}
+
+// relocationCatalog gives the collector's binding resolution (Resolver) a run's registration as relocate read it from the
+// catalog, which relocate holds locked.
+type relocationCatalog map[string]runtimecatalog.RunRegistrationV1
+
+func (c relocationCatalog) ReadRun(run string) (runtimecatalog.RunRegistrationV1, error) {
+	registration, found := c[run]
+	if !found {
+		return runtimecatalog.RunRegistrationV1{}, ErrIntegrity
+	}
+	return registration, nil
+}
+
+// logProofs answers the provider proofs in a run's activity log, in the order they were written. The last is the one the
+// collector compares with (Store.proof).
+func logProofs(path string, data []byte) ([]providerProof, error) {
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	scanner.Buffer(make([]byte, 4096), 32<<10)
+	if !scanner.Scan() {
+		return nil, anchor.Unexpected("%s has no header", path)
+	}
+	var proofs []providerProof
+	for scanner.Scan() {
+		var record logRecord
+		if strictjson.Decode(scanner.Bytes(), &record) != nil {
+			return nil, anchor.Unexpected("%s holds a record that does not decode", path)
+		}
+		if record.Provider != nil {
+			proofs = append(proofs, *record.Provider)
+		}
+	}
+	if scanner.Err() != nil {
+		return nil, anchor.Unexpected("%s cannot be read whole", path)
+	}
+	return proofs, nil
+}
+
+// ofFile answers the proofs that name the file identity file.
+func ofFile(proofs []providerProof, file string) []providerProof {
+	var result []providerProof
+	for _, p := range proofs {
+		if p.FileIdentity == file {
+			result = append(result, p)
+		}
+	}
+	return result
+}
+
+// proofFile finds the progress file the collector compares proof with, by the collector's own rules: the run's binding
+// (Resolver.ResolveBinding: its registration, admission binding, manifest, plan, repository and walled run folder; no
+// live worktree, which a run paused or finished may have given back), then the one file of
+// <worktree repository>/.ralphex/progress whose session is the proof's (progressFile), opened as progressProof opens it.
+// It answers the file open, with its path and its size, or why it is not there.
+func proofFile(root string, registration runtimecatalog.RunRegistrationV1, proof providerProof) (string, *os.File, os.FileInfo, error) {
+	run := registration.RunID
+	scope, err := Resolver{Root: root, Catalog: relocationCatalog{run: registration}}.ResolveBinding(context.Background(), run)
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("its binding does not resolve: %v", err)
+	}
+	if scope.ExactEdit {
+		return "", nil, nil, errors.New("an exact edit has no provider detail")
+	}
+	folder := filepath.Join(scope.worktreeRepository(), ".ralphex", "progress")
+	path, err := progressFile(scope, func(id string) bool { return sourceID(id) == proof.Session })
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("%s holds no single progress file of its session", folder)
+	}
+	file, err := openRegular(path, os.O_RDONLY, false)
+	if err != nil {
+		return path, nil, nil, fmt.Errorf("%s cannot be opened as the collector opens it: %v", path, err)
+	}
+	info, err := file.Stat()
+	if err != nil || info.Size() > MaxBytes {
+		file.Close()
+		return path, nil, nil, fmt.Errorf("%s is over %d bytes or cannot be read", path, MaxBytes)
+	}
+	return path, file, info, nil
+}
+
+// ProviderProofFiles answers, for every run of runs (the catalog's, by run ID) whose activity log holds a provider proof,
+// the progress file its last proof names as the collector finds it, for relocate-manifest to record
+// (docs/plans/relocate-provider-proofs.md): the file's path, identity and size there, and whether it begins with what
+// each of the run's proofs of it recorded. The store and its logs are checked first (RelocationPlan).
+//
+// A run whose binding no longer resolves, whose progress folder or file is gone (a removed run folder or repository),
+// whose folder holds more than one file of the proof's session, or whose file has no identity on this filesystem gets no
+// entry. relocate then copies its proofs as they are, still naming the old disk's file, and nothing changes for it: the
+// collector compares a proof only when it reads the run's provider detail, which needs that binding and that file, so it
+// never compares this one; if the file came back, the proof would fail closed (a provider-integrity marker) here as it
+// would have there.
+func ProviderProofFiles(root string, runs map[string]runtimecatalog.RelocatedRun) ([]ProviderProofFile, error) {
+	names := make([]string, 0, len(runs))
+	for run := range runs {
+		names = append(names, run)
+	}
+	sort.Strings(names)
+	var result []ProviderProofFile
+	for _, run := range names {
+		path := LogPath(root, run)
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+			continue // no activity, or a forgotten run's
+		}
+		data, err := anchor.ReadFile(path, MaxBytes)
+		if err != nil {
+			return nil, err
+		}
+		proofs, err := logProofs(path, data)
+		if err != nil {
+			return nil, err
+		}
+		if len(proofs) == 0 {
+			continue
+		}
+		last := proofs[len(proofs)-1]
+		progress, file, info, err := proofFile(root, runs[run].Old, last)
+		if err != nil {
+			continue // no entry: see above
+		}
+		identity := generationFileID(file)
+		whole, read := prefixDigest(file, info.Size())
+		if identity == "" || !read {
+			file.Close()
+			continue
+		}
+		result = append(result, ProviderProofFile{RunID: run, Path: progress, ProofFileIdentity: last.FileIdentity, FileIdentity: identity,
+			Size: info.Size(), SHA256: whole, PrefixMatches: prefixesHold(file, info.Size(), ofFile(proofs, last.FileIdentity))})
+		file.Close()
+	}
+	return result, nil
+}
+
+// proofTranslation is how relocate writes one run's provider proofs: each naming from names to.
+type proofTranslation struct{ from, to string }
+
+// translateProofs checks a run's provider proofs against its entry and its progress file here, found as the collector
+// finds it with the run's relocated registration, and answers how they are written here; nil writes them as they are.
+//
+//   - A proof that did not hold where it was recorded (ProviderProofFile.Holds) is written as it is: it failed there and
+//     fails the same way here. It must still be the proof the entry recorded.
+//   - A proof that held must name the entry's file (or, when relocate-provider-proofs runs again, already the one here);
+//     the file must be here at the same path, hold at least what it held there and begin with what each proof of it
+//     recorded. Then every proof of that file names the file here.
+//
+// Any other state is refused, naming the run and why: relocate writes nothing.
+func translateProofs(root, run string, registration runtimecatalog.RunRegistrationV1, proofs []providerProof, entry ProviderProofFile) (*proofTranslation, error) {
+	if len(proofs) == 0 {
+		return nil, anchor.Unexpected("run %s's provider proof is listed, but its activity log holds none", run)
+	}
+	last := proofs[len(proofs)-1]
+	if !entry.Holds() {
+		if last.FileIdentity != entry.ProofFileIdentity {
+			return nil, anchor.Unexpected("run %s's provider proof is not the one recorded where the manifest was made", run)
+		}
+		return nil, nil
+	}
+	path, file, info, err := proofFile(root, registration, last)
+	if err != nil {
+		return nil, anchor.Unexpected("run %s's progress file %s is not here as the collector finds it (%v): copy the run's folder with the root", run, entry.Path, err)
+	}
+	defer file.Close()
+	if path != entry.Path {
+		return nil, anchor.Unexpected("run %s's provider proof names %s here, not %s as where the manifest was made", run, path, entry.Path)
+	}
+	here := generationFileID(file)
+	if here == "" {
+		return nil, anchor.Unexpected("run %s's progress file %s has no birth time or inode generation on this filesystem", run, path)
+	}
+	from := entry.ProofFileIdentity
+	switch last.FileIdentity {
+	case entry.ProofFileIdentity:
+	case here:
+		from = here // translated already
+	default:
+		return nil, anchor.Unexpected("run %s's provider proof names neither its progress file where the manifest was made nor %s here", run, path)
+	}
+	if info.Size() < entry.Size {
+		return nil, anchor.Unexpected("run %s's progress file %s holds %d bytes here, fewer than the %d where the manifest was made", run, path, info.Size(), entry.Size)
+	}
+	if held, read := prefixDigest(file, entry.Size); !read || held != entry.SHA256 {
+		return nil, anchor.Unexpected("run %s's progress file %s does not begin here with the %d bytes it held where the manifest was made", run, path, entry.Size)
+	}
+	if !prefixesHold(file, info.Size(), ofFile(proofs, from)) {
+		return nil, anchor.Unexpected("run %s's progress file %s does not begin here with what its provider proofs recorded: it changed after the manifest was made", run, path)
+	}
+	return &proofTranslation{from: from, to: here}, nil
 }

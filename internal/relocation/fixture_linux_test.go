@@ -19,17 +19,23 @@ import (
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/actioncontrol"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/activity"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/activity/activitytest"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/anchor"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/authority"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/domain"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/ledger"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/recovery"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/runadmission"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/runtimecatalog"
 )
 
 // fixture is a runtime folder laid out as the live host's: runtime/service (the service root), runtime/ledger/<run> and
-// runtime/evidence/<run>, every anchor written by the package that owns it.
+// runtime/evidence/<run>, every anchor written by the package that owns it. runtime/repository is the runs' product
+// repository, outside the service root as on the live host but moved with it: each run's admitted manifest and plan,
+// which its admission binding names, and the first run's Ralphex progress file, which its provider proof names.
 type fixture struct {
 	base, runtime, root, ledgers, evidence, manifest string
+	repository, progress                             string
 	runs                                             []string
 }
 
@@ -57,9 +63,12 @@ func buildFixture(t *testing.T) *fixture {
 	f := &fixture{base: base, runtime: filepath.Join(base, "runtime"), runs: []string{"admission-run-a", "admission-run-b"}}
 	f.root, f.ledgers, f.evidence = filepath.Join(f.runtime, "service"), filepath.Join(f.runtime, "ledger"), filepath.Join(f.runtime, "evidence")
 	f.manifest = filepath.Join(base, "manifest.json")
-	for _, path := range []string{f.root, f.ledgers, f.evidence} {
+	f.repository = filepath.Join(f.runtime, "repository")
+	f.progress = filepath.Join(f.repository, ".ralphex", "progress", "progress-plan-a.txt")
+	for _, path := range []string{f.root, f.ledgers, f.evidence, f.repository} {
 		mkdir(t, path)
 	}
+	authorities, bindings := f.admit(t)
 	catalog, err := runtimecatalog.Open(f.root)
 	if err != nil {
 		t.Fatal(err)
@@ -89,7 +98,7 @@ func buildFixture(t *testing.T) *fixture {
 		events.Close()
 		evidence := filepath.Join(f.evidence, run)
 		mkdir(t, evidence)
-		registration, err := runtimecatalog.NewRunRegistrationV1(run, "repository-"+run, digestText("authority-"+run), ledgerPath, evidence, now)
+		registration, err := runtimecatalog.NewRunRegistrationV1(run, "repository-"+run, authorities[run], ledgerPath, evidence, now)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -97,7 +106,7 @@ func buildFixture(t *testing.T) *fixture {
 			t.Fatal(err)
 		}
 		registrations[run] = registration
-		attempt, _ := runtimecatalog.NewAttemptRegistrationV1(run, "attempt-1", digestText("authority-"+run), now)
+		attempt, _ := runtimecatalog.NewAttemptRegistrationV1(run, "attempt-1", authorities[run], now)
 		if err := catalog.RegisterAttempt(attempt); err != nil {
 			t.Fatal(err)
 		}
@@ -155,8 +164,63 @@ func buildFixture(t *testing.T) *fixture {
 	mkdir(t, filepath.Join(f.root, "admissions"))
 	mkdir(t, filepath.Join(f.root, "previews"))
 	writeFile(t, filepath.Join(f.root, "admissions", "fixture.binding.json"), "{}\n")
+	for _, run := range f.runs {
+		data, _ := json.Marshal(bindings[run])
+		writeFile(t, filepath.Join(f.root, "admissions", run+".binding.json"), string(data))
+	}
 	writeFile(t, filepath.Join(f.root, "previews", "head"), digestText("preview-head"))
+	// The first run's build wrote progress, and the collector proved it twice, the file growing in between.
+	mkdir(t, filepath.Dir(f.progress))
+	writeFile(t, f.progress, "# Ralphex progress\n--- task 1 ---\nstarted\n")
+	if err := activitytest.SaveProviderProof(f.root, f.runs[0], f.progress); err != nil {
+		t.Fatal(err)
+	}
+	appendFile(t, f.progress, "implemented\n--- review ---\n")
+	if err := activitytest.SaveProviderProof(f.root, f.runs[0], f.progress); err != nil {
+		t.Fatal(err)
+	}
 	return f
+}
+
+// admit writes each run's admitted manifest and plan into the product repository, as admission does, and answers each
+// run's authority digest and admission binding.
+func (f *fixture) admit(t *testing.T) (map[string]string, map[string]runadmission.AdmissionBindingV1) {
+	t.Helper()
+	authorities, bindings := map[string]string{}, map[string]runadmission.AdmissionBindingV1{}
+	for _, run := range f.runs {
+		admitted := filepath.Join(f.repository, ".abcp", run)
+		mkdir(t, admitted)
+		plan := "# Work\nDisplay-Title: Task\nProject: project-test\nRepository: repository-" + run + "\nAdmission-ID: " + run + "\n\n### Task 1\n- [ ] implement\n"
+		planPath := filepath.Join(admitted, "plan.md")
+		writeFile(t, planPath, plan)
+		manifest, _ := json.Marshal(authority.Manifest{RunID: run,
+			Repository: authority.RepositoryManifest{Path: f.repository, Identity: "repository-" + run, StartSHA: strings.Repeat("c", 40)},
+			Plan:       authority.PlanManifest{Path: planPath, SHA256: digestText(plan)},
+			Worktree:   authority.WorktreePolicy{Enabled: true, Branch: "abcp/" + run},
+			Ralphex:    authority.RalphexManifest{BinaryPath: "/usr/bin/false", BinarySHA256: strings.Repeat("a", 64), SourceSHA: strings.Repeat("b", 40)}})
+		manifestPath := filepath.Join(admitted, "manifest.json")
+		writeFile(t, manifestPath, string(manifest))
+		authorities[run] = digestText(string(manifest))
+		bindings[run] = runadmission.AdmissionBindingV1{Kind: "AdmissionBindingV1", SchemaVersion: 1, RunID: run, RepositoryPath: f.repository,
+			RepositoryIdentity: "repository-" + run, RepositoryIdentityDigest: runtimecatalog.RepositoryIdentityDigest("repository-" + run),
+			AuthorityDigest: authorities[run], InputDirectory: ".abcp", PlanPath: planPath, ManifestPath: manifestPath, LedgerRoot: f.ledgers,
+			CanonicalLedgerPath: filepath.Join(f.ledgers, run, "events.jsonl"), EvidenceRoot: f.evidence, CanonicalEvidenceRoot: filepath.Join(f.evidence, run)}
+	}
+	return authorities, bindings
+}
+
+func appendFile(t *testing.T, path, content string) {
+	t.Helper()
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString(content); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func registrationDigest(registration runtimecatalog.RunRegistrationV1) string {
@@ -349,4 +413,4 @@ func sameSnapshot(t *testing.T, before, after map[string]string) {
 }
 
 // opens reports whether the root opens as ABCP opens it.
-func opens(root string) error { return verify(root) }
+func opens(root string) error { return verify(root, nil) }
