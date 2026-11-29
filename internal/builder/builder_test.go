@@ -884,3 +884,42 @@ func TestANoticeFileBecomesANoticeFrame(t *testing.T) {
 		t.Fatal("no notice came")
 	}
 }
+
+// slowWorkspace makes the folder as the wall's workspace does, after a pause: a release can come while it prepares.
+type slowWorkspace struct{ stubWorkspace }
+
+func (slowWorkspace) Prepare(ctx context.Context, staged Staged) ([]string, map[string]any, error) {
+	time.Sleep(300 * time.Millisecond)
+	return stubWorkspace{}.Prepare(ctx, staged)
+}
+
+// Stream B's review, finding 3: a release during prepare left a run folder without its marker, and the builder then
+// would not start.
+func TestAReleaseDuringPrepareLeavesNothingAndTheBuilderStartsAgain(t *testing.T) {
+	w := newWorld(t, "", "#!/bin/sh\nexit 0\n")
+	config := w.config(&syncBuffer{})
+	config.Workspace = slowWorkspace{}
+	s := serveBuilder(t, config, nil)
+	f := s.next(t)
+	j := newJob(t, w, "run-1")
+	f.send(j)
+	_ = f.conn.Send(&builderproto.Release{Ref: j.spec.Ref}, nil)
+	for {
+		frame := <-f.frames
+		if released, ok := frame.Message.(*builderproto.Released); ok {
+			if !released.Removed {
+				t.Fatal("not removed")
+			}
+			break
+		}
+	}
+	time.Sleep(500 * time.Millisecond)
+	if entries, _ := os.ReadDir(w.builds); len(entries) != 0 {
+		t.Fatalf("the builds root holds %v after a release during prepare", entries)
+	}
+	s.cancel()
+	<-time.After(100 * time.Millisecond)
+	if _, err := Start(context.Background(), w.config(&syncBuffer{})); err != nil {
+		t.Fatalf("the builder does not start again: %v", err)
+	}
+}

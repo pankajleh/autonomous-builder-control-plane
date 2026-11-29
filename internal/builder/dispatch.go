@@ -52,6 +52,7 @@ type dispatch struct {
 	state       string
 	prefix      []string
 	commandDone chan struct{}
+	prepareDone chan struct{}
 	cancelRun   context.CancelFunc
 	// cancelAsked: a cancel came before the command's context was made; the command is cancelled as it starts.
 	cancelAsked bool
@@ -201,10 +202,13 @@ func (d *dispatch) handle(ctx context.Context, frame builderproto.Frame) error {
 		if d.pending == 0 {
 			d.mu.Lock()
 			d.state = "preparing"
+			done := make(chan struct{})
+			d.prepareDone = done
 			d.mu.Unlock()
 			d.s.wg.Add(1)
 			go func() {
 				defer d.s.wg.Done()
+				defer close(done)
 				d.prepare()
 			}()
 		}
@@ -424,10 +428,15 @@ func (d *dispatch) remove(answer bool) {
 	first := false
 	d.removeOnce.Do(func() {
 		first = true
+		// The dispatch's context ends first, so a prepare under way stops (it makes no folder once it has ended) and a
+		// command is killed; both are waited for before anything is removed.
 		d.cancel()
 		d.mu.Lock()
-		done := d.commandDone
+		prepared, done := d.prepareDone, d.commandDone
 		d.mu.Unlock()
+		if prepared != nil {
+			<-prepared
+		}
 		if done != nil {
 			<-done
 		}
@@ -437,7 +446,13 @@ func (d *dispatch) remove(answer bool) {
 			}
 		}
 		err := d.s.b.workspace.Remove(d.spec)
-		err = errors.Join(err, removeTree(d.staging), removeTree(d.secrets))
+		if _, statErr := os.Lstat(d.s.b.workspace.Folder(d.spec)); err == nil && errors.Is(statErr, os.ErrNotExist) {
+			// The marker in the staging goes only once the run's folder is gone: a folder left keeps its marker, so the
+			// next start removes it rather than refusing it as not its own.
+			err = errors.Join(removeTree(d.staging), removeTree(d.secrets))
+		} else {
+			err = errors.Join(err, errors.New("the run's folder is still there; its staging and marker are kept"), removeTree(d.secrets))
+		}
 		d.s.mu.Lock()
 		if d.s.dispatches[d.ref.DispatchID] == d {
 			delete(d.s.dispatches, d.ref.DispatchID)

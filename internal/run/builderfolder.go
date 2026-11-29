@@ -45,6 +45,10 @@ func MakeBuilderFolder(ctx context.Context, spec BuilderFolderSpec, bundle strin
 	if !fullCommitSHA.MatchString(spec.StartSHA) || !guardedBranch.MatchString(spec.Branch) || strings.HasPrefix(spec.Branch, "-") {
 		return fmt.Errorf("%w: the dispatch's branch or start commit", ErrBuildWallUnavailable)
 	}
+	// A dispatch released while it prepares makes no folder.
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: the dispatch ended before its folder was made: %v", ErrBuildWallUnavailable, err)
+	}
 	if err := os.Mkdir(spec.Folder, 0o700); err != nil {
 		return fmt.Errorf("%w: make the run's folder: %v", ErrBuildWallUnavailable, err)
 	}
