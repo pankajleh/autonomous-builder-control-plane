@@ -440,7 +440,7 @@ func TestTheGenerationRisesAtEachStartAndSoDoEpochs(t *testing.T) {
 	if second.server.Generation() != firstGeneration+1 {
 		t.Fatalf("generation %d after %d", second.server.Generation(), firstGeneration)
 	}
-	if !strings.Contains(second.log.String(), "stale_leases=1 removed") {
+	if !strings.Contains(second.log.String(), "stale_leases=1 kept in builders/leases.previous") {
 		t.Fatalf("the last start's lease was not cleared:\n%s", second.log)
 	}
 	if b, _ := second.connect(goodHello("i-0123456789abcdef0")); b == nil {
@@ -1126,5 +1126,40 @@ func TestTheRelayHoldsARunToItsDeclaredStreamsAndATotal(t *testing.T) {
 	}
 	if len(h.server.Builders()) != 1 || !strings.Contains(h.log.String(), "past what a run may owe") || !strings.Contains(h.log.String(), "undeclared stream") {
 		t.Fatalf("log:\n%s", h.log)
+	}
+}
+
+// Stream B's re-check, item 4: the previous start's lease files were deleted; they are moved aside for PR 4's resume,
+// the last set only.
+func TestThePreviousStartsLeasesAreKeptAside(t *testing.T) {
+	root := shortTemp(t)
+	config := newConfig(t, root)
+	first := startWith(t, config)
+	first.server.Close()
+	lease := LeaseV1{RunID: "run-1", OwnerLeaseID: strings.Repeat("1", 64), InstanceID: "i-0123456789abcdef0", DispatchID: strings.Repeat("d", 32), Epoch: 1<<32 | 1, State: leaseDispatched}
+	if err := writeLease(config.Root, lease); err != nil {
+		t.Fatal(err)
+	}
+	config.Listener = nil
+	second := startWith(t, config)
+	if !strings.Contains(second.log.String(), "stale_leases=1 kept in "+filepath.Join(FolderName, previousLeasesName)) {
+		t.Fatalf("log:\n%s", second.log)
+	}
+	kept, err := os.ReadFile(filepath.Join(config.Root, previousLeasesName, leaseName("run-1")))
+	if err != nil || !strings.Contains(string(kept), `"run_id":"run-1"`) {
+		t.Fatalf("the previous start's lease was not kept aside: %v", err)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(config.Root, leasesName)); len(entries) != 0 {
+		t.Fatalf("this start's leases hold %v", entries)
+	}
+	if info, err := os.Stat(filepath.Join(config.Root, previousLeasesName)); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("leases.previous: %v", err)
+	}
+	second.server.Close()
+	config.Listener = nil
+	startWith(t, config)
+	// Only the last set is kept: the second start left none.
+	if entries, _ := os.ReadDir(filepath.Join(config.Root, previousLeasesName)); len(entries) != 0 {
+		t.Fatalf("leases.previous holds an older start's: %v", entries)
 	}
 }

@@ -21,17 +21,19 @@ import (
 
 const (
 	// FolderName is the pool's folder in the service root.
-	FolderName      = "builders"
-	generationName  = "generation"
-	leasesName      = "leases"
-	socketName      = "dispatch.sock"
-	maxSocketPath   = 107
-	maxStateBytes   = 4 << 10
-	leaseKind       = "BuilderSlotLeaseV1"
-	generationKind  = "BuilderPoolGenerationV1"
-	leaseReserved   = "reserved"
-	leaseDispatched = "dispatched"
-	leaseReleasing  = "releasing"
+	FolderName     = "builders"
+	generationName = "generation"
+	leasesName     = "leases"
+	// previousLeasesName holds the previous start's lease files, set aside for PR 4's resume; only the last set.
+	previousLeasesName = "leases.previous"
+	socketName         = "dispatch.sock"
+	maxSocketPath      = 107
+	maxStateBytes      = 4 << 10
+	leaseKind          = "BuilderSlotLeaseV1"
+	generationKind     = "BuilderPoolGenerationV1"
+	leaseReserved      = "reserved"
+	leaseDispatched    = "dispatched"
+	leaseReleasing     = "releasing"
 )
 
 // GenerationV1 is <service root>/builders/generation.
@@ -143,10 +145,11 @@ func removeLease(root, runID string) error {
 	return syncFolder(filepath.Join(root, leasesName))
 }
 
-// clearStaleLeases removes the leases a previous serve left: its generation is fenced, so none of them can act. It
-// answers how many there were. PR 4 reads them first to resume.
-func clearStaleLeases(root string) (int, error) {
-	folder := filepath.Join(root, leasesName)
+// setAsideLeases moves the lease files the previous serve left into leases.previous (replacing the set an older start
+// left there) and starts this one with an empty leases folder. Their generation is fenced, so none of them can act;
+// PR 4's resume reads them. It answers how many there were.
+func setAsideLeases(root string) (int, error) {
+	folder, previous := filepath.Join(root, leasesName), filepath.Join(root, previousLeasesName)
 	if err := privateFolder(folder); err != nil {
 		return 0, err
 	}
@@ -154,19 +157,25 @@ func clearStaleLeases(root string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	removed := 0
+	kept := 0
 	for _, entry := range entries {
 		if !strings.HasSuffix(entry.Name(), ".json") && !strings.HasPrefix(entry.Name(), ".") {
-			return removed, fmt.Errorf("the builder pool's lease folder holds %q, which it did not write", entry.Name())
+			return 0, fmt.Errorf("the builder pool's lease folder holds %q, which it did not write", entry.Name())
 		}
-		if err := os.Remove(filepath.Join(folder, entry.Name())); err != nil {
-			return removed, err
-		}
-		if strings.HasSuffix(entry.Name(), ".json") {
-			removed++
+		if strings.HasSuffix(entry.Name(), ".json") && !strings.HasPrefix(entry.Name(), ".") {
+			kept++
 		}
 	}
-	return removed, syncFolder(folder)
+	if err := os.RemoveAll(previous); err != nil {
+		return 0, err
+	}
+	if err := os.Rename(folder, previous); err != nil {
+		return 0, err
+	}
+	if err := os.Mkdir(folder, 0o700); err != nil {
+		return 0, err
+	}
+	return kept, syncFolder(root)
 }
 
 // SocketPath answers the dispatch socket's path in a service root.

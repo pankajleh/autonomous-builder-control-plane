@@ -229,7 +229,9 @@ Before it connects, `abcp builder`:
 **Freshness (Stream B's review): serve does not re-hash about 6 GB.** A root packer on `df-live-1` (Stream B's) writes
 one zstd tar per synced folder to S3 and a manifest, `/var/lib/df-builder-sync/manifest.json` (0644, root's):
 `{schema_version: 1, packed_at, wall_file_sha256, folders: [{path, role: tools|library|shared_root, fingerprint,
-entries, size, object, bytes, sha256}], files: [{path, role: ralphex|abcp, sha256, size, mode, object}]}`. The pool
+entries, size, object, bytes, sha256}], files: [{path, role: ralphex|abcp|wall, target, sha256, size, mode, object}]}`
+(`path` on `df-live-1`, `target` on a builder; the wall file's `sha256` must be the manifest's own `wall_file_sha256`).
+A copy of the live one is `internal/builderproto/testdata/live-sync-manifest-20261129.json`. The pool
 file names it (`sync_manifest_file`, that path by default). At each registration serve reads it afresh and:
 - refuses every builder as `sync_manifest_unavailable` while it is missing or unreadable, or names another
   `wall_file_sha256` than serve's loaded wall file, or another `abcp` than serve's running binary (the packer has not run
@@ -634,8 +636,9 @@ Two slots run side by side. Each dispatch has its own folder, staging and proces
   walks only the anchored ones (`relocation/scan_linux.go:27-31`, `232-258`). `relocate` checks it is still there after
   the copy (`relocate_linux.go:814-830`), as for any other entry the anchors don't cover. Its leases are void after a
   move, since the next start raises the generation. Serve removes a stale socket file at start.
-- **PR 2 removes the last start's lease files at start** (logged as `stale_leases=N removed`): the new generation
-  fences them, and PR 2 resumes nothing. PR 4 reads them first, to resume.
+- **At start, serve moves the previous start's lease files aside into `builders/leases.previous/`** (logged as
+  `stale_leases=N kept in builders/leases.previous`), replacing the set an older start left there: the new generation
+  fences them, PR 2 resumes nothing, and PR 4's resume reads them.
 
 ### 6.3 `GET /v1/capacity` (#216, merged at `1059ae3`)
 
@@ -950,3 +953,9 @@ a test that reproduced it first:
 6. serve's own addresses are read again every 30 s.
 7. The relay holds each run to its credit; a run past it loses only its own relay.
 8. A notice's kind is checked and logged quoted.
+
+Stream B's re-check at `8dd3d94`: the live manifest's `wall` file role is read (it refused every builder), with the wall
+file checked against `wall_file_sha256`, and the manifest is read once through `O_NOFOLLOW` within its limit; a release
+of a dropped dispatch says `removed: false` while its run's folder is still there; the relay counts credit only on the
+dispatch's declared streams, with a total per lease (half the builder's queue shared by its slots); the previous start's
+leases are kept aside.

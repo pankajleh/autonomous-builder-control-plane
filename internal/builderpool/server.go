@@ -150,7 +150,7 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	stale, err := clearStaleLeases(cfg.Root)
+	stale, err := setAsideLeases(cfg.Root)
 	if err != nil {
 		return nil, err
 	}
@@ -176,7 +176,7 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		}
 	}
 	if stale > 0 {
-		fmt.Fprintf(cfg.Log, "abcp builder pool stale_leases=%d removed (generation %d fences them)\n", stale, generation-1)
+		fmt.Fprintf(cfg.Log, "abcp builder pool stale_leases=%d kept in %s (generation %d fences them)\n", stale, filepath.Join(FolderName, previousLeasesName), generation-1)
 	}
 	fmt.Fprintf(cfg.Log, "abcp builder pool ready=true listen=%s key_sha256=%s max_builders=%d dispatch=%t generation=%d\n",
 		s.listener.Addr(), cfg.Pool.KeySHA256, cfg.Pool.File.MaxBuilders, cfg.Dispatch, generation)
