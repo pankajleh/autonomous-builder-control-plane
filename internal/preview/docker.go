@@ -3,6 +3,7 @@ package preview
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -125,6 +126,8 @@ type dockerRuntime struct {
 	// relay is where a preview's relay requests go (BF-08b), or nil: a profile naming EgressAutobuildRelay is then
 	// unavailable rather than handing its app an address that answers nothing.
 	relay *AppRelay
+	// proofLog gets one line per profile whose proof failed, or nothing when nil (WithProofLog).
+	proofLog io.Writer
 }
 
 // hostedSleepSeconds keeps a hosted instance's containers alive until they are stopped: ten years.
@@ -535,6 +538,9 @@ func (d *dockerRuntime) startGroup(ctx context.Context, id, path string, p Previ
 	}
 	if volume != "" {
 		if err := d.ensureVolume(ctx, volume); err != nil {
+			if probe {
+				return nil, probeStepError{step: proofVolume, err: err}
+			}
 			return nil, err
 		}
 	}
@@ -991,12 +997,56 @@ const probeSourceContents = "governed preview source probe"
 const probePagesName = "abcp-preview-pages-probe.json"
 const probePagesContents = `{"probe":"governed preview pages probe"}`
 
+// Proof steps, as the reason line of a failed proof names them (docs/plans/relocate-service-root.md, "Preview proofs say
+// why they failed"). Each is a fixed word: a proof's line never holds a Docker ID, an endpoint, a path or an output.
+const (
+	proofHostSupport      = "host-support"
+	proofRuntimeAvailable = "runtime-available"
+	proofSourceMount      = "source-mount"
+	proofPages            = "pages"
+	proofVolume           = "volume"
+	proofStart            = "start"
+	proofHealth           = "health"
+	proofIsolation        = "isolation"
+	proofCleanup          = "cleanup"
+)
+
+// probeStepError names the proof step a probe's start failed at, when it is not the start itself.
+type probeStepError struct {
+	step string
+	err  error
+}
+
+func (e probeStepError) Error() string { return e.err.Error() }
+func (e probeStepError) Unwrap() error { return e.err }
+
 // prove is intentionally conservative: a local pinned image must also contain
 // the fixed offline probe tools. Missing tools, unusable container IPs, egress,
 // or an unreachable explicit loopback listener all leave capability false.
-func (d *dockerRuntime) prove(ctx context.Context, p PreviewProfileV1) (proved bool) {
-	if !d.hostSupported(ctx) || (p.Runtime != "" && !d.runtimeAvailable(ctx, p.Runtime)) {
-		return false
+// A failed proof logs one line: the profile, the step that failed and how long it took.
+func (d *dockerRuntime) prove(ctx context.Context, p PreviewProfileV1) bool {
+	started := time.Now()
+	proved, step, check := d.proveSteps(ctx, p)
+	if !proved && d.proofLog != nil {
+		line := fmt.Sprintf("abcp preview proof id=%s available=false step=%s elapsed=%dms", p.ProfileID, step, time.Since(started).Milliseconds())
+		if check != "" {
+			line += " check=" + check
+		}
+		if ctx.Err() != nil {
+			line += " deadline=true"
+		}
+		fmt.Fprintln(d.proofLog, line)
+	}
+	return proved
+}
+
+// proveSteps runs the proof and answers, when it fails, the step (and, for the isolation probe, the check) that did.
+func (d *dockerRuntime) proveSteps(ctx context.Context, p PreviewProfileV1) (proved bool, step, check string) {
+	if !d.hostSupported(ctx) {
+		return false, proofHostSupport, ""
+	}
+	if p.Runtime != "" && !d.runtimeAvailable(ctx, p.Runtime) {
+		return false, proofRuntimeAvailable, ""
 	}
 	id := jsonDigest([]string{d.namespace, p.Digest(), "isolation-probe"})
 	checkout := Checkout{Root: filepath.Join(d.root, "sources")}
@@ -1021,6 +1071,9 @@ func (d *dockerRuntime) prove(ctx context.Context, p PreviewProfileV1) (proved b
 		if err == nil && volume != "" {
 			err = d.removeVolume(context.Background(), volume)
 		}
+		if proved && err != nil {
+			step = proofCleanup
+		}
 		proved = proved && err == nil
 		d.mu.Lock()
 		defer d.mu.Unlock()
@@ -1034,17 +1087,17 @@ func (d *dockerRuntime) prove(ctx context.Context, p PreviewProfileV1) (proved b
 		if s.MountSource {
 			root, err := privateDirectory(checkout.Root, true)
 			if err != nil {
-				return false
+				return false, proofSourceMount, ""
 			}
 			root.Close()
 			// Exercise the same mount as candidate execution, with readable offline
 			// input under this namespace rather than any governed worktree.
 			if os.Mkdir(path, 0700) != nil {
-				return false
+				return false, proofSourceMount, ""
 			}
 			sourceCreated = true
 			if os.WriteFile(filepath.Join(path, probeSourceName), []byte(probeSourceContents), 0600) != nil || readableSource(path) != nil {
-				return false
+				return false, proofSourceMount, ""
 			}
 			break
 		}
@@ -1052,21 +1105,25 @@ func (d *dockerRuntime) prove(ctx context.Context, p PreviewProfileV1) (proved b
 	if p.pagesService() >= 0 {
 		root, err := privateDirectory(pageFiles.Root, true)
 		if err != nil {
-			return false
+			return false, proofPages, ""
 		}
 		root.Close()
 		pages = filepath.Join(pageFiles.Root, id)
 		if os.Mkdir(pages, 0700) != nil {
-			return false
+			return false, proofPages, ""
 		}
 		pagesCreated = true
 		if os.WriteFile(filepath.Join(pages, probePagesName), []byte(probePagesContents), 0600) != nil || readableSource(pages) != nil {
-			return false
+			return false, proofPages, ""
 		}
 	}
 	g, err := d.startGroup(ctx, id, path, p, true, volume, "", "", "preview "+id, nil, pages)
 	if err != nil {
-		return false
+		var failed probeStepError
+		if errors.As(err, &failed) {
+			return false, failed.step, ""
+		}
+		return false, proofStart, ""
 	}
 	d.mu.Lock()
 	d.groups[id] = g
@@ -1075,7 +1132,7 @@ func (d *dockerRuntime) prove(ctx context.Context, p PreviewProfileV1) (proved b
 	// must get no connection (the owner's host rule drops new connections from the preview range).
 	listener, err := d.listen("tcp4", netip.AddrPortFrom(g.gateway, 0).String())
 	if err != nil {
-		return false
+		return false, proofStart, ""
 	}
 	defer listener.Close()
 	var reached atomic.Int32
@@ -1099,37 +1156,37 @@ func (d *dockerRuntime) prove(ctx context.Context, p PreviewProfileV1) (proved b
 			// real bind mount exposes readable bytes to that user before approval.
 			data, err := d.run(ctx, append(args, "cat", "/source/"+probeSourceName)...)
 			if err != nil || data != probeSourceContents {
-				return false
+				return false, proofSourceMount, ""
 			}
 		}
 		if s.MountPages {
 			// The same for the page files, at /pages, through the pages service's own user.
 			data, err := d.run(ctx, append(args, "cat", PagesPath+"/"+probePagesName)...)
 			if err != nil || data != probePagesContents {
-				return false
+				return false, proofPages, ""
 			}
 		}
 		if _, err = d.run(ctx, append(args, "wget", "--help")...); err != nil {
-			return false
+			return false, proofIsolation, "probe-tools"
 		}
 		routes, e := d.run(ctx, append(args, "cat", "/proc/net/route")...)
 		if e != nil || !strings.HasPrefix(routes, "Iface") {
-			return false
+			return false, proofIsolation, "routes"
 		}
 		lines := strings.Split(routes, "\n")
 		for _, line := range lines[1:] {
 			fields := strings.Fields(line)
 			if len(fields) > 1 && fields[1] == "00000000" {
-				return false
+				return false, proofIsolation, "default-route"
 			}
 		}
 		// A successful external HTTP request disproves isolation.
 		if _, err = d.run(ctx, append(args, "wget", "-T", "2", "-O", "/dev/null", "http://1.1.1.1/")...); err == nil {
-			return false
+			return false, proofIsolation, "external"
 		}
 		// So does reaching the host: any answer, or any connection the listener saw.
 		if _, err = d.run(ctx, append(args, "wget", "-T", "2", "-O", "/dev/null", hostURL)...); err == nil || reached.Load() != 0 {
-			return false
+			return false, proofIsolation, "host"
 		}
 		if g.egress != nil {
 			// The one way out is open to the service, and refuses a name the profile does not allow: this needs the
@@ -1137,19 +1194,19 @@ func (d *dockerRuntime) prove(ctx context.Context, p PreviewProfileV1) (proved b
 			script := "/bin/busybox printf 'CONNECT example.com:443 HTTP/1.1\\r\\nHost: example.com:443\\r\\n\\r\\n' | /bin/busybox nc -w 3 " + g.gateway.String() + " " + strconv.Itoa(EgressPort)
 			answer, err := d.run(ctx, append(args, "sh", "-c", script)...)
 			if err != nil || !strings.HasPrefix(answer, "HTTP/1.1 403 ") {
-				return false
+				return false, proofIsolation, "egress-proxy"
 			}
 		}
 		if s.DataVolume {
 			// The service's own user must be able to write its data volume, as the image's /data prepares it.
 			if _, err = d.run(ctx, append(args, "touch", DataPath+"/.abcp-probe")...); err != nil {
-				return false
+				return false, proofVolume, ""
 			}
 		}
 	}
 	if g.egress != nil {
 		if counts := g.egress.Counts(); counts.Opened != 0 || counts.Refused != int64(len(p.Services)) {
-			return false
+			return false, proofIsolation, "egress-counts"
 		}
 	}
 	reachable := false
@@ -1166,9 +1223,9 @@ func (d *dockerRuntime) prove(ctx context.Context, p PreviewProfileV1) (proved b
 		timer.Stop()
 	}
 	if !reachable {
-		return false
+		return false, proofHealth, ""
 	}
-	return true
+	return true, "", ""
 }
 func (d *dockerRuntime) proveProfiles(ctx context.Context, profiles map[string]PreviewProfileV1) {
 	for _, p := range profiles {

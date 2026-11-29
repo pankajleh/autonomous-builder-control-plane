@@ -483,15 +483,23 @@ func readRunTransitionAuthority(fd int, name string) (runTransitionAuthority, []
 	if err != nil || !found {
 		return runTransitionAuthority{}, nil, found, err
 	}
+	authority, err := decodeRunTransitionAuthority(data)
+	if err != nil {
+		return runTransitionAuthority{}, nil, true, err
+	}
+	return authority, append([]byte(nil), data...), true, nil
+}
+
+func decodeRunTransitionAuthority(data []byte) (runTransitionAuthority, error) {
 	if len(data) != 37 && len(data) != 69 || string(data[:4]) != "RTG1" || (data[4] != 1 && data[4] != 2) ||
 		(data[4] == 1 && len(data) != 37) || (data[4] == 2 && len(data) != 69) {
-		return runTransitionAuthority{}, nil, true, fmt.Errorf("%w: malformed run-transition generation", errRunTransitionIntegrity)
+		return runTransitionAuthority{}, fmt.Errorf("%w: malformed run-transition generation", errRunTransitionIntegrity)
 	}
 	values := make([]uint64, (len(data)-5)/8)
 	for index := range values {
 		values[index] = binary.BigEndian.Uint64(data[5+index*8 : 5+(index+1)*8])
 		if values[index] == 0 {
-			return runTransitionAuthority{}, nil, true, errRunTransitionIntegrity
+			return runTransitionAuthority{}, errRunTransitionIntegrity
 		}
 	}
 	authority := runTransitionAuthority{state: data[4], parentDev: values[0], parentIno: values[1], ledgerDev: values[2], ledgerIno: values[3]}
@@ -499,9 +507,9 @@ func readRunTransitionAuthority(fd int, name string) (runTransitionAuthority, []
 		authority.directoryDev, authority.directoryIno, authority.registryDev, authority.registryIno = values[4], values[5], values[6], values[7]
 	}
 	if !bytes.Equal(encodeRunTransitionAuthority(authority), data) {
-		return runTransitionAuthority{}, nil, true, errRunTransitionIntegrity
+		return runTransitionAuthority{}, errRunTransitionIntegrity
 	}
-	return authority, append([]byte(nil), data...), true, nil
+	return authority, nil
 }
 
 func runTransitionAuthorityName(ledgerName string) string {

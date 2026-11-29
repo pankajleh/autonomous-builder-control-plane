@@ -3,6 +3,7 @@ package preview
 import (
 	"context"
 	"errors"
+	"io"
 	"path/filepath"
 	"sort"
 	"sync"
@@ -76,6 +77,12 @@ type Option func(*dockerRuntime)
 // without it.
 func WithAppRelay(relay AppRelay) Option {
 	return func(d *dockerRuntime) { d.relay = &relay }
+}
+
+// WithProofLog writes one line to w for each preview profile whose proof failed at start: the profile, the step that
+// failed and how long the proof took (docs/plans/relocate-service-root.md). The line holds no ID, endpoint or path.
+func WithProofLog(w io.Writer) Option {
+	return func(d *dockerRuntime) { d.proofLog = w }
 }
 
 func New(parent context.Context, root, profileFile string, catalog activity.Catalog, events ActivityReader, evictions EvictionReader, options ...Option) (*Service, error) {

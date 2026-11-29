@@ -16,6 +16,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/anchor"
 )
 
 const resourceGuardDirectory = "read-model-resource-guard"
@@ -127,6 +129,11 @@ func openResourceGuard(root string) (*resourceGuard, error) {
 			syscall.Close(rootFD)
 		}
 		return nil, ErrIntegrity
+	}
+	// A relocation swapping this root's anchors (docs/plans/relocate-service-root.md) keeps every open out until done.
+	if err := anchor.InProgress(rootFD); err != nil {
+		syscall.Close(rootFD)
+		return nil, err
 	}
 	rootDev, rootIno, err := resourceDirectoryIdentity(rootFD)
 	if err != nil {

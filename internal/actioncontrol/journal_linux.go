@@ -23,6 +23,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/anchor"
 )
 
 var segmentNamePattern = regexp.MustCompile(`^([0-9]{8})\.jsonl$`)
@@ -343,6 +345,11 @@ func OpenWithClock(root string, clock func() time.Time) (*Journal, error) {
 		return nil, ErrIntegrity
 	}
 	if err := validateDirectoryFD(fd, true); err != nil {
+		syscall.Close(fd)
+		return nil, err
+	}
+	// A relocation swapping this root's anchors (docs/plans/relocate-service-root.md) keeps every open out until done.
+	if err := anchor.InProgress(fd); err != nil {
 		syscall.Close(fd)
 		return nil, err
 	}
