@@ -25,6 +25,7 @@ import (
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/acceptance"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/authority"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/blocker"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
 	contextcapsule "github.com/pankajleh/autonomous-builder-control-plane/internal/context"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/domain"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/enginelane"
@@ -326,6 +327,9 @@ type Runner struct {
 	wall       *Wall
 	wallFile   string
 	wallSHA256 string
+	// builders lets a dispatchable run take a builder slot when no local one is free (SetBuilderDispatch, builder pool
+	// PR 2); nil keeps every run local.
+	builders builderproto.Dispatcher
 }
 
 // New constructs an EP-002 runner from validated authority and explicit
@@ -519,6 +523,16 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 			runErr = errors.Join(runErr, openModel.Release())
 		}
 	}()
+	// A dispatchable run's first slot may be a builder's (builder pool, docs/plans/builder-pool-protocol.md §6.1): a
+	// local slot when one is free, else a builder lease. Every later attempt, and every other run, is local.
+	var builderLease builderproto.Lease
+	var builderSignIn *builderproto.SignInSpec
+	firstLease := true
+	defer func() {
+		if builderLease != nil {
+			runErr = errors.Join(runErr, builderLease.Release(context.WithoutCancel(ctx)))
+		}
+	}()
 	acquireLease := func() error {
 		var err error
 		if openModel, openModelUnavailable, err = r.beginOpenModel(ctx); err != nil {
@@ -531,7 +545,18 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 		if parallel == 0 {
 			parallel = 1
 		}
-		acquired, err := acquireExecutionSlots(ctx, r.governed.Repository().Path, parallel, !r.governed.Worktree().Enabled)
+		dispatch := firstLease && r.builders != nil && openModel == nil && openModelUnavailable == nil
+		firstLease = false
+		if dispatch {
+			signIn, notDispatchable := r.dispatchable()
+			dispatch, builderSignIn = notDispatchable == nil, signIn
+		}
+		var acquired *executionSlots
+		if dispatch {
+			acquired, builderLease, err = r.acquireSlotOrBuilder(ctx, parallel)
+		} else {
+			acquired, err = acquireExecutionSlots(ctx, r.governed.Repository().Path, parallel, !r.governed.Worktree().Enabled)
+		}
 		if err != nil {
 			return fmt.Errorf("acquire run slot: %w", err)
 		}
@@ -803,8 +828,8 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 		}
 		// A walled run's engine gets a home in the run's folder (an open-model engine's configuration is written there)
 		// before its start is recorded, so the evidence names the home it runs with.
+		engine := r.governed.Executor().Executor
 		if walled != nil {
-			engine := r.governed.Executor().Executor
 			if openModel == nil && openModelUnavailable != nil {
 				engine = "codex"
 			}
@@ -848,7 +873,24 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 			startEvidence["engine_lane"], startEvidence["engine_lane_sha256"], startEvidence["engine_lane_keys"] = lane.Name, lane.SHA256, lane.Keys()
 		}
 		commandArgv, commandCwd := argv, r.governed.Repository().Path
-		if walled != nil {
+		if walled != nil && builderLease != nil {
+			// The builder makes the run's folder from the dispatch and builds and checks its own wall; the run's branch starts
+			// in the product repository as for a local build. Only the engine's command runs there.
+			environment = walled.environment(environment)
+			spec, streams, err := walled.dispatchSpec(ctx, r.governed, configDir, engine, builderSignIn)
+			if err != nil {
+				return r.fail(ctx, result, startFrom, "build-wall", err, nil)
+			}
+			prepared, err := builderLease.Prepare(ctx, spec, streams)
+			if err != nil {
+				return r.failOnBuilder(ctx, result, startFrom, err, nil)
+			}
+			if err := walled.startBranch(ctx); err != nil {
+				return r.fail(ctx, result, startFrom, "build-wall", err, nil)
+			}
+			startEvidence["isolation"] = remoteIsolation(builderLease, prepared, walled.evidence)
+			commandCwd = walled.repository
+		} else if walled != nil {
 			environment = walled.environment(environment)
 			wallArgs, err := walled.args(r.governed, configDir)
 			if err != nil {
@@ -914,7 +956,7 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 			defer stopSetupWatch()
 		}
 		stopBringBack := func() {}
-		if walled != nil {
+		if walled != nil && builderLease == nil {
 			stopBringBack = walled.bringBackWhileRunning(ctx)
 			defer stopBringBack()
 		}
@@ -932,6 +974,8 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 			if processErr == nil && (evidence.Kind != "ContainmentEvidenceV1" || evidence.ScopeIdentity == "" || evidence.Primitive != "cgroup-v2" || !evidence.MembershipVerified || !evidence.EmptyScopeVerified) {
 				processErr = errors.New("EXECUTION_BOUNDS_INVALID: containment membership or empty-scope proof is invalid")
 			}
+		} else if builderLease != nil {
+			process, processErr = builderLease.Run(ctx, command)
 		} else {
 			process, processErr = r.processes.Run(ctx, command)
 		}
@@ -942,7 +986,15 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 			cleanupExecutionPlan = nil
 		}
 		// The branch is brought back once more after Ralphex exits, before acceptance reads it in the product repository.
-		if walled != nil {
+		// A remote run brings nothing back in PR 2: its builder gives its slot back now.
+		var onBuilder *builderProcessV1
+		if builderLease != nil {
+			onBuilder = builderProcess(builderLease)
+			if releaseErr := builderLease.Release(context.WithoutCancel(ctx)); releaseErr != nil {
+				processErr = errors.Join(processErr, releaseErr)
+			}
+			builderLease = nil
+		} else if walled != nil {
 			processErr = errors.Join(processErr, walled.bringBackFinally(context.WithoutCancel(ctx)))
 		}
 		if repositoryLease != nil {
@@ -968,6 +1020,9 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 			}
 		}
 		result.Ralphex = process
+		if processErr != nil && onBuilder != nil {
+			return r.failOnBuilder(ctx, result, domain.StateImplementing, processErr, processRefs(process))
+		}
 		if processErr != nil {
 			if _, api := APICancelProvenance(ctx); api {
 				return r.cancel(ctx, result, domain.StateImplementing, "ralphex-adapter", processErr, processRefs(process))
@@ -982,12 +1037,16 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 			EnvironmentPolicy string                 `json:"environment_policy"`
 			EvidenceRefs      []ledger.EvidenceRef   `json:"evidence_refs"`
 			Containment       *ContainmentEvidenceV1 `json:"containment,omitempty"`
-		}{Process: process, EnvironmentPolicy: ralphexEnvironmentPolicy, EvidenceRefs: processRefs(process), Containment: containment})
+			Builder           *builderProcessV1      `json:"builder,omitempty"`
+		}{Process: process, EnvironmentPolicy: ralphexEnvironmentPolicy, EvidenceRefs: processRefs(process), Containment: containment, Builder: onBuilder})
 		if err != nil {
 			return r.fail(ctx, result, domain.StateImplementing, "ralphex-adapter", err, processRefs(process))
 		}
 		result.RalphexMetadataRef = metadataRef
 		implementationRefs := append(processRefs(process), metadataRef)
+		if onBuilder != nil {
+			return r.stopRemote(ctx, result, process, implementationRefs)
+		}
 
 		_, apiCancelActive := APICancelProvenance(ctx)
 		if process.Outcome != supervisor.OutcomeSucceeded || apiCancelActive {

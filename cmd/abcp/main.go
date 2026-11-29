@@ -23,6 +23,7 @@ import (
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/activity"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/appwatch"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/authority"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderpool"
 	contextcapsule "github.com/pankajleh/autonomous-builder-control-plane/internal/context"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/domain"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/eviction"
@@ -95,6 +96,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return runCommand(args[1:], stdout, stderr)
 	case "serve":
 		return serveCommand(args[1:], stderr)
+	case "builder":
+		return builderCommand(args[1:], stderr)
 	case "build-wall-probe":
 		return buildWallProbeCommand(args[1:], stdout, stderr)
 	case "lane-keys":
@@ -557,6 +560,7 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	parallelRuns := flags.Int("parallel-runs", 1, "how many runs of the repository may execute at once (1 to 8)")
 	buildWallFile := flags.String("build-wall-file", "", "protected build wall file every Ralphex run starts in (Repo C design note BUILD_ISOLATION.md); required")
 	buildWallSHA256 := flags.String("build-wall-sha256", "", "the SHA-256 of the wall file abcp serve probed; a run whose wall file is another is refused; required")
+	builderDispatchSocket := flags.String("builder-dispatch-socket", "", "optional: abcp serve's builder pool socket; a dispatchable run takes a builder slot there when no local one is free (docs/plans/builder-pool-protocol.md); needs --service-root")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
@@ -570,6 +574,10 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	}
 	if *resumeInterrupted && *serviceRoot == "" {
 		fmt.Fprintln(stderr, "abcp run --resume-interrupted takes the run's catalog ownership over: --service-root is required")
+		return 2
+	}
+	if *builderDispatchSocket != "" && *serviceRoot == "" {
+		fmt.Fprintln(stderr, "abcp run --builder-dispatch-socket reserves a builder slot as the run's owner: --service-root is required")
 		return 2
 	}
 	// Before anything is written: a run's owner lease, its takeover and its ledger are the root's and its ledgers'.
@@ -671,6 +679,16 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		defer catalog.Close()
+		if *builderDispatchSocket != "" {
+			client, err := builderpool.NewClient(*builderDispatchSocket, owner.LeaseID)
+			if err == nil {
+				err = runner.SetBuilderDispatch(client)
+			}
+			if err != nil {
+				fmt.Fprintln(stderr, err)
+				return 1
+			}
+		}
 		runnerSnapshots, err = actioncontrol.NewRunnerSnapshotCoordinator(*serviceRoot)
 		if err != nil {
 			fmt.Fprintln(stderr, "initialize service runner snapshot authority")
@@ -881,6 +899,7 @@ func serveCommand(args []string, stderr io.Writer) int {
 	changeSourceRoot := flags.String("change-source-root", "", "folder where Repo C leaves the code a change job changes")
 	changeEngineFile := flags.String("change-engine-file", "", "protected file naming the change jobs' engine and its lane (docs/plans/change-jobs.md)")
 	buildWallFile := flags.String("build-wall-file", "", "protected build wall file (Repo C design note BUILD_ISOLATION.md): every build runs inside bubblewrap as it says; without it, or while its probe fails, no build is admitted (503 build_wall_unavailable)")
+	builderPoolFile := flags.String("builder-pool-file", "", "optional protected builder pool file (docs/plans/builder-pool-protocol.md §8): builders register on its listener; without it there is no listener, no socket and no builders/ folder")
 	var gcRepositories, sessionLogs, laneSessionLogs stringList
 	flags.Var(&gcRepositories, "git-gc-repository", "a product repository to git gc --prune=14.days.ago nightly, under nice, ionice and its execution lock, so a forgotten run's objects go (Repo C APP_DELETION.md §4; repeatable; none by default)")
 	flags.Var(&sessionLogs, "session-logs-dir", "an engine session folder (named sessions or projects) people use too, such as ~/.codex/sessions or ~/.claude/projects: only finished builds' logs older than 30 days are removed nightly (runs/<run>/, build-named project folders, codex exec logs of a build's working folder), never a person's own sessions or memory/ (Repo C APP_DELETION.md decision 11; repeatable; none by default)")
@@ -894,7 +913,7 @@ func serveCommand(args []string, stderr io.Writer) int {
 		return 2
 	}
 	if flags.NArg() != 0 || *serviceRoot == "" || *tokenFile == "" || *principalID == "" || *cursorKeyFile == "" || *grantsFile == "" {
-		fmt.Fprintln(stderr, "usage: abcp serve --service-root <path> --listen <loopback-ip:port> --token-file <path> --principal-id <id> --cursor-key-file <path> --authority-grants-file <path> [--admission-profile-file <protected-file>] [--preview-profile-file <protected-file>] [--account-lanes-file <protected-file> [--account-lane-ask-model <model>] [--account-lane-ask-timeout <duration>]] [--targets-dir <private-folder>] [--site-relay-host <host>] [--app-relay-url <loopback-origin> --app-relay-token-file <protected-file>] [--hosted-offsite-file <private-file>] [--server-backups-file <private-file>] [--hosted-max-running <n>] [--stack-profiles-file <protected-file> --stack-source-root <folder> --stack-root <private-folder> [--stack-osv-root <folder>]] [--change-root <private-folder> --change-source-root <folder> --change-engine-file <protected-file>] [--build-wall-file <protected-file>] [--git-gc-repository <repository>]... [--session-logs-dir <sessions-folder>]... [--lane-session-logs-dir <sessions-folder>]... [--nightly-at <HH:MM>]")
+		fmt.Fprintln(stderr, "usage: abcp serve --service-root <path> --listen <loopback-ip:port> --token-file <path> --principal-id <id> --cursor-key-file <path> --authority-grants-file <path> [--admission-profile-file <protected-file>] [--preview-profile-file <protected-file>] [--account-lanes-file <protected-file> [--account-lane-ask-model <model>] [--account-lane-ask-timeout <duration>]] [--targets-dir <private-folder>] [--site-relay-host <host>] [--app-relay-url <loopback-origin> --app-relay-token-file <protected-file>] [--hosted-offsite-file <private-file>] [--server-backups-file <private-file>] [--hosted-max-running <n>] [--stack-profiles-file <protected-file> --stack-source-root <folder> --stack-root <private-folder> [--stack-osv-root <folder>]] [--change-root <private-folder> --change-source-root <folder> --change-engine-file <protected-file>] [--build-wall-file <protected-file>] [--builder-pool-file <protected-file>] [--git-gc-repository <repository>]... [--session-logs-dir <sessions-folder>]... [--lane-session-logs-dir <sessions-folder>]... [--nightly-at <HH:MM>]")
 		return 2
 	}
 	if *evictionInterval < 0 || *evictionIdle < 0 || *evictionMaxAge < 0 || *evictionQuota < 0 {
@@ -1280,6 +1299,12 @@ func serveCommand(args []string, stderr io.Writer) int {
 			capacityReader = reader
 		}
 	}
+	// The builder pool (docs/plans/builder-pool-protocol.md): without --builder-pool-file nothing of it starts.
+	if *builderPoolFile != "" {
+		if pool := startBuilderPool(ctx, *builderPoolFile, *serviceRoot, wall, admissions, accountLaneNames, catalog, stderr); pool != nil {
+			defer pool.Close()
+		}
+	}
 	server, err := serviceapi.NewServer(serviceapi.ServerConfig{
 		RequestLog:    stderr,
 		Activity:      activityService,
@@ -1393,7 +1418,7 @@ func loadManifest(path string) (authority.Manifest, error) {
 }
 
 func usage(writer io.Writer) {
-	fmt.Fprintln(writer, "usage: abcp <version|validate-transition|context-build|context-verify|governance-*-validate|governance-lease-issue|run|serve|build-wall-probe|lane-keys|recovery-inspect|recovery-resume|relocate-manifest|relocate|provider-proof-sheet|relocate-provider-proofs>")
+	fmt.Fprintln(writer, "usage: abcp <version|validate-transition|context-build|context-verify|governance-*-validate|governance-lease-issue|run|serve|builder|build-wall-probe|lane-keys|recovery-inspect|recovery-resume|relocate-manifest|relocate|provider-proof-sheet|relocate-provider-proofs>")
 }
 
 // stringList is a repeatable flag: --canary, --git-gc-repository, --session-logs-dir, --lane-session-logs-dir.

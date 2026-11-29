@@ -1,0 +1,452 @@
+package run
+
+// Builds on builder machines (docs/plans/builder-pool-protocol.md, builder pool PR 2): only the engine's command moves
+// to a builder, never the run's state. abcp run keeps the run's lifecycle, its ledger, evidence, catalog and owner
+// lease; it makes the run's folder here as for a local build, describes it in a dispatch, and runs the engine's command
+// through a builder lease, a second CommandRunner used for that command only. Acceptance and every other command stay
+// on r.processes. In PR 2 a remote run brings nothing back, so it fails after the engine's command with
+// BUILDER_BRING_BACK_UNAVAILABLE and never starts acceptance; PR 3 brings the branch back.
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/authority"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
+	contextcapsule "github.com/pankajleh/autonomous-builder-control-plane/internal/context"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/domain"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/enginelane"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/gitexec"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/ledger"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/runfailure"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/runtimecatalog"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/supervisor"
+)
+
+const (
+	// ReasonBuilderBringBackUnavailable is the PR 2 stop: the engine's command ran on a builder, and nothing is brought
+	// back yet.
+	ReasonBuilderBringBackUnavailable = "BUILDER_BRING_BACK_UNAVAILABLE"
+	// ReasonBuilderLost: the run's builder was lost (PR 4 dispatches it again).
+	ReasonBuilderLost = "BUILDER_LOST"
+	// ReasonBuilderOutputIncomplete: the output that arrived is not what the builder counted.
+	ReasonBuilderOutputIncomplete = "BUILDER_OUTPUT_INCOMPLETE"
+	// ReasonBuilderPrepareFailed: the builder could not make the run's folder or start its wall.
+	ReasonBuilderPrepareFailed = "BUILDER_PREPARE_FAILED"
+
+	builderSlotPoll         = 250 * time.Millisecond
+	maxDispatchFileBytes    = 16 << 20
+	maxDispatchStreamBytes  = 2 << 30
+	builderRepositoryWords  = "own clone of a bundle (git clone --no-local)"
+	codexSignInFile         = "auth.json"
+	claudeSignInFile        = ".credentials.json"
+	maxCodexSignInFileBytes = 64 << 10
+)
+
+// SetBuilderDispatch lets a dispatchable run take a builder slot when no local one is free (abcp run
+// --builder-dispatch-socket). It must be configured before Run starts; without it, nothing of the pool happens.
+func (r *Runner) SetBuilderDispatch(dispatcher builderproto.Dispatcher) error {
+	if r == nil || dispatcher == nil {
+		return errors.New("builder dispatcher is required")
+	}
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
+	if r.started {
+		return errors.New("runner has already started")
+	}
+	r.builders = dispatcher
+	return nil
+}
+
+// errNotDispatchable says why a run takes a local slot only.
+type errNotDispatchable struct{ why string }
+
+func (e *errNotDispatchable) Error() string { return "not dispatchable: " + e.why }
+
+// dispatchable answers whether the run may go to a builder (§4.1): a fresh walled worktree run, not V3, not an exact
+// edit, on an API-key engine lane that names its own home, with no open-model provider and no sign-in in the lane's
+// home but a Codex auth.json in API-key form, which the builder makes from the lane's key alone. Serve checks the lane
+// is pooled. Every other run (the server's sign-ins, account lanes, open models, exact edits) takes a local slot only.
+func (r *Runner) dispatchable() (*builderproto.SignInSpec, error) {
+	not := func(why string) (*builderproto.SignInSpec, error) { return nil, &errNotDispatchable{why: why} }
+	switch {
+	case r.builders == nil:
+		return not("no builder dispatch")
+	case r.resume || r.interrupted:
+		return not("a resumed run")
+	case r.wall == nil && r.wallFile == "":
+		return not("an unwalled run")
+	case !r.governed.Worktree().Enabled:
+		return not("not a worktree run")
+	case r.parsedCapsule.PolicyVersion == contextcapsule.PolicyVersionV3:
+		return not("a V3 run")
+	}
+	if _, ok := r.governed.ExactEdit(); ok {
+		return not("an exact edit")
+	}
+	if _, ok := r.governed.Isolation(); !ok {
+		return not("no run folder")
+	}
+	policy := r.governed.Executor()
+	if policy.Provider != nil {
+		return not("an open-model engine")
+	}
+	if policy.Lane == "" {
+		return not("no engine lane")
+	}
+	lane, err := enginelane.Load(policy.Lane, policy.LaneFile, policy.Executor)
+	if err != nil {
+		return not("its lane does not load")
+	}
+	if _, oauth := lane.Settings["CLAUDE_CODE_OAUTH_TOKEN"]; oauth {
+		return not("an account lane")
+	}
+	switch strings.ToLower(strings.TrimSpace(policy.Executor)) {
+	case "codex":
+		home, key := lane.Settings["CODEX_HOME"], lane.Settings["OPENAI_API_KEY"]
+		if !filepath.IsAbs(home) || key == "" {
+			return not("its lane names no Codex home and key of its own")
+		}
+		return codexAPIKeySignIn(filepath.Join(home, codexSignInFile), key)
+	case "claude":
+		home := lane.Settings["CLAUDE_CONFIG_DIR"]
+		if !filepath.IsAbs(home) || lane.Settings["ANTHROPIC_API_KEY"] == "" {
+			return not("its lane names no Claude home and key of its own")
+		}
+		if _, err := os.Lstat(filepath.Join(home, claudeSignInFile)); !errors.Is(err, os.ErrNotExist) {
+			return not("its lane's home holds a sign-in")
+		}
+		return nil, nil
+	default:
+		return not("an engine without lanes")
+	}
+}
+
+// codexAPIKeySignIn answers the sign-in a builder makes for a Codex lane whose home holds auth.json: only one in API-key
+// form (OPENAI_API_KEY, the lane's own key, and auth_mode; no tokens) is made on a builder, from the key alone. A home
+// without one needs none.
+func codexAPIKeySignIn(path, key string) (*builderproto.SignInSpec, error) {
+	data, err := readEngineFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil || len(data) > maxCodexSignInFileBytes {
+		return nil, &errNotDispatchable{why: "its lane's auth.json does not read"}
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) != nil {
+		return nil, &errNotDispatchable{why: "its lane's auth.json does not decode"}
+	}
+	spec := &builderproto.SignInSpec{Kind: builderproto.SignInKindCodexAPIKey}
+	for name, value := range fields {
+		switch name {
+		case "OPENAI_API_KEY":
+			var fileKey string
+			if json.Unmarshal(value, &fileKey) != nil || fileKey != key {
+				return nil, &errNotDispatchable{why: "its lane's auth.json holds another key than its lane"}
+			}
+		case "auth_mode":
+			if json.Unmarshal(value, &spec.AuthMode) != nil || len(spec.AuthMode) > 64 {
+				return nil, &errNotDispatchable{why: "its lane's auth.json has an auth_mode that is not a word"}
+			}
+		case "tokens", "last_refresh":
+			if !bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+				return nil, &errNotDispatchable{why: "its lane's auth.json is a sign-in, which never goes to a builder"}
+			}
+		default:
+			return nil, &errNotDispatchable{why: "its lane's auth.json holds more than an API key"}
+		}
+	}
+	if _, ok := fields["OPENAI_API_KEY"]; !ok {
+		return nil, &errNotDispatchable{why: "its lane's auth.json holds no API key"}
+	}
+	return spec, nil
+}
+
+// acquireSlotOrBuilder looks for a free local slot first, then a builder slot, every 250 ms (§6.1): at low load a run
+// stays local, and costs no machine time.
+func (r *Runner) acquireSlotOrBuilder(ctx context.Context, parallel int) (*executionSlots, builderproto.Lease, error) {
+	reserve := builderproto.Reserve{RunID: r.governed.RunID(), Lane: r.governed.Executor().Lane,
+		RepositoryIdentityDigest: runtimecatalog.RepositoryIdentityDigest(r.governed.Repository().Identity)}
+	for {
+		slots, err := tryExecutionSlots(ctx, r.governed.Repository().Path, parallel)
+		if err != nil || slots != nil {
+			return slots, nil, err
+		}
+		lease, err := r.builders.Reserve(ctx, reserve)
+		if err == nil {
+			return nil, lease, nil
+		}
+		var none *builderproto.ErrNoBuilder
+		if !errors.As(err, &none) {
+			return nil, nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, nil, context.Cause(ctx)
+		case <-time.After(builderSlotPoll):
+		}
+	}
+}
+
+// dispatchSpec describes the run's prepared folder for its builder (§4.2), reading every file it sends with the same
+// real-path checks as today, and answers the streams: a bundle of the run's own repository, each file, and each of the
+// app's read paths as a tree. Nothing new is written on df-live-1's disk.
+func (w *walledRun) dispatchSpec(ctx context.Context, governed authority.Authority, configDir, engine string, signIn *builderproto.SignInSpec) (builderproto.Dispatch, []builderproto.StreamSource, error) {
+	isolation, _ := governed.Isolation()
+	branch, err := gitOutput(ctx, w.repository, "symbolic-ref", "--quiet", "--short", "HEAD")
+	if err != nil || branch == "" {
+		return builderproto.Dispatch{}, nil, fmt.Errorf("%w: the run's repository has no branch to bundle", ErrBuildWallUnavailable)
+	}
+	history, err := gitOutput(ctx, w.repository, "rev-list", w.startSHA)
+	if err != nil {
+		return builderproto.Dispatch{}, nil, fmt.Errorf("%w: list the start commit's history: %v", ErrBuildWallUnavailable, err)
+	}
+	spec := builderproto.Dispatch{RunID: w.runID, RunFolder: w.folder,
+		Repository: builderproto.RepositorySpec{Branch: branch, RunBranch: w.branch, StartSHA: w.startSHA, HistorySHA256: HistorySHA256(history)},
+		Files:      []builderproto.FileSpec{}, Folders: []builderproto.FolderSpec{}, ReadPaths: []builderproto.ReadPathSpec{}, SignIn: signIn,
+		Ralphex: builderproto.Binary{Path: governed.Ralphex().BinaryPath, SHA256: governed.Ralphex().BinarySHA256}, WallFileSHA256: w.wall.SHA256()}
+	if signIn != nil {
+		spec.SignIn.Target = filepath.Join(w.engineHome, codexSignInFile)
+	}
+	spec.Repository.UserName, _ = gitOutput(ctx, w.repository, "config", "--local", "--get", "user.name")
+	spec.Repository.UserEmail, _ = gitOutput(ctx, w.repository, "config", "--local", "--get", "user.email")
+	if w.reviewBase != "" && w.evidence["review_base"] == w.reviewBase {
+		at := w.reviewBaseAt
+		if at == "" {
+			at = w.startSHA
+		}
+		spec.ReviewBase = &builderproto.ReviewBaseSpec{Branch: w.reviewBase, At: at}
+	}
+	streams := []builderproto.StreamSource{{Name: builderproto.StreamBundle, Limit: maxDispatchStreamBytes, Open: func(ctx context.Context) (io.ReadCloser, error) {
+		return startBundle(ctx, w.repository, branch)
+	}}}
+	addFile := func(role, path string) error {
+		if err := realFile(path); err != nil {
+			return fmt.Errorf("%w: %s: %v", ErrBuildWallPath, path, err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if len(data) > maxDispatchFileBytes {
+			return fmt.Errorf("%w: %s is larger than %d bytes", ErrBuildWallPath, path, maxDispatchFileBytes)
+		}
+		sum := sha256.Sum256(data)
+		id := "f" + strconv.Itoa(len(spec.Files))
+		spec.Files = append(spec.Files, builderproto.FileSpec{ID: id, Role: role, Target: path, Size: int64(len(data)), SHA256: hex.EncodeToString(sum[:])})
+		streams = append(streams, builderproto.StreamSource{Name: builderproto.FileStream(id), Limit: int64(len(data)), Open: func(context.Context) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(data)), nil
+		}})
+		return nil
+	}
+	if w.planCopy != "" {
+		if err := addFile(builderproto.RolePlanCopy, filepath.Join(w.planCopy, "plan.md")); err != nil {
+			return spec, nil, err
+		}
+	}
+	if err := addFile(builderproto.RolePlan, governed.Plan().Path); err != nil {
+		return spec, nil, err
+	}
+	if capsule, ok := governed.ContextCapsule(); ok {
+		if err := addFile(builderproto.RoleCapsule, capsule.Path); err != nil {
+			return spec, nil, err
+		}
+	}
+	settings, sessions := "settings.json", "projects"
+	if strings.ToLower(strings.TrimSpace(engine)) == "codex" {
+		settings, sessions = "config.toml", "sessions"
+	}
+	if path := filepath.Join(w.engineHome, settings); realFile(path) == nil {
+		if err := addFile(builderproto.RoleEngineSettings, path); err != nil {
+			return spec, nil, err
+		}
+	}
+	spec.Folders = append(spec.Folders, builderproto.FolderSpec{Role: builderproto.RoleSessions, Target: filepath.Join(w.engineHome, sessions)})
+	if err := realDirectory(configDir); err != nil {
+		return spec, nil, fmt.Errorf("%w: Ralphex settings folder: %v", ErrBuildWallPath, err)
+	}
+	spec.Folders = append(spec.Folders, builderproto.FolderSpec{Role: builderproto.RoleRalphexConfig, Target: configDir})
+	var written []string
+	if err := filepath.WalkDir(configDir, func(path string, entry fs.DirEntry, err error) error {
+		if err == nil && entry.Type().IsRegular() {
+			written = append(written, path)
+		}
+		return err
+	}); err != nil {
+		return spec, nil, err
+	}
+	sort.Strings(written)
+	for _, path := range written {
+		if err := addFile(builderproto.RoleRalphexConfig, path); err != nil {
+			return spec, nil, err
+		}
+	}
+	for index, path := range w.readPaths {
+		if err := realDirectory(path); err != nil {
+			return spec, nil, fmt.Errorf("%w: %s: %v", ErrBuildWallPath, path, err)
+		}
+		id := "r" + strconv.Itoa(index)
+		spec.ReadPaths = append(spec.ReadPaths, builderproto.ReadPathSpec{ID: id, Target: path, App: isolation.ProductTaskID})
+		root := path
+		streams = append(streams, builderproto.StreamSource{Name: builderproto.ReadStream(id), Limit: maxDispatchStreamBytes, Open: func(context.Context) (io.ReadCloser, error) {
+			reader, writer := io.Pipe()
+			go func() {
+				_, err := builderproto.WriteTree(writer, root)
+				writer.CloseWithError(err)
+			}()
+			return reader, nil
+		}})
+	}
+	return spec, streams, nil
+}
+
+// bundleStream is git bundle create's output; Close waits for git, killing it first when the stream was not read to
+// its end.
+type bundleStream struct {
+	stdout  io.Reader
+	command *exec.Cmd
+	stderr  *bytes.Buffer
+	ended   bool
+}
+
+func (b *bundleStream) Read(p []byte) (int, error) {
+	n, err := b.stdout.Read(p)
+	if errors.Is(err, io.EOF) {
+		b.ended = true
+	}
+	return n, err
+}
+
+func (b *bundleStream) Close() error {
+	if !b.ended {
+		_ = b.command.Process.Kill()
+	}
+	if err := b.command.Wait(); err != nil && b.ended {
+		return fmt.Errorf("bundle the run's repository: %v: %s", err, bounded(b.stderr.Bytes()))
+	}
+	return nil
+}
+
+// startBundle streams a bundle of the run's own repository's branch: ABCP made that repository from the product
+// repository under the setup lease, checked it holds the start commit's history only, and nothing else has written it.
+func startBundle(ctx context.Context, repository, branch string) (io.ReadCloser, error) {
+	command := exec.CommandContext(ctx, "git", "bundle", "create", "--quiet", "-", "refs/heads/"+branch)
+	command.Dir = repository
+	command.Env = gitexec.Environment()
+	stdout, err := command.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	stderr := &bytes.Buffer{}
+	command.Stderr = &limitWriter{w: stderr, left: 2048}
+	if err := command.Start(); err != nil {
+		return nil, err
+	}
+	return &bundleStream{stdout: stdout, command: command, stderr: stderr}, nil
+}
+
+// builderProcessV1 is the process metadata's builder: where the engine's command ran and what came back of it.
+type builderProcessV1 struct {
+	Kind       string                     `json:"kind"`
+	InstanceID string                     `json:"instance_id"`
+	Slot       int                        `json:"slot"`
+	DispatchID string                     `json:"dispatch_id"`
+	Epoch      uint64                     `json:"epoch"`
+	AbcpSHA256 string                     `json:"abcp_sha256"`
+	Stdout     builderproto.StreamSummary `json:"stdout"`
+	Stderr     builderproto.StreamSummary `json:"stderr"`
+}
+
+func builderProcess(lease builderproto.Lease) *builderProcessV1 {
+	reserved := lease.Reserved()
+	stdout, stderr := lease.Output()
+	return &builderProcessV1{Kind: "builder", InstanceID: reserved.InstanceID, Slot: reserved.Slot, DispatchID: reserved.DispatchID,
+		Epoch: reserved.Epoch, AbcpSHA256: reserved.AbcpSHA256, Stdout: stdout, Stderr: stderr}
+}
+
+// remoteIsolation is a remote run's start evidence: the builder's own wall, the run's folder as walled.evidence names it
+// (its sessions the path on df-live-1, which forget reads), the repository from a bundle, and where it runs.
+func remoteIsolation(lease builderproto.Lease, prepared builderproto.Prepared, walled map[string]any) map[string]any {
+	isolation := map[string]any{}
+	for key, value := range prepared.Isolation {
+		isolation[key] = value
+	}
+	for key, value := range walled {
+		isolation[key] = value
+	}
+	reserved := lease.Reserved()
+	isolation["repository"] = builderRepositoryWords
+	isolation["runs_on"] = map[string]any{"kind": "builder", "instance_id": reserved.InstanceID, "slot": reserved.Slot,
+		"dispatch_id": reserved.DispatchID, "epoch": reserved.Epoch, "abcp_sha256": reserved.AbcpSHA256}
+	return isolation
+}
+
+// failOnBuilder ends a remote run its builder could not serve: lost, its output incomplete, or its folder or wall not
+// made. Anything else is the adapter's failure, as for a local run.
+func (r *Runner) failOnBuilder(ctx context.Context, result Result, from domain.State, cause error, refs []ledger.EvidenceRef) (Result, error) {
+	if ctx.Err() != nil {
+		return r.cancel(ctx, result, from, "ralphex-adapter", cause, refs)
+	}
+	var code string
+	failure := runfailure.CauseControllerError
+	switch {
+	case errors.Is(cause, builderproto.ErrBuilderLost):
+		code, failure = ReasonBuilderLost, runfailure.CauseInterrupted
+	case errors.Is(cause, builderproto.ErrOutputIncomplete):
+		code = ReasonBuilderOutputIncomplete
+	case errors.Is(cause, builderproto.ErrPrepareFailed):
+		code, failure = ReasonBuilderPrepareFailed, runfailure.CauseSandbox
+	default:
+		return r.fail(ctx, result, from, "ralphex-adapter", cause, refs)
+	}
+	result.State, result.FailureReason = domain.StateFailed, cause.Error()
+	payload, refs := r.withFailureDetail(map[string]any{"reason": code}, r.failureDetail(failure, runfailure.PhaseFrom(from)), nil, refs)
+	if err := r.transition(ctx, from, domain.StateFailed, "ralphex-adapter", payload, r.withFailureText(cause, refs)); err != nil {
+		return result, errors.Join(cause, err)
+	}
+	return result, cause
+}
+
+// stopRemote is PR 2's stop after the engine's command on a builder: a cancelled command ends CANCELLED (no resume on
+// a builder in PR 2), and every other ends FAILED with BUILDER_BRING_BACK_UNAVAILABLE, since nothing is brought back.
+// Acceptance never starts.
+func (r *Runner) stopRemote(ctx context.Context, result Result, process supervisor.Result, refs []ledger.EvidenceRef) (Result, error) {
+	_, api := APICancelProvenance(ctx)
+	payload := map[string]any{"outcome": process.Outcome, "exit_code": process.ExitCode, "signal": process.TerminatingSignal}
+	if process.Outcome == supervisor.OutcomeCanceled || api || ctx.Err() != nil {
+		result.State, result.FailureReason = domain.StateCancelled, fmt.Sprintf("Ralphex ended with outcome %s on its builder", process.Outcome)
+		detail, body := r.ralphexEnding(ctx, process, classificationOfRalphexFailure(process, nil), true)
+		payload, refs = r.withFailureDetail(payload, detail, body, refs)
+		if err := r.transition(ctx, domain.StateImplementing, domain.StateCancelled, "ralphex-adapter", payload, refs); err != nil {
+			return result, err
+		}
+		return result, nil
+	}
+	payload["reason"] = ReasonBuilderBringBackUnavailable
+	detail, body := r.failureDetail(runfailure.CauseControllerError, runfailure.PhaseFrom(domain.StateImplementing)), (*runfailure.Evidence)(nil)
+	if process.Outcome != supervisor.OutcomeSucceeded {
+		detail, body = r.ralphexEnding(ctx, process, classificationOfRalphexFailure(process, nil), false)
+	}
+	words := "builder_bring_back_unavailable: the engine's command ran on a builder, and a build on a builder brings nothing back until PR 3"
+	result.State, result.FailureReason = domain.StateFailed, words
+	payload, refs = r.withFailureDetail(payload, detail, body, refs)
+	if err := r.transition(ctx, domain.StateImplementing, domain.StateFailed, "ralphex-adapter", payload, r.withFailureWords(words, refs)); err != nil {
+		return result, err
+	}
+	return result, nil
+}

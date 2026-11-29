@@ -172,6 +172,38 @@ func acquireExecutionSlots(ctx context.Context, repository string, slots int, ex
 	}
 }
 
+// tryExecutionSlots takes one free slot of slots now, or answers none (builder pool, §6.1: a dispatchable run looks
+// for a local slot before a builder's).
+func tryExecutionSlots(ctx context.Context, repository string, slots int) (*executionSlots, error) {
+	if slots < 1 || slots > MaxParallelRuns {
+		return nil, fmt.Errorf("parallel runs must be between 1 and %d", MaxParallelRuns)
+	}
+	common, err := gitCommonDirectory(ctx, repository)
+	if err != nil {
+		return nil, err
+	}
+	directory := filepath.Join(common, executionSlotDirectoryName)
+	if err := ensureProtectedRunDirectory(directory); err != nil {
+		return nil, fmt.Errorf("prepare run slots: %w", err)
+	}
+	for index := 0; index < slots; index++ {
+		file, err := openProtectedLockFile(runSlotPath(directory, index))
+		if err != nil {
+			return nil, fmt.Errorf("open run slot: %w", err)
+		}
+		locked, err := tryLock(file)
+		if err != nil {
+			file.Close()
+			return nil, fmt.Errorf("lock run slot: %w", err)
+		}
+		if locked {
+			return &executionSlots{files: []*os.File{file}}, nil
+		}
+		file.Close()
+	}
+	return nil, nil
+}
+
 func (s *executionSlots) Close() error {
 	if s == nil {
 		return nil
