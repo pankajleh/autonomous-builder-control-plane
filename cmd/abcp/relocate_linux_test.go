@@ -3,6 +3,8 @@
 package main
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -182,5 +184,79 @@ func TestProviderProofCommandsAnswerTheirExitCodes(t *testing.T) {
 	if code := runCLI([]string{"relocate-provider-proofs", "--service-root", root, "--sheet", sheet, "--expect-sheet-sha256", digest}, &stdout, &stderr); code != 3 ||
 		!strings.Contains(stderr.String(), "nothing to translate") {
 		t.Fatalf("relocate-provider-proofs with nothing to translate exit %d: %s", code, stderr.String())
+	}
+}
+
+// serveUntilAdmission runs serve on root with a valid token, cursor key and grants and an admission profile file that is
+// missing: serve opens the root's catalog, then stops at the profile. Its stderr says how far it came.
+func serveUntilAdmission(t *testing.T, root string) (int, string) {
+	t.Helper()
+	base := t.TempDir()
+	token, cursor, grants := filepath.Join(base, "token"), filepath.Join(base, "cursor"), filepath.Join(base, "grants")
+	key, _ := json.Marshal(map[string]string{"key_id": "key-1", "key_base64": base64.StdEncoding.EncodeToString(make([]byte, 32))})
+	writeCLIFile(t, token, []byte(strings.Repeat("t", 32)), 0o600)
+	writeCLIFile(t, cursor, key, 0o600)
+	writeCLIFile(t, grants, []byte(`{"principals":[]}`), 0o600)
+	var stderr strings.Builder
+	code := runCLI([]string{"serve", "--service-root", root, "--listen", "127.0.0.1:0", "--token-file", token, "--principal-id", "service",
+		"--cursor-key-file", cursor, "--authority-grants-file", grants, "--admission-profile-file", filepath.Join(base, "missing-profile")}, io.Discard, &stderr)
+	return code, stderr.String()
+}
+
+// Stream B, review 2 of #214: abcp serve refuses a root whose relocation folder records a relocation or a translation of
+// provider proofs in progress (relocation/pending.json), and tells the operator to run the same command again. A root
+// never relocated, or relocated and translated to the end, is opened as before.
+func TestServeRefusesARootWithAnUnfinishedRelocationOnly(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "service")
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := runtimecatalog.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog.Close()
+	if code, stderr := serveUntilAdmission(t, root); code != 1 || !strings.Contains(stderr, "load run admission configuration") || strings.Contains(stderr, "unfinished") {
+		t.Fatalf("serve on a root never relocated: %d %q", code, stderr)
+	}
+	// Moved, relocated and translated to the end.
+	sheet, manifest := filepath.Join(base, "sheet.json"), filepath.Join(base, "manifest.json")
+	var stdout, stderr strings.Builder
+	if code := runCLI([]string{"provider-proof-sheet", "--service-root", root, "--out", sheet}, &stdout, &stderr); code != 0 {
+		t.Fatal(stderr.String())
+	}
+	sheetDigest := printed(t, stdout.String(), "sheet_sha256")
+	stdout.Reset()
+	if code := runCLI([]string{"relocate-manifest", "--service-root", root, "--out", manifest}, &stdout, &stderr); code != 0 {
+		t.Fatal(stderr.String())
+	}
+	manifestDigest := printed(t, stdout.String(), "manifest_sha256")
+	if err := os.Rename(root, root+".old"); err != nil {
+		t.Fatal(err)
+	}
+	copyRoot(t, root+".old", root)
+	if code := runCLI([]string{"relocate", "--service-root", root, "--manifest", manifest, "--expect-manifest-sha256", manifestDigest}, &stdout, &stderr); code != 0 {
+		t.Fatal(stderr.String())
+	}
+	if code := runCLI([]string{"relocate-provider-proofs", "--service-root", root, "--sheet", sheet, "--expect-sheet-sha256", sheetDigest}, &stdout, &stderr); code != 3 {
+		t.Fatal(stderr.String())
+	}
+	if code, stderr := serveUntilAdmission(t, root); code != 1 || !strings.Contains(stderr, "load run admission configuration") || strings.Contains(stderr, "unfinished") {
+		t.Fatalf("serve on a root relocated to the end: %d %q", code, stderr)
+	}
+	// What a command stopped before its gate leaves: its record and no gate.
+	pending := filepath.Join(root, "relocation", "pending.json")
+	writeCLIFile(t, pending, []byte(`{"kind":"ServiceRootRelocationPendingV1","schema_version":1,"state":"prepared"}`+"\n"), 0o600)
+	code, refused := serveUntilAdmission(t, root)
+	if code != 1 || !strings.Contains(refused, "abcp serve: a relocation of this service root is unfinished") ||
+		!strings.Contains(refused, "run the same abcp relocate or abcp relocate-provider-proofs again") || strings.Contains(refused, "load run admission configuration") {
+		t.Fatalf("serve on a root with an unfinished relocation: %d %q", code, refused)
+	}
+	if err := os.Remove(pending); err != nil {
+		t.Fatal(err)
+	}
+	if code, stderr := serveUntilAdmission(t, root); code != 1 || strings.Contains(stderr, "unfinished") {
+		t.Fatalf("serve once the record is gone: %d %q", code, stderr)
 	}
 }

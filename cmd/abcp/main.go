@@ -34,6 +34,7 @@ import (
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/preview"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/readmodel"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/recovery"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/relocation"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/remotetarget"
 	runctl "github.com/pankajleh/autonomous-builder-control-plane/internal/run"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/runadmission"
@@ -938,6 +939,12 @@ func serveCommand(args []string, stderr io.Writer) int {
 	authorityMatcher, err := serviceapi.LoadAuthorityMatcher(*grantsFile)
 	if err != nil {
 		fmt.Fprintln(stderr, "load authority grant configuration")
+		return 1
+	}
+	// A relocation or a translation of provider proofs recorded in progress is finished by its own command before ABCP
+	// writes anything to the root (docs/plans/relocate-provider-proofs.md). A gated one is refused by every open as well.
+	if err := relocation.Unfinished(*serviceRoot); err != nil {
+		fmt.Fprintf(stderr, "abcp serve: %v\n", relocation.ErrUnfinished)
 		return 1
 	}
 	catalog, err := runtimecatalog.Open(*serviceRoot)

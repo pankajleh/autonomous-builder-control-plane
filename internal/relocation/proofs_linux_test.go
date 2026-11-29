@@ -518,3 +518,71 @@ func TestACrashDuringTheOneOffIsFinishedByTheNextRun(t *testing.T) {
 		})
 	}
 }
+
+// crashAt runs relocate (or, with a sheet, relocate-provider-proofs) on f's root in a subprocess that ends at boundary.
+func crashAt(t *testing.T, f *fixture, boundary, sheet string) {
+	t.Helper()
+	helper := exec.Command(os.Args[0], "-test.run=^TestRelocationCrashHelper$", "-test.count=1")
+	helper.Env = append(os.Environ(), "ABCP_RELOCATION_CRASH_HELPER=1", "ABCP_RELOCATION_CRASH_BOUNDARY="+boundary,
+		"ABCP_RELOCATION_CRASH_ROOT="+f.root, "ABCP_RELOCATION_CRASH_MANIFEST="+f.manifest)
+	if sheet != "" {
+		helper.Env = append(helper.Env, "ABCP_RELOCATION_CRASH_SHEET="+sheet)
+	}
+	output, err := helper.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != crashExit {
+		t.Fatalf("the helper did not stop at %s: %v\n%s", boundary, err, output)
+	}
+}
+
+// Stream B, review 2 of #214: a translation (or a relocation) that stopped before its gate leaves no gate to keep ABCP
+// out, and an activity event ABCP then records changes what its record was planned against, so no run of the command
+// could finish it. abcp serve refuses such a root (Unfinished) until the same command, run again, finishes it. A root
+// never relocated, or whose moves and translations all finished, is never refused.
+func TestARootWithAnUnfinishedRelocationIsRefusedUntilTheSameCommandFinishesIt(t *testing.T) {
+	if err := Unfinished(buildFixture(t).root); err != nil {
+		t.Fatal("a root never relocated:", err)
+	}
+	for _, boundary := range []string{"staging-recorded", "prepared"} {
+		t.Run("relocate-provider-proofs at "+boundary, func(t *testing.T) {
+			f, sheet, written := relocatedWithoutProofs(t)
+			if err := Unfinished(f.root); err != nil {
+				t.Fatal("a root relocated to the end:", err)
+			}
+			crashAt(t, f, boundary, sheet)
+			if gated, _, _ := exists(applyingPath(f.root)); gated {
+				t.Fatal("the gate is up before the commit")
+			}
+			if err := Unfinished(f.root); !errors.Is(err, ErrUnfinished) || !strings.Contains(err.Error(), "run the same") {
+				t.Fatal("a translation stopped before its gate:", err)
+			}
+			if _, err := RelocateProviderProofs(f.proofOptions(sheet, written.SheetSHA256)); err != nil {
+				t.Fatal("the same command run again:", err)
+			}
+			if err := Unfinished(f.root); err != nil {
+				t.Fatal("a finished translation:", err)
+			}
+			if _, err := RelocateProviderProofs(f.proofOptions(sheet, written.SheetSHA256)); !errors.Is(err, ErrNothingToTranslate) {
+				t.Fatal(err)
+			}
+			if err := Unfinished(f.root); err != nil {
+				t.Fatal("a translation run again with nothing to translate:", err)
+			}
+		})
+		t.Run("relocate at "+boundary, func(t *testing.T) {
+			f := buildFixture(t)
+			f.writeManifest(t)
+			f.move(t)
+			crashAt(t, f, boundary, "")
+			if err := Unfinished(f.root); !errors.Is(err, ErrUnfinished) {
+				t.Fatal("a relocation stopped before its gate:", err)
+			}
+			if _, err := Relocate(f.options()); err != nil {
+				t.Fatal(err)
+			}
+			if err := Unfinished(f.root); err != nil {
+				t.Fatal("a finished relocation:", err)
+			}
+		})
+	}
+}

@@ -109,6 +109,14 @@ root, applies (2) to the root as it stands:
 It prints `listed held translated not_here files record`. Exit 0 translated, 3 nothing to translate, 1 refused or
 undone, 2 usage.
 
+**`abcp serve` refuses a root with a relocation or a translation unfinished** (`relocation.Unfinished`: a
+`relocation/pending.json`, at any state), saying to run the same command again. Until the gate is raised (states
+`staging` and `prepared`), nothing else keeps ABCP out. An activity event ABCP then records changes what the record was
+planned against, so no later run could finish it, and `relocate-manifest` would refuse the root too (Stream B's probe:
+a crash at `prepared`, one activity event, then every run refused). A root with no `relocation/`, or one whose moves and
+translations all finished (no `pending.json`), starts as before. **If `relocate-provider-proofs` (or `relocate`) exits
+abnormally, killed or with no `abcp …` summary line, run it again with the same arguments before starting ABCP.**
+
 ## What this does not change
 
 - **The markers already recorded stay.** Each of the 7 runs has one provider-integrity marker in its activity
@@ -164,6 +172,10 @@ No other stored pin is outside what `relocate` translates.
   at each of 11 steps, from its manifest written to the gate removed, is finished by the next run, recorded once.
   Every existing relocation test (14 crash steps included) now runs with a proof in the root.
 - `cmd/abcp`: `provider-proof-sheet` and `relocate-provider-proofs` exit codes (0, 1, 2, 3), the last after a real move.
+- The serve guard: a translation, and a relocation, stopped at `staging-recorded` or `prepared` is refused
+  (`relocation.Unfinished`) until the same command run again finishes it, and then is not refused. `abcp serve` refuses a
+  root holding `relocation/pending.json` with the message to run the same command again. It opens the root's catalog as
+  before on a root never relocated and on one relocated and translated to the end.
 - The relocation fixture writes its provider proofs with `internal/activity/activitytest`, which only tests import: the
   `abcp` binary holds no provider-proof writer but the collector's. Activity exports only what reads: a log's path, a
   progress file's session digest and its identity.
@@ -172,14 +184,18 @@ No other stored pin is outside what `relocate` translates.
 
 The old host stays stopped and intact; its root is exactly what was copied. `R=/home/devagent/local-integration/repo-c-abcp/runtime`.
 
-1. Merge, and build the merged SHA's `abcp` on **both** hosts (as the deploy's build step does).
-2. **Old host**, ABCP stopped:
+1. **Merge both** #214 and the stacked marker change (#215), then build the merged SHA's `abcp`, as the deploy's build
+   step does.
+2. **On the VPS (the old host)**, with ABCP stopped and the merged build:
    `abcp provider-proof-sheet --service-root $R/service --out ~/provider-proof-sheet.json`. Note the printed
-   `sheet_sha256` and `provider_proofs` (at least the 7). Copy the sheet to the new host, outside `$R`, keeping it
-   `0600`. Carry the digest separately.
-3. **New host:** stop ABCP as at a restart, with no build running. Run
-   `abcp relocate-provider-proofs --service-root $R/service --sheet ~/provider-proof-sheet.json --expect-sheet-sha256 <digest>`.
-   It must exit 0 with `translated` equal to the number of runs whose proofs held and are still here. Exit 1 leaves the
-   root as it was (or a translation the next run finishes); exit 3 means nothing was to translate.
-4. Start ABCP, which needs a restart. Check that the 7 runs log no new `marker=provider-integrity step=progress-before`
-   line. The markers already recorded stay (above).
+   `sheet_sha256` and `provider_proofs` (at least the 7). Copy the sheet to the AWS host, outside `$R`, keeping it
+   `0600`, and carry the digest separately.
+3. **On the AWS host (the new one), in one stop**, with the same merged binary throughout:
+   1. Stop ABCP as at a restart, with no build running.
+   2. Run `abcp relocate-provider-proofs --service-root $R/service --sheet ~/provider-proof-sheet.json --expect-sheet-sha256 <digest>`.
+      It must exit 0 with `translated` equal to the number of runs whose proofs held and are still here. Exit 3 means
+      there was nothing to translate. Exit 1 leaves the root as it was. If it exits abnormally (killed, or with no
+      summary line), run it again before anything else; `abcp serve` refuses the root until it has finished.
+   3. Start `abcp serve` with the same merged binary. This is the ABCP restart.
+4. Check that the 7 runs log no new `marker=provider-integrity step=progress-before` line, and that a preview of a
+   checkpoint of one of them is created.
