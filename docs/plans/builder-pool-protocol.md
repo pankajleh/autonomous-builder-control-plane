@@ -988,6 +988,12 @@ file: without it, nothing changes; with `"dispatch": false`, nothing is dispatch
 - **A refusal for the run's whole life** (`off`, `lane`, `account`, `task`, `not_owner`, `held`:
   `builderproto.PermanentNoBuilder`) makes abcp run wait for a local slot only and ask serve no more. `all_busy` and
   `none_registered` keep the 250 ms poll and are no longer logged at every ask (four lines a second per waiting run).
+- **`"prefer_builder": true`** (only with dispatch; default false; for the go-live, since df-live-1's local slots are
+  mostly free and §6.1's local-first would keep a listed proof build local): serve gives `--builder-prefer` at launch
+  only to a new run its pool takes (`BuilderCandidateOf` and the lists), which then asks for a builder slot before a
+  local one, and with none free (none registered, all busy or draining) takes a local slot in the same 250 ms pass,
+  never waiting longer than before. Every other run stays local first. serve logs each preferring run's choice once,
+  `builder preferred: reserved` or `builder preferred: none free, local`, and its ready line names `prefer_builder=`.
 - **Not dispatched, as before:** resumed runs, account lanes, open models, exact edits, V3 (§4.1).
 - **One rule for all three uses** (from PR 3's review): `run.BuilderCandidateOf(manifest, capsule policy, plan)` decides
   whether a fresh walled run could go to a builder and answers its lane, sign-in, actor and task (the task cleared when

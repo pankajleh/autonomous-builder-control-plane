@@ -57,6 +57,22 @@ const (
 	maxCodexSignInFileBytes = 64 << 10
 )
 
+// SetBuilderPreferred makes a dispatchable run ask for a builder slot before a local one (abcp run --builder-prefer,
+// which serve gives a new run its pool takes when the pool file says prefer_builder). With no builder slot free it takes
+// a local slot as before, in the same loop. It must be configured before Run starts.
+func (r *Runner) SetBuilderPreferred() error {
+	if r == nil {
+		return errors.New("runner is required")
+	}
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
+	if r.started {
+		return errors.New("runner has already started")
+	}
+	r.preferBuilder = true
+	return nil
+}
+
 // SetBuilderDispatch lets a dispatchable run take a builder slot when no local one is free (abcp run
 // --builder-dispatch-socket). It must be configured before Run starts; without it, nothing of the pool happens.
 func (r *Runner) SetBuilderDispatch(dispatcher builderproto.Dispatcher) error {
@@ -232,11 +248,15 @@ func codexAPIKeySignIn(path, key string) (*builderproto.SignInSpec, error) {
 // pooled, its account not one dispatch_accounts names) makes it wait for a local slot only, asking serve no more.
 func (r *Runner) acquireSlotOrBuilder(ctx context.Context, parallel int, candidate BuilderCandidate) (*executionSlots, builderproto.Lease, error) {
 	reserve := builderproto.Reserve{RunID: r.governed.RunID(), Lane: candidate.Lane,
-		RepositoryIdentityDigest: runtimecatalog.RepositoryIdentityDigest(r.governed.Repository().Identity), Account: candidate.Account, ProductTaskID: candidate.Task}
+		RepositoryIdentityDigest: runtimecatalog.RepositoryIdentityDigest(r.governed.Repository().Identity), Account: candidate.Account, ProductTaskID: candidate.Task,
+		Prefer: r.preferBuilder}
 	for {
-		slots, err := tryExecutionSlots(ctx, r.governed.Repository().Path, parallel)
-		if err != nil || slots != nil {
-			return slots, nil, err
+		// prefer_builder: the builder slot is asked for first, the local one right after, in the same pass.
+		if !r.preferBuilder {
+			slots, err := tryExecutionSlots(ctx, r.governed.Repository().Path, parallel)
+			if err != nil || slots != nil {
+				return slots, nil, err
+			}
 		}
 		lease, err := r.builders.Reserve(ctx, reserve)
 		if err == nil {
@@ -249,6 +269,12 @@ func (r *Runner) acquireSlotOrBuilder(ctx context.Context, parallel int, candida
 		if builderproto.PermanentNoBuilder[none.Reason] {
 			slots, err := acquireExecutionSlots(ctx, r.governed.Repository().Path, parallel, !r.governed.Worktree().Enabled)
 			return slots, nil, err
+		}
+		if r.preferBuilder {
+			slots, err := tryExecutionSlots(ctx, r.governed.Repository().Path, parallel)
+			if err != nil || slots != nil {
+				return slots, nil, err
+			}
 		}
 		select {
 		case <-ctx.Done():

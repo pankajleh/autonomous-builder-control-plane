@@ -187,6 +187,8 @@ type Reserve struct {
 	// empty for a development run. Serve compares them with the pool file's dispatch_accounts and dispatch_tasks.
 	Account       string `json:"account,omitempty"`
 	ProductTaskID string `json:"product_task_id,omitempty"`
+	// Prefer says the run asks before taking a local slot (prefer_builder): serve logs its choice once.
+	Prefer bool `json:"prefer,omitempty"`
 }
 
 type Reserved struct {

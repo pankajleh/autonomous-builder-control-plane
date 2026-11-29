@@ -315,3 +315,14 @@ func TestServeRegistersARealBuilderAndAnotherWallExitsIt(t *testing.T) {
 		t.Fatalf("serve:\n%s", serveLog)
 	}
 }
+
+// abcp run --builder-prefer asks for a builder slot first: it needs the pool's socket.
+func TestAbcpRunPrefersABuilderOnlyWithThePoolsSocket(t *testing.T) {
+	var stderr bytes.Buffer
+	dir := t.TempDir()
+	code := runCLI([]string{"run", "--manifest", filepath.Join(dir, "manifest.json"), "--ledger", filepath.Join(dir, "events.jsonl"),
+		"--evidence-root", dir, "--builder-prefer"}, &bytes.Buffer{}, &stderr)
+	if code != 2 || !strings.Contains(stderr.String(), "--builder-dispatch-socket is required") {
+		t.Fatalf("--builder-prefer alone = %d %s", code, stderr.String())
+	}
+}

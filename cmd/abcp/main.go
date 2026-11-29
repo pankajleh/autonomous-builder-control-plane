@@ -561,6 +561,7 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	buildWallFile := flags.String("build-wall-file", "", "protected build wall file every Ralphex run starts in (Repo C design note BUILD_ISOLATION.md); required")
 	buildWallSHA256 := flags.String("build-wall-sha256", "", "the SHA-256 of the wall file abcp serve probed; a run whose wall file is another is refused; required")
 	builderDispatchSocket := flags.String("builder-dispatch-socket", "", "optional: abcp serve's builder pool socket; a dispatchable run takes a builder slot there when no local one is free (docs/plans/builder-pool-protocol.md); needs --service-root")
+	builderPrefer := flags.Bool("builder-prefer", false, "optional, with --builder-dispatch-socket: ask for a builder slot before a local one (the pool file's prefer_builder; abcp serve gives it a new run its pool takes)")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
@@ -578,6 +579,10 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	}
 	if *builderDispatchSocket != "" && *serviceRoot == "" {
 		fmt.Fprintln(stderr, "abcp run --builder-dispatch-socket reserves a builder slot as the run's owner: --service-root is required")
+		return 2
+	}
+	if *builderPrefer && *builderDispatchSocket == "" {
+		fmt.Fprintln(stderr, "abcp run --builder-prefer asks for a builder slot first: --builder-dispatch-socket is required")
 		return 2
 	}
 	// Before anything is written: a run's owner lease, its takeover and its ledger are the root's and its ledgers'.
@@ -683,6 +688,9 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 			client, err := builderpool.NewClient(*builderDispatchSocket, owner.LeaseID)
 			if err == nil {
 				err = runner.SetBuilderDispatch(client)
+			}
+			if err == nil && *builderPrefer {
+				err = runner.SetBuilderPreferred()
 			}
 			if err != nil {
 				fmt.Fprintln(stderr, err)

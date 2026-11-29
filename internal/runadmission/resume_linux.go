@@ -127,6 +127,11 @@ func (c *Controller) RunDispatchFacts(runID string) (runctl.BuilderCandidate, er
 	if err != nil {
 		return runctl.BuilderCandidate{}, err
 	}
+	return dispatchFactsOf(binding)
+}
+
+// dispatchFactsOf is RunDispatchFacts for the run binding binds.
+func dispatchFactsOf(binding AdmissionBindingV1) (runctl.BuilderCandidate, error) {
 	read := func(path string) ([]byte, error) {
 		file, err := os.Open(path)
 		if err != nil {

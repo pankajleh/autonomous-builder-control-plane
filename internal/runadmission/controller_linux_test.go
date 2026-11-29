@@ -22,6 +22,7 @@ import (
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/authority"
 	contextcapsule "github.com/pankajleh/autonomous-builder-control-plane/internal/context"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/ralphex"
+	runctl "github.com/pankajleh/autonomous-builder-control-plane/internal/run"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/runtimecatalog"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/serviceapi"
 )
@@ -1604,5 +1605,43 @@ func TestARunsDispatchFactsAreAbcpRunsOwnRules(t *testing.T) {
 	}
 	if _, err := fixture.controller.RunDispatchFacts("admission-unknown"); err == nil {
 		t.Fatal("a run with no admission had facts")
+	}
+}
+
+// prefer_builder: serve gives --builder-prefer only to a new run its pool would take (by abcp run's own rules and the
+// pool's lists); every other run is launched as before, local first.
+func TestOnlyANewRunThePoolTakesIsLaunchedPreferringABuilder(t *testing.T) {
+	launch := func(t *testing.T, takes bool, facts func(AdmissionBindingV1) (runctl.BuilderCandidate, error)) []string {
+		t.Helper()
+		real := dispatchFacts
+		dispatchFacts = facts
+		defer func() { dispatchFacts = real }()
+		fixture := newAdmissionFixture(t, true)
+		defer fixture.closeLocks()
+		fixture.controller.SetBuilderDispatchSocket("/service/builders/dispatch.sock")
+		fixture.controller.SetBuilderPreference(func(runctl.BuilderCandidate) bool { return takes })
+		if _, err := fixture.controller.AdmitRun(context.Background(), fixture.principal, fixture.request); err != nil {
+			t.Fatal(err)
+		}
+		fixture.mu.Lock()
+		defer fixture.mu.Unlock()
+		if len(fixture.starts) != 1 {
+			t.Fatalf("launches = %d", len(fixture.starts))
+		}
+		return fixture.starts[0]
+	}
+	has := func(argv []string) bool { return strings.Contains(strings.Join(argv, " "), "--builder-prefer") }
+	dispatchable := func(AdmissionBindingV1) (runctl.BuilderCandidate, error) {
+		return runctl.BuilderCandidate{Lane: "codex-api", Task: "0f8e2c1a-6b7d-4e3f-9a1b-2c3d4e5f6a7b"}, nil
+	}
+	if argv := launch(t, true, dispatchable); !has(argv) {
+		t.Fatalf("a run the pool takes = %v", argv)
+	}
+	if argv := launch(t, false, dispatchable); has(argv) {
+		t.Fatalf("a run the pool's lists do not name = %v", argv)
+	}
+	// The fixture's own run has no engine lane: abcp run would keep it local, whatever the pool takes.
+	if argv := launch(t, true, dispatchFactsOf); has(argv) || !strings.Contains(strings.Join(argv, " "), "--builder-dispatch-socket") {
+		t.Fatalf("a run abcp run would keep local = %v", argv)
 	}
 }

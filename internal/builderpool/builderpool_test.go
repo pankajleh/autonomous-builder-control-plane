@@ -771,10 +771,11 @@ func TestThePoolFileLoadsAndRefusesWhatItMustNot(t *testing.T) {
 		t.Fatal("allowed_peers")
 	}
 	refused := map[string]func(map[string]any){
-		"a bad account":     func(f map[string]any) { f["dispatch_accounts"] = []string{"qa user"} },
-		"an account twice":  func(f map[string]any) { f["dispatch_accounts"] = []string{"qa-user-1", "qa-user-1"} },
-		"a task not a UUID": func(f map[string]any) { f["dispatch_tasks"] = []string{"qa-task"} },
-		"an uppercase task": func(f map[string]any) { f["dispatch_tasks"] = []string{"0F8E2C1A-6B7D-4E3F-9A1B-2C3D4E5F6A7B"} },
+		"a bad account":                   func(f map[string]any) { f["dispatch_accounts"] = []string{"qa user"} },
+		"an account twice":                func(f map[string]any) { f["dispatch_accounts"] = []string{"qa-user-1", "qa-user-1"} },
+		"a task not a UUID":               func(f map[string]any) { f["dispatch_tasks"] = []string{"qa-task"} },
+		"an uppercase task":               func(f map[string]any) { f["dispatch_tasks"] = []string{"0F8E2C1A-6B7D-4E3F-9A1B-2C3D4E5F6A7B"} },
+		"prefer_builder without dispatch": func(f map[string]any) { f["prefer_builder"] = true },
 		"a task twice": func(f map[string]any) {
 			f["dispatch_tasks"] = []string{"0f8e2c1a-6b7d-4e3f-9a1b-2c3d4e5f6a7b", "0f8e2c1a-6b7d-4e3f-9a1b-2c3d4e5f6a7b"}
 		},
@@ -1576,5 +1577,39 @@ func TestANoticeWithNoBodyIsRefusedAndTheLeaseKept(t *testing.T) {
 	b.quiet(t)
 	if refused := lease.(interface{ Refused() int }).Refused(); refused != 2 {
 		t.Fatalf("refused %d", refused)
+	}
+}
+
+// prefer_builder loads only with dispatch, shows in the ready line, and a preferring run's choice is logged once.
+func TestAPoolPreferringBuildersSaysSoAndLogsEachRunsChoiceOnce(t *testing.T) {
+	preferring, _ := writePoolFile(t, func(f map[string]any) { f["dispatch"], f["prefer_builder"] = true, true })
+	if pool, err := Load(preferring, nil); err != nil || !pool.File.PreferBuilder {
+		t.Fatalf("prefer_builder with dispatch: %+v %v", pool.File, err)
+	}
+	h := start(t, func(c *Config) { c.Pool.File.PreferBuilder = true })
+	if !strings.Contains(h.log.String(), "prefer_builder=true") {
+		t.Fatalf("ready line:\n%s", h.log)
+	}
+	client, _ := NewClient(h.socket(), strings.Repeat("1", 64))
+	reserve := func(runID string) error {
+		_, err := client.Reserve(context.Background(), builderproto.Reserve{RunID: runID, Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("2", 64), Prefer: true})
+		return err
+	}
+	for i := 0; i < 3; i++ {
+		if err := reserve("run-early"); noBuilderReason(err) != ReasonNoneRegistered {
+			t.Fatalf("no builder yet: %v", err)
+		}
+	}
+	h.connect(goodHello("i-0123456789abcdef0"))
+	if err := reserve("run-late"); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(h.log.String(), "builder preferred: none free, local run=run-early reason=none_registered") != 1 ||
+		!strings.Contains(h.log.String(), "builder preferred: reserved run=run-late instance=i-0123456789abcdef0") {
+		t.Fatalf("log:\n%s", h.log)
+	}
+	// Without prefer_builder the ready line says so.
+	if plain := start(t, nil); !strings.Contains(plain.log.String(), "prefer_builder=false") {
+		t.Fatalf("ready line:\n%s", plain.log)
 	}
 }

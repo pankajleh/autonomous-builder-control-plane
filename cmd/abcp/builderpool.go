@@ -53,8 +53,14 @@ func startBuilderPool(ctx context.Context, path, serviceRoot string, wall *runct
 		return notReady(err.Error())
 	}
 	if pool.File.Dispatch {
-		// Runs launched from now on may take a builder slot when no local one is free.
+		// Runs launched from now on may take a builder slot when no local one is free; with prefer_builder, a new run
+		// the pool takes asks for one before a local slot.
 		admissions.SetBuilderDispatchSocket(builderpool.SocketPath(serviceRoot))
+		if pool.File.PreferBuilder {
+			admissions.SetBuilderPreference(func(candidate runctl.BuilderCandidate) bool {
+				return server.Dispatches(candidate.Lane, candidate.Account, candidate.Task)
+			})
+		}
 	}
 	return server
 }

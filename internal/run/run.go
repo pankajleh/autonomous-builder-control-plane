@@ -330,6 +330,8 @@ type Runner struct {
 	// builders lets a dispatchable run take a builder slot when no local one is free (SetBuilderDispatch, builder pool
 	// PR 2); nil keeps every run local.
 	builders builderproto.Dispatcher
+	// preferBuilder asks for a builder slot before a local one (SetBuilderPreferred).
+	preferBuilder bool
 }
 
 // New constructs an EP-002 runner from validated authority and explicit

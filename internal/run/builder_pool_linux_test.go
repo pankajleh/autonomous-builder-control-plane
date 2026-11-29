@@ -707,3 +707,59 @@ func TestAFreshAttemptOnABuilderGoesThroughTheSameDispatch(t *testing.T) {
 	}
 	waitFor(t, func() bool { return p.server.Builders()[0].Used == 0 }, p.serveLog.String)
 }
+
+// prefer_builder (for the go-live: df-live-1's local slots are mostly free, so a listed proof build never reached a
+// builder): a run launched preferring a builder asks for one before a local slot, and takes the builder even with a
+// local slot free.
+func TestARunPreferringABuilderTakesOneWhileALocalSlotIsFree(t *testing.T) {
+	f := runctl.NewDispatchFixture(t, "", engineScript(committingEngine), nil)
+	p := startPoolWith(t, f, func(c *builderpool.Config) { c.Pool.File.PreferBuilder = true })
+	runner := f.Runner(t)
+	if err := runner.SetBuilderDispatch(p.reserves); err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.SetBuilderPreferred(); err != nil {
+		t.Fatal(err)
+	}
+	result, err := runner.Run(context.Background())
+	if err != nil || !result.Accepted() || p.reserves.count() != 1 {
+		t.Fatalf("a run preferring a builder = %s %q %v, %d reservations", result.State, result.FailureReason, err, p.reserves.count())
+	}
+	for _, event := range f.Events(t) {
+		if event.StateTo == domain.StateExecutionStarting {
+			if isolation, _ := event.Payload["isolation"].(map[string]any); isolation["runs_on"] == nil {
+				t.Fatalf("the run did not run on the builder: %v", event.Payload)
+			}
+		}
+	}
+	waitFor(t, func() bool {
+		return strings.Contains(p.serveLog.String(), "builder preferred: reserved run="+f.RunID())
+	}, p.serveLog.String)
+	if !strings.Contains(p.serveLog.String(), "prefer_builder=true") {
+		t.Fatalf("serve's ready line:\n%s", p.serveLog)
+	}
+}
+
+// With no builder slot free, a run preferring a builder takes a free local slot in the same pass, never waiting.
+func TestARunPreferringABuilderWithNoneFreeTakesTheLocalSlotAtOnce(t *testing.T) {
+	f := runctl.NewDispatchFixture(t, "", engineScript("exit 0"), nil)
+	p := startPoolWith(t, f, func(c *builderpool.Config) { c.Pool.File.PreferBuilder = true })
+	// Both of the builder's slots are taken.
+	client, _ := builderpool.NewClient(p.socket, strings.Repeat("1", 64))
+	for _, runID := range []string{"run-busy-1", "run-busy-2"} {
+		if _, err := client.Reserve(context.Background(), builderproto.Reserve{RunID: runID, Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("2", 64)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runner := f.Runner(t)
+	runner.SetBuilderDispatch(p.reserves)
+	runner.SetBuilderPreferred()
+	result, _ := runner.Run(context.Background())
+	// The fake bubblewrap refuses every local wall: the run took the local slot after one ask.
+	if p.reserves.count() != 1 || result.State != domain.StateFailed || lastTransition(t, f.Events(t)).Payload["reason"] != "BUILD_WALL_FAILED" {
+		t.Fatalf("%d reservations, result %s %v", p.reserves.count(), result.State, lastTransition(t, f.Events(t)).Payload)
+	}
+	if strings.Count(p.serveLog.String(), "builder preferred: none free, local run="+f.RunID()+" reason=all_busy") != 1 {
+		t.Fatalf("serve's log:\n%s", p.serveLog)
+	}
+}

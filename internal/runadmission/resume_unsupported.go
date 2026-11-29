@@ -19,3 +19,7 @@ func (c *Controller) ResumeRun(context.Context, string) error {
 func (c *Controller) RunDispatchFacts(string) (runctl.BuilderCandidate, error) {
 	return runctl.BuilderCandidate{}, serviceapi.ErrAdmissionUnavailable
 }
+
+func dispatchFactsOf(AdmissionBindingV1) (runctl.BuilderCandidate, error) {
+	return runctl.BuilderCandidate{}, serviceapi.ErrAdmissionUnavailable
+}

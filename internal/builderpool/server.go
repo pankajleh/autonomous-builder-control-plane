@@ -83,6 +83,8 @@ type Server struct {
 	leases   map[string]*lease
 	byRun    map[string]*lease
 	runs     map[*builderproto.Conn]bool
+	// preferred are the runs whose builder preference was logged.
+	preferred map[string]bool
 }
 
 type session struct {
@@ -216,7 +218,8 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("serve's own facts: %w", err)
 	}
-	s := &Server{cfg: cfg, generation: generation, facts: facts, builders: map[string]*session{}, leases: map[string]*lease{}, byRun: map[string]*lease{}, runs: map[*builderproto.Conn]bool{}}
+	s := &Server{cfg: cfg, generation: generation, facts: facts, builders: map[string]*session{}, leases: map[string]*lease{}, byRun: map[string]*lease{}, runs: map[*builderproto.Conn]bool{},
+		preferred: map[string]bool{}}
 	s.ctx, s.cancel = context.WithCancel(ctx)
 	if cfg.Dispatch {
 		if s.socket, err = listenSocket(cfg.Root); err != nil {
@@ -234,8 +237,9 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	if stale > 0 {
 		fmt.Fprintf(cfg.Log, "abcp builder pool stale_leases=%d kept in %s (generation %d fences them)\n", stale, filepath.Join(FolderName, previousLeasesName), generation-1)
 	}
-	fmt.Fprintf(cfg.Log, "abcp builder pool ready=true listen=%s key_sha256=%s max_builders=%d dispatch=%t dispatch_accounts=%d dispatch_tasks=%d generation=%d\n",
-		s.listener.Addr(), cfg.Pool.KeySHA256, cfg.Pool.File.MaxBuilders, cfg.Dispatch, len(cfg.Pool.File.DispatchAccounts), len(cfg.Pool.File.DispatchTasks), generation)
+	fmt.Fprintf(cfg.Log, "abcp builder pool ready=true listen=%s key_sha256=%s max_builders=%d dispatch=%t dispatch_accounts=%d dispatch_tasks=%d prefer_builder=%t generation=%d\n",
+		s.listener.Addr(), cfg.Pool.KeySHA256, cfg.Pool.File.MaxBuilders, cfg.Dispatch, len(cfg.Pool.File.DispatchAccounts), len(cfg.Pool.File.DispatchTasks),
+		cfg.Dispatch && cfg.Pool.File.PreferBuilder, generation)
 	s.wg.Add(2)
 	go s.acceptBuilders()
 	go s.refreshFacts()
@@ -827,9 +831,12 @@ func (s *Server) serveRun(raw net.Conn) {
 	if l == nil {
 		free := s.freeSlots()
 		// A run waiting for a slot asks every 250 ms while every builder is busy or none is registered: those answers are
-		// not logged, or the log would hold four lines a second for each waiting run.
+		// not logged, or the log would hold four lines a second for each waiting run; a run preferring a builder is told
+		// so once.
 		if reason != ReasonAllBusy && reason != ReasonNoneRegistered {
 			s.logf("abcp builder pool no_builder run=%s reason=%s free=%d", reserve.RunID, reason, free)
+		} else if reserve.Prefer && s.firstPreference(reserve.RunID) {
+			s.logf("abcp builder pool builder preferred: none free, local run=%s reason=%s", reserve.RunID, reason)
 		}
 		conn.CloseAfter(&builderproto.NoBuilder{Reason: reason, Free: free}, 5*time.Second)
 		return
@@ -842,7 +849,27 @@ func (s *Server) serveRun(raw net.Conn) {
 	_ = conn.Send(&builderproto.Reserved{Ref: l.ref, InstanceID: l.record.InstanceID, Slot: l.record.Slot, AbcpSHA256: abcp, Wall: facts,
 		LeaseWindowBytes: maxOwed(slots)}, nil)
 	s.logf("abcp builder pool reserved run=%s instance=%s slot=%d epoch=%d", l.record.RunID, l.record.InstanceID, l.record.Slot, l.ref.Epoch)
+	if reserve.Prefer && s.firstPreference(reserve.RunID) {
+		s.logf("abcp builder pool builder preferred: reserved run=%s instance=%s", l.record.RunID, l.record.InstanceID)
+	}
 	s.relayFromRun(l, conn)
+}
+
+// maxPreferences bounds the runs whose builder preference was logged.
+const maxPreferences = 4096
+
+// firstPreference reports whether a run preferring a builder is seen for the first time: its choice is logged once.
+func (s *Server) firstPreference(runID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.preferred[runID] {
+		return false
+	}
+	if len(s.preferred) >= maxPreferences {
+		s.preferred = map[string]bool{}
+	}
+	s.preferred[runID] = true
+	return true
 }
 
 func (s *Server) freeSlots() int {

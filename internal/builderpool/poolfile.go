@@ -63,6 +63,11 @@ type PoolFileV1 struct {
 	// through it only.
 	DispatchTasks    []string `json:"dispatch_tasks,omitempty"`
 	DispatchAccounts []string `json:"dispatch_accounts,omitempty"`
+	// PreferBuilder (only with dispatch) makes a new run the pool takes ask for a builder slot before a local one, in
+	// the same 250 ms loop: with no builder slot free it takes a local slot as before, never waiting longer. Every
+	// other run stays local first. For the go-live, so a listed proof build reaches a builder although df-live-1's local
+	// slots are free.
+	PreferBuilder bool `json:"prefer_builder,omitempty"`
 }
 
 // MaxDispatchAccounts bounds dispatch_accounts, MaxDispatchTasks dispatch_tasks.
@@ -128,6 +133,9 @@ func Load(path string, accountLanes []string) (Pool, error) {
 			return Pool{}, errors.New("dispatch_accounts must name each account once, as an admission's delegated actor names it")
 		}
 		accounts[account] = true
+	}
+	if file.PreferBuilder && !file.Dispatch {
+		return Pool{}, errors.New("prefer_builder is only for a pool file with \"dispatch\": true")
 	}
 	if len(file.DispatchTasks) > MaxDispatchTasks {
 		return Pool{}, fmt.Errorf("dispatch_tasks must name at most %d tasks", MaxDispatchTasks)
