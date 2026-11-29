@@ -21,10 +21,10 @@ func TestARunsAccountIsItsAdmissionsDelegatedActor(t *testing.T) {
 	cases := map[string]string{
 		admitted: "repo-c-user-qa",
 		"# Development run admission\n\n- Delegated actor: `operator-1` (`operator`)\n\n### Task 1: x\n": "operator-1",
-		"### Task 1: walled work\n\n- [ ] implement it\n":                                             "",
-		"- Delegated actor: `a` (`user`)\n- Delegated actor: `b` (`user`)\n### Task 1\n":              "",
-		"- Delegated actor: `a b` (`user`)\n### Task 1\n":                                             "",
-		"- Delegated actor: `a`\n### Task 1\n":                                                        "",
+		"### Task 1: walled work\n\n- [ ] implement it\n":                                                "",
+		"- Delegated actor: `a` (`user`)\n- Delegated actor: `b` (`user`)\n### Task 1\n":                 "",
+		"- Delegated actor: `a b` (`user`)\n### Task 1\n":                                                "",
+		"- Delegated actor: `a`\n### Task 1\n":                                                           "",
 	}
 	for text, want := range cases {
 		if got := runAccount(plan(text)); got != want {

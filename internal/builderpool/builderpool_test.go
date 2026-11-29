@@ -367,9 +367,9 @@ func TestABuilderSilentPastItsTimeIsLostAndItsDispatchGetsLost(t *testing.T) {
 		t.Fatalf("prepare on a lost builder = %v", err)
 	}
 	waitFor(t, func() bool {
-		return strings.Contains(h.log.String(), "abcp builder lost instance=i-0123456789abcdef0 after=")
+		return strings.Contains(h.log.String(), "abcp builder lost instance=i-0123456789abcdef0 reason=heartbeat after=")
 	})
-	if !strings.Contains(h.log.String(), "dispatches=1") {
+	if !strings.Contains(h.log.String(), "dispatches=1 draining=false") {
 		t.Fatalf("log:\n%s", h.log)
 	}
 	if entries, _ := os.ReadDir(filepath.Join(h.config.Root, leasesName)); len(entries) != 0 {
@@ -1304,5 +1304,67 @@ func TestAnHonestRunOnABuilderOfManySlotsIsNeverCutOff(t *testing.T) {
 	}
 	if strings.Contains(h.log.String(), "closed") {
 		t.Fatalf("serve cut the run off:\n%s", h.log)
+	}
+}
+
+// From live (2026-11-29, 18:27Z): a builder that sent its notice and then stopped was logged "lost ... after=0s" with no
+// reason, so its bye could not be told from a dropped connection. The log names the reason and whether it was draining,
+// and says once when a builder starts draining; a run's lost frame keeps the protocol's reasons.
+func TestServesLogSaysWhyABuilderWasLostAndWhenItStartedDraining(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = time.Minute })
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	if b == nil {
+		t.Fatalf("refused:\n%s", h.log)
+	}
+	lease, err := h.reserve("run-bye")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for seq := uint64(1); seq <= 4; seq++ {
+		_ = b.conn.Send(&builderproto.Heartbeat{Seq: seq, Draining: seq > 1, Dispatches: []builderproto.DispatchState{}}, nil)
+	}
+	waitFor(t, func() bool {
+		return strings.Contains(h.log.String(), "abcp builder draining instance=i-0123456789abcdef0")
+	})
+	_ = b.conn.Send(&builderproto.Bye{Reason: "stopping"}, nil)
+	waitFor(t, func() bool {
+		return strings.Contains(h.log.String(), "abcp builder lost instance=i-0123456789abcdef0 reason=bye after=")
+	})
+	if !strings.Contains(h.log.String(), "dispatches=1 draining=true") || strings.Count(h.log.String(), "abcp builder draining") != 1 {
+		t.Fatalf("log:\n%s", h.log)
+	}
+	// The run is told connection, one of the lost frame's reasons.
+	if _, err := lease.Prepare(context.Background(), builderproto.Dispatch{RunID: "run-bye"}, nil); !errors.Is(err, builderproto.ErrBuilderLost) || !strings.Contains(err.Error(), "connection") {
+		t.Fatalf("the run of a builder that said bye = %v", err)
+	}
+	// A connection that drops is lost as connection, not draining.
+	other, _ := h.connect(goodHello("i-0123456789abcdef1"))
+	other.conn.Close()
+	waitFor(t, func() bool {
+		return strings.Contains(h.log.String(), "abcp builder lost instance=i-0123456789abcdef1 reason=connection after=")
+	})
+	if !strings.Contains(h.log.String(), "reason=connection after=0s dispatches=0 draining=false") {
+		t.Fatalf("log:\n%s", h.log)
+	}
+}
+
+// serve says once when a builder starts draining: on each change from not draining to draining, never at every
+// heartbeat.
+func TestServeLogsABuilderStartingToDrainOnlyOnTheChange(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = time.Minute })
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	if b == nil {
+		t.Fatalf("refused:\n%s", h.log)
+	}
+	for seq, draining := range []bool{false, true, true, true, false, true, true} {
+		_ = b.conn.Send(&builderproto.Heartbeat{Seq: uint64(seq + 1), Draining: draining, Dispatches: []builderproto.DispatchState{}}, nil)
+	}
+	count := func() int {
+		return strings.Count(h.log.String(), "abcp builder draining instance=i-0123456789abcdef0\n")
+	}
+	waitFor(t, func() bool { return count() >= 2 })
+	time.Sleep(200 * time.Millisecond)
+	if got := count(); got != 2 {
+		t.Fatalf("draining logged %d times:\n%s", got, h.log)
 	}
 }

@@ -562,7 +562,7 @@ func (s *Server) runSession(b *session) {
 				return
 			case <-ticker.C:
 				if b.silentFor() > s.cfg.Timing.LostAfter {
-					s.lose(b, "heartbeat")
+					s.lose(b, lostHeartbeat)
 					return
 				}
 			}
@@ -571,15 +571,20 @@ func (s *Server) runSession(b *session) {
 	for {
 		frame, err := b.conn.Receive()
 		if err != nil {
-			s.lose(b, "connection")
+			s.lose(b, lostConnection)
 			return
 		}
 		b.touch()
 		switch message := frame.Message.(type) {
 		case *builderproto.Heartbeat:
 			s.mu.Lock()
+			started := message.Draining && !b.draining
 			b.draining = message.Draining
 			s.mu.Unlock()
+			if started {
+				// Once, when the builder starts draining (its notice, or root's helper): never at every heartbeat.
+				s.logf("abcp builder draining instance=%s", b.hello.InstanceID)
+			}
 			_ = b.conn.Send(&builderproto.HeartbeatAck{Seq: message.Seq}, nil)
 		case *builderproto.Notice:
 			// PR 4 drains the builder and moves its dispatches; PR 2 records it. Only the three kinds are logged, quoted,
@@ -591,7 +596,7 @@ func (s *Server) runSession(b *session) {
 				s.logf("abcp builder notice instance=%s refused: an unknown kind", b.hello.InstanceID)
 			}
 		case *builderproto.Bye:
-			s.lose(b, "connection")
+			s.lose(b, lostBye)
 			return
 		case *builderproto.Credit, *builderproto.Prepared, *builderproto.Started, *builderproto.Output, *builderproto.Exit,
 			*builderproto.Failed, *builderproto.Released, *builderproto.Stale:
@@ -599,14 +604,22 @@ func (s *Server) runSession(b *session) {
 		default:
 			s.logf("abcp builder closed instance=%s reason=protocol detail=%q", b.hello.InstanceID, "a "+builderproto.TypeOf(frame.Message)+" frame from a builder")
 			b.conn.Close()
-			s.lose(b, "connection")
+			s.lose(b, lostConnection)
 			return
 		}
 	}
 }
 
+// Why a builder is lost, as serve's log says it: no frame within its lost-after time, its connection closed or broke the
+// protocol, or it said bye (a clean stop: it drained, or was stopped).
+const (
+	lostHeartbeat  = "heartbeat"
+	lostConnection = "connection"
+	lostBye        = "bye"
+)
+
 // lose declares a builder lost: its dispatches get lost, and (PR 2) their leases are freed at once, since their runs
-// fail.
+// fail. The log names why; a run's lost frame keeps the protocol's reasons, so a bye reaches it as connection.
 func (s *Server) lose(b *session, reason string) {
 	s.mu.Lock()
 	if b.lost {
@@ -614,6 +627,7 @@ func (s *Server) lose(b *session, reason string) {
 		return
 	}
 	b.lost = true
+	draining := b.draining
 	if s.builders[b.hello.InstanceID] == b {
 		delete(s.builders, b.hello.InstanceID)
 	}
@@ -634,10 +648,14 @@ func (s *Server) lose(b *session, reason string) {
 		run := l.run
 		s.mu.Unlock()
 		if run != nil {
-			_ = run.Send(&builderproto.Lost{Ref: l.ref, Reason: reason}, nil)
+			wire := reason
+			if wire == lostBye {
+				wire = lostConnection
+			}
+			_ = run.Send(&builderproto.Lost{Ref: l.ref, Reason: wire}, nil)
 		}
 	}
-	s.logf("abcp builder lost instance=%s after=%s dispatches=%d", b.hello.InstanceID, b.silentFor().Round(time.Second), len(lost))
+	s.logf("abcp builder lost instance=%s reason=%s after=%s dispatches=%d draining=%t", b.hello.InstanceID, reason, b.silentFor().Round(time.Second), len(lost), draining)
 }
 
 // fromBuilder relays a builder's dispatch frame to its run, only when its dispatch and epoch are a current lease's on
