@@ -264,6 +264,23 @@ func (w *Wall) Path() string    { return w.path }
 func (w *Wall) SHA256() string  { return w.sha256 }
 func (w *Wall) Version() string { return w.version }
 
+// BwrapSHA256 is bubblewrap's digest; Links the host's /bin and /lib* links into the system, as the wall shows them.
+func (w *Wall) BwrapSHA256() string { return w.bwrapSHA256 }
+
+func (w *Wall) Links() [][2]string { return append([][2]string{}, w.links...) }
+
+// Canaries are the wall file's canaries; Tools its tools; Bound every path every build is shown (the system, the tools
+// and the libraries); ReadRoots its read roots' paths.
+func (w *Wall) Canaries() []string { return append([]string{}, w.file.Canaries...) }
+
+func (w *Wall) Tools() []string { return append([]string{}, w.file.Tools...) }
+
+func (w *Wall) Bound() []string {
+	return append(append(append([]string{}, w.file.System...), w.file.Tools...), w.file.Libraries...)
+}
+
+func (w *Wall) ReadRoots() []string { return readRootPaths(w.file.ReadRoots) }
+
 // BuildsRoot is the folder every run's own folder is in.
 func (w *Wall) BuildsRoot() string { return w.file.BuildsRoot }
 
@@ -285,6 +302,18 @@ func (w *Wall) ValidateReadPath(path, app string) error {
 	}
 	if err := realDirectory(path); err != nil {
 		return fmt.Errorf("%w: %v", ErrBuildWallPath, err)
+	}
+	return w.ValidateReadPathTarget(path, app)
+}
+
+// ValidateReadPathTarget is ValidateReadPath without the folder: a builder checks where a dispatch's read path goes,
+// which is not on its disk yet (builder pool, docs/plans/builder-pool-protocol.md §4.3).
+func (w *Wall) ValidateReadPathTarget(path, app string) error {
+	if !ValidReadPathApp(app) {
+		return fmt.Errorf("%w: read paths name their app by its UUID, and %q is none", ErrBuildWallPath, app)
+	}
+	if !canonicalWallPath(path) {
+		return fmt.Errorf("%w: %q is not an absolute clean path", ErrBuildWallPath, path)
 	}
 	for _, root := range w.file.ReadRoots {
 		if path == root.Path || !within(root.Path, path) {

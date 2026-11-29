@@ -35,9 +35,9 @@ load with its reason. The file's lists:
 |---|---|---|
 | `system` | `/usr`, `/etc`, `/run/systemd/resolve` (the name server `/etc/resolv.conf` points to) | read-only; `/bin`, `/lib`, `/lib64`, `/sbin` are links into `/usr` as on the host |
 | `tools` | `~/.nvm` (Node, Codex, Claude Code), the browsers the desktop and extension checks use, corepack and pnpm's store (the development profile's validation) | read-only |
-| `libraries` | Autobuild's templates, template mirror, decoration library, forms kit, end-of-life data and every kit | read-only |
-| `read_roots` | the per-app roots: `versions`, `chat-files`, `imports`, `site-reads`, `standard-pages`, `requirements`, `assets`, each kept per app (a read path must name the app's task ID), and `brands`, `"shared": true` (kept per person; Repo C sends only the owner's, and the shared phone fonts) | nothing, except the app's own folders a build's admission names (`read_paths`), read-only |
-| `canaries` | the secrets, ABCP's settings, the open-model trial's files, the apps' code histories, connected and stack sources, GitHub's store, OSV's data | must be absent: the probe fails otherwise |
+| `libraries` | the forms kit, end-of-life data and every kit: `forms`, `eol`, `node`, `expo`, `pwa`, `electron`, `extension`, `shopify`, `woo`, `woo-plugin`, `wp-site` (as live) | read-only |
+| `read_roots` | the per-app roots: `versions`, `chat-files`, `imports`, `site-reads`, `standard-pages`, `requirements`, `assets`, each kept per app (a read path must name the app's task ID), and the shared roots `templates`, `library` (the decoration library) and `brands`, `"shared": true` (kept by something ABCP is not told; Repo C sends only the folders a build reads) | nothing, except the app's own folders a build's admission names (`read_paths`), read-only |
+| `canaries` | the secrets, ABCP's settings, the open-model trial's files, the apps' code histories, the template mirror (`templates-mirror.git`, read outside the wall by the template copy), connected and stack sources, GitHub's store, OSV's data | must be absent: the probe fails otherwise |
 
 The probe adds the home's `.codex`, `.claude`, `.claude.json`, `.ssh`, `.aws`, `.config/gh`, `.gitconfig`, the Docker
 sockets, `/run/user/1000` and ABCP's own process; `abcp serve` adds each profile's repository, ledger, evidence,

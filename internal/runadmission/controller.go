@@ -307,6 +307,37 @@ func (c *Controller) Repositories() []ProductRepository {
 	return repositories
 }
 
+// RalphexBinary is a profile's Ralphex: its path and the digest its manifest names.
+type RalphexBinary struct {
+	Path, SHA256 string
+}
+
+// PooledRalphex answers the Ralphex binaries of the profiles whose engine lane is one of lanes (builder pool,
+// docs/plans/builder-pool-protocol.md §3.4): a builder must have each, with the digest its profile names.
+func (c *Controller) PooledRalphex(lanes []string) []RalphexBinary {
+	if c == nil {
+		return nil
+	}
+	pooled := map[string]bool{}
+	for _, lane := range lanes {
+		pooled[lane] = true
+	}
+	seen := map[RalphexBinary]bool{}
+	binaries := []RalphexBinary{}
+	for _, profile := range c.profiles {
+		if !pooled[profile.template.Executor.Lane] {
+			continue
+		}
+		binary := RalphexBinary{Path: profile.template.Ralphex.BinaryPath, SHA256: profile.template.Ralphex.BinarySHA256}
+		if !seen[binary] {
+			seen[binary] = true
+			binaries = append(binaries, binary)
+		}
+	}
+	sort.Slice(binaries, func(i, j int) bool { return binaries[i].Path+binaries[i].SHA256 < binaries[j].Path+binaries[j].SHA256 })
+	return binaries
+}
+
 // Keep context in the interface even though an accepted launch deliberately
 // outlives the HTTP request that admitted it.
 func (c *Controller) AdmitRun(ctx context.Context, principal serviceapi.Principal, request serviceapi.RunAdmissionRequestV1) (serviceapi.RunAdmissionResponseV1, error) {

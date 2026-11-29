@@ -1,0 +1,993 @@
+//go:build linux
+
+package builder
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
+	runctl "github.com/pankajleh/autonomous-builder-control-plane/internal/run"
+)
+
+const (
+	testApp        = "3f2a1b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b"
+	testCredential = "pool-credential-0123456789-abcdefghijklmnop"
+	laneKey        = "sk-lane-key-never-written-on-a-builder-9QZ"
+)
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// bwrapHere answers a bubblewrap that starts a wall here, or "" (the folder tests then use a fake one).
+func bwrapHere(t *testing.T) string {
+	t.Helper()
+	path, err := exec.LookPath("bwrap")
+	if err != nil {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
+	if exec.Command(path, "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+		"--proc", "/proc", "--dev", "/dev", "--", "/usr/bin/true").Run() != nil {
+		return ""
+	}
+	return path
+}
+
+func requireBwrap(t *testing.T) string {
+	t.Helper()
+	path := bwrapHere(t)
+	if path == "" {
+		t.Skip("bubblewrap cannot start a wall here")
+	}
+	return path
+}
+
+const fakeBwrap = "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'bubblewrap 0.9.0'; exit 0; fi\necho 'bwrap: setting up uid map: Permission denied' >&2\nexit 1\n"
+
+type world struct {
+	root, builds, home, tools, reads, runtime, state, wallFile, ralphex, readPath string
+	uid                                                                           int
+	wall                                                                          *runctl.Wall
+}
+
+// newWorld writes a builder's wall file of real folders, its runtime and state folders, its instance, credential and
+// sync manifest files, and a fake Ralphex.
+func newWorld(t *testing.T, bwrap string, script string) *world {
+	t.Helper()
+	root := t.TempDir()
+	w := &world{root: root, builds: filepath.Join(root, "builds"), home: filepath.Join(root, "home"), tools: filepath.Join(root, "home", ".nvm"),
+		reads: filepath.Join(root, "vendor", "versions"), runtime: filepath.Join(shmDir(t), "run"), state: filepath.Join(root, "state"), wallFile: filepath.Join(root, "build-wall.json")}
+	for _, dir := range []string{w.home, w.tools, w.reads, filepath.Join(root, "vendor", "node"), filepath.Join(root, "bin")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if bwrap == "" {
+		bwrap = filepath.Join(root, "bin", "bwrap")
+		os.WriteFile(bwrap, []byte(fakeBwrap), 0o700)
+	}
+	file := runctl.BuildWallFileV1{SchemaVersion: 1, Bwrap: bwrap, BuildsRoot: w.builds, Home: w.home, System: []string{"/usr", "/etc"},
+		Tools: []string{w.tools}, Libraries: []string{filepath.Join(root, "vendor", "node")}, ReadRoots: []runctl.ReadRootV1{{Path: w.reads}},
+		Canaries: []string{filepath.Join(root, "abcp-config")}}
+	data, _ := json.Marshal(file)
+	os.WriteFile(w.wallFile, data, 0o600)
+	wall, err := runctl.LoadBuildWall(w.wallFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.wall = wall
+	w.uid = os.Getuid()
+	if w.uid == 0 {
+		// abcp builder refuses root and runs as its home's owner: the test's builder is user 1000.
+		w.uid = 1000
+		os.Chown(w.home, w.uid, w.uid)
+	}
+	// Stream B's boot sync writes the instance file without a schema version.
+	writeSmall(t, filepath.Join(root, "instance.json"), `{"instance_id":"i-0123456789abcdef0","private_ip":"127.0.0.1","market":"spot"}`, 0o644)
+	writeSmall(t, filepath.Join(root, "pool.credential"), testCredential+"\n", 0o400)
+	writeSmall(t, filepath.Join(root, "sync-manifest.json"), `{"schema_version":1,"packed_at":"2026-11-29T10:00:00Z","wall_file_sha256":"`+strings.Repeat("e", 64)+
+		`","folders":[{"path":"/x","role":"library","fingerprint":"fp-x","entries":1,"size":2,"object":"o","bytes":3,"sha256":"`+strings.Repeat("e", 64)+`"}],"files":[]}`, 0o644)
+	w.ralphex = filepath.Join(root, "bin", "ralphex")
+	os.WriteFile(w.ralphex, []byte(script), 0o700)
+	w.readPath = filepath.Join(w.reads, testApp, "v1", "files")
+	os.MkdirAll(w.readPath, 0o700)
+	os.WriteFile(filepath.Join(w.readPath, "index.html"), []byte("<p>the app's earlier version</p>\n"), 0o600)
+	os.Symlink("index.html", filepath.Join(w.readPath, "home.html"))
+	return w
+}
+
+// shmDir answers a new folder on tmpfs (/dev/shm), as a builder's runtime folder must be, or skips.
+func shmDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/dev/shm", "abcp-builder-test-")
+	if err != nil || !isTmpfs(t, dir) {
+		t.Skip("no tmpfs at /dev/shm for the builder's runtime folder")
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
+// isTmpfs reports whether path is on tmpfs.
+func isTmpfs(t *testing.T, path string) bool {
+	t.Helper()
+	var stat syscall.Statfs_t
+	return syscall.Statfs(path, &stat) == nil && stat.Type == 0x01021994
+}
+
+func writeSmall(t *testing.T, path, content string, mode os.FileMode) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	os.Chmod(path, mode)
+}
+
+func (w *world) config(log *syncBuffer) Config {
+	return Config{Controller: "127.0.0.1:1", Pins: []string{strings.Repeat("a", 64)}, CredentialFile: filepath.Join(w.root, "pool.credential"),
+		InstanceFile: filepath.Join(w.root, "instance.json"), WallFile: w.wallFile, SyncManifestFile: filepath.Join(w.root, "sync-manifest.json"),
+		Slots: 2, Ralphex: []string{w.ralphex}, RuntimeDir: w.runtime, StateDir: w.state, Log: log,
+		Getuid: func() int { return w.uid }, Probe: func(context.Context, *runctl.Wall, []string) error { return nil },
+		Timing: Timing{ControllerGone: time.Minute, BackoffMin: 10 * time.Millisecond, BackoffMax: 20 * time.Millisecond, NoticeEvery: 20 * time.Millisecond}}
+}
+
+// fakeServe is serve's side of one builder connection, on a pipe.
+type fakeServe struct {
+	t      *testing.T
+	conn   *builderproto.Conn
+	hello  *builderproto.Hello
+	window *builderproto.Window
+	frames chan builderproto.Frame
+	silent atomic.Bool
+}
+
+type served struct {
+	accepted chan *fakeServe
+	exit     chan int
+	cancel   context.CancelFunc
+	log      *syncBuffer
+}
+
+// serveBuilder runs abcp builder against fake serves; answer decides each connection's first answer (nil welcomes).
+func serveBuilder(t *testing.T, config Config, answer func(*builderproto.Hello) builderproto.Message) *served {
+	t.Helper()
+	s := &served{accepted: make(chan *fakeServe, 8), exit: make(chan int, 1), log: config.Log.(*syncBuffer)}
+	config.Dialer = builderproto.DialerFunc(func(ctx context.Context) (net.Conn, error) {
+		builderSide, serveSide := net.Pipe()
+		go func() {
+			frame, err := builderproto.ReadFrame(serveSide)
+			if err != nil {
+				serveSide.Close()
+				return
+			}
+			hello := frame.Message.(*builderproto.Hello)
+			var reply builderproto.Message = &builderproto.Welcome{SessionID: strings.Repeat("5", 32), Generation: 7, HeartbeatSeconds: 10, LostAfterSeconds: 30,
+				MaxHeaderBytes: builderproto.MaxHeaderBytes, MaxBodyBytes: builderproto.MaxBodyBytes, WindowBytes: builderproto.WindowBytes}
+			if answer != nil {
+				if refused := answer(hello); refused != nil {
+					reply = refused
+				}
+			}
+			header, _ := builderproto.Encode(reply)
+			builderproto.WriteFrame(serveSide, header, nil)
+			if _, ok := reply.(*builderproto.Refused); ok {
+				serveSide.Close()
+				return
+			}
+			f := &fakeServe{t: t, conn: builderproto.NewConn(serveSide), hello: hello, window: builderproto.NewWindow(builderproto.WindowBytes), frames: make(chan builderproto.Frame, 256)}
+			go f.read()
+			s.accepted <- f
+		}()
+		return builderSide, nil
+	})
+	b, err := Start(context.Background(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.exit <- b.Serve(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+		}
+	})
+	return s
+}
+
+func (s *served) next(t *testing.T) *fakeServe {
+	t.Helper()
+	select {
+	case f := <-s.accepted:
+		return f
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the builder did not connect:\n%s", s.log)
+	}
+	return nil
+}
+
+func (f *fakeServe) read() {
+	defer close(f.frames)
+	for {
+		frame, err := f.conn.Receive()
+		if err != nil {
+			f.window.Close()
+			return
+		}
+		switch message := frame.Message.(type) {
+		case *builderproto.Credit:
+			f.window.Credit(message.Stream, message.Bytes)
+		case *builderproto.Heartbeat:
+			if !f.silent.Load() {
+				_ = f.conn.Send(&builderproto.HeartbeatAck{Seq: message.Seq}, nil)
+			}
+		case *builderproto.Output:
+			// serve's run gives the credit back as it keeps the output.
+			_ = f.conn.Send(&builderproto.Credit{Ref: message.Ref, Stream: message.Stream, Bytes: int64(len(frame.Body))}, nil)
+			f.frames <- frame
+		default:
+			f.frames <- frame
+		}
+	}
+}
+
+// expect answers the next frame of the type of want, failing on another first.
+func expect[T builderproto.Message](f *fakeServe) T {
+	f.t.Helper()
+	for {
+		select {
+		case frame, ok := <-f.frames:
+			if !ok {
+				f.t.Fatal("the builder's connection closed")
+			}
+			if message, ok := frame.Message.(T); ok {
+				return message
+			}
+			if _, notice := frame.Message.(*builderproto.Notice); notice {
+				continue
+			}
+			var zero T
+			f.t.Fatalf("a %s frame came, not %T: %#v", builderproto.TypeOf(frame.Message), zero, frame.Message)
+		case <-time.After(15 * time.Second):
+			var zero T
+			f.t.Fatalf("no %T came", zero)
+		}
+	}
+}
+
+// job is a dispatch and the bytes of its streams.
+type job struct {
+	spec    builderproto.Dispatch
+	streams map[string][]byte
+	start   string
+}
+
+func git(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	command := exec.Command("git", args...)
+	command.Dir = dir
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, output)
+	}
+	return strings.TrimSpace(string(output))
+}
+
+func digest(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// newJob makes the run's own repository as df-live-1 would, bundles it, and describes the run's folder.
+func newJob(t *testing.T, w *world, runID string) job {
+	t.Helper()
+	source := filepath.Join(t.TempDir(), "repo")
+	git(t, "", "init", "-q", "-b", "main", source)
+	git(t, source, "config", "user.email", "builder@example.test")
+	git(t, source, "config", "user.name", "Builder Test")
+	os.WriteFile(filepath.Join(source, "README.md"), []byte("app\n"), 0o600)
+	git(t, source, "add", "README.md")
+	git(t, source, "commit", "-qm", "start")
+	start := git(t, source, "rev-parse", "HEAD")
+	bundle := filepath.Join(t.TempDir(), "base.bundle")
+	git(t, source, "bundle", "create", "-q", bundle, "refs/heads/main")
+	bundleData, _ := os.ReadFile(bundle)
+	folder := w.wall.RunFolder(runID)
+	config := "/tmp/abcp-ralphex-config-" + runID
+	files := map[string][]byte{
+		"f0": []byte("### Task 1: build it\n"),
+		"f1": []byte("# governed plan\n"),
+		"f2": []byte("model = \"test\"\n"),
+		"f3": []byte("task_retry_count = 1\n"),
+	}
+	product := filepath.Join(w.root, "product", ".abcp-input", runID)
+	spec := builderproto.Dispatch{Ref: builderproto.Ref{DispatchID: strings.Repeat("d", 32), Epoch: 7<<32 | 1}, RunID: runID, Slot: 0, RunFolder: folder,
+		Repository: builderproto.RepositorySpec{Branch: "main", RunBranch: "abcp/" + runID, StartSHA: start,
+			HistorySHA256: runctl.HistorySHA256(git(t, source, "rev-list", start)), UserName: "Builder Test", UserEmail: "builder@example.test"},
+		ReviewBase: &builderproto.ReviewBaseSpec{Branch: "abcp-review-base", At: start},
+		Files: []builderproto.FileSpec{
+			{ID: "f0", Role: builderproto.RolePlanCopy, Target: filepath.Join(folder, "repo", "abcp-ralphex-plan-x", "plan.md")},
+			{ID: "f1", Role: builderproto.RolePlan, Target: filepath.Join(product, "plan.md")},
+			{ID: "f2", Role: builderproto.RoleEngineSettings, Target: filepath.Join(folder, "engine-home", "config.toml")},
+			{ID: "f3", Role: builderproto.RoleRalphexConfig, Target: filepath.Join(config, "config")},
+		},
+		Folders:   []builderproto.FolderSpec{{Role: builderproto.RoleSessions, Target: filepath.Join(folder, "engine-home", "sessions")}, {Role: builderproto.RoleRalphexConfig, Target: config}},
+		ReadPaths: []builderproto.ReadPathSpec{{ID: "r0", Target: w.readPath, App: testApp}},
+		SignIn:    &builderproto.SignInSpec{Kind: builderproto.SignInKindCodexAPIKey, Target: filepath.Join(folder, "engine-home", "auth.json"), AuthMode: "apikey"},
+		Ralphex:   builderproto.Binary{Path: w.ralphex, SHA256: fileDigest(t, w.ralphex)}, WallFileSHA256: w.wall.SHA256()}
+	streams := map[string][]byte{builderproto.StreamBundle: bundleData}
+	for index := range spec.Files {
+		file := &spec.Files[index]
+		file.Size, file.SHA256 = int64(len(files[file.ID])), digest(files[file.ID])
+		streams[builderproto.FileStream(file.ID)] = files[file.ID]
+	}
+	var tree bytes.Buffer
+	if _, err := builderproto.WriteTree(&tree, w.readPath); err != nil {
+		t.Fatal(err)
+	}
+	streams[builderproto.ReadStream("r0")] = tree.Bytes()
+	return job{spec: spec, streams: streams, start: start}
+}
+
+func fileDigest(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return digest(data)
+}
+
+// send sends the dispatch and its streams, in the order abcp run sends them.
+func (f *fakeServe) send(j job) {
+	f.t.Helper()
+	spec := j.spec
+	if err := f.conn.Send(&spec, nil); err != nil {
+		f.t.Fatal(err)
+	}
+	names := []string{builderproto.StreamBundle}
+	for _, file := range spec.Files {
+		names = append(names, builderproto.FileStream(file.ID))
+	}
+	for _, read := range spec.ReadPaths {
+		names = append(names, builderproto.ReadStream(read.ID))
+	}
+	for _, name := range names {
+		if _, _, err := builderproto.SendStream(context.Background(), f.conn, f.window, spec.Ref, name, bytes.NewReader(j.streams[name]), 1<<30); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+}
+
+func (w *world) start(spec builderproto.Dispatch, argv ...string) *builderproto.Start {
+	return &builderproto.Start{Ref: spec.Ref, CommandID: "c1", Argv: append([]string{w.ralphex}, argv...), Cwd: filepath.Join(spec.RunFolder, "repo"),
+		Env:       []string{"PATH=/usr/bin:/bin:" + w.tools, "HOME=" + w.home, "OPENAI_API_KEY=" + laneKey, "CODEX_HOME=" + filepath.Join(spec.RunFolder, "engine-home")},
+		TimeoutMS: 20_000, WaitDelayMS: 2000, OutputLimitBytes: 1 << 20}
+}
+
+// output collects a command's output until its exit, checking offsets.
+func (f *fakeServe) output() (map[string]*bytes.Buffer, *builderproto.Exit) {
+	f.t.Helper()
+	got := map[string]*bytes.Buffer{"stdout": {}, "stderr": {}}
+	for {
+		select {
+		case frame, ok := <-f.frames:
+			if !ok {
+				f.t.Fatal("the builder's connection closed")
+			}
+			switch message := frame.Message.(type) {
+			case *builderproto.Output:
+				if message.Offset != int64(got[message.Stream].Len()) {
+					f.t.Fatalf("%s output at %d after %d bytes", message.Stream, message.Offset, got[message.Stream].Len())
+				}
+				got[message.Stream].Write(frame.Body)
+			case *builderproto.Started:
+				if message.PID <= 0 || message.PGID != message.PID {
+					f.t.Fatalf("started = %#v", message)
+				}
+			case *builderproto.Exit:
+				return got, message
+			case *builderproto.Failed:
+				f.t.Fatalf("failed: %#v", message)
+			}
+		case <-time.After(30 * time.Second):
+			f.t.Fatal("no exit came")
+		}
+	}
+}
+
+const engineScript = `#!/bin/sh
+printf 'engine stdout: %%s\n' "$*"
+printf 'engine stderr\n' >&2
+cat abcp-ralphex-plan-x/plan.md
+grep -q 'earlier version' %s/home.html && echo 'OWN read-path link'
+grep -q '"OPENAI_API_KEY"' "$CODEX_HOME/auth.json" && echo 'OWN sign-in'
+mkdir -p "$CODEX_HOME/sessions/2026/11/29" && echo '{}' > "$CODEX_HOME/sessions/2026/11/29/rollout.jsonl" && echo 'OWN sessions'
+cat /tmp/abcp-ralphex-config-run-1/config
+touch /tmp/abcp-ralphex-config-run-1/defaults && echo 'OWN settings-folder'
+if touch /tmp/abcp-ralphex-config-run-1/config 2>/dev/null; then echo 'OPEN settings-file-write'; fi
+`
+
+func searchFor(t *testing.T, root string, secret []byte) []string {
+	t.Helper()
+	var found []string
+	filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err == nil && info.Mode().IsRegular() {
+			if data, _ := os.ReadFile(path); bytes.Contains(data, secret) {
+				found = append(found, path)
+			}
+		}
+		return nil
+	})
+	return found
+}
+
+func TestADispatchMakesTheRunsFolderWallsTheEngineAndReleasesIt(t *testing.T) {
+	bwrap := requireBwrap(t)
+	w := newWorld(t, bwrap, "")
+	os.WriteFile(w.ralphex, []byte(fmt.Sprintf(engineScript, w.readPath)), 0o700)
+	log := &syncBuffer{}
+	s := serveBuilder(t, w.config(log), nil)
+	f := s.next(t)
+	if f.hello.Credential != testCredential || f.hello.InstanceID != "i-0123456789abcdef0" || f.hello.Slots != 2 || f.hello.Wall.FileSHA256 != w.wall.SHA256() ||
+		f.hello.Wall.Probe != "passed" || len(f.hello.Sync.Folders) != 1 || f.hello.Sync.Folders[0].Fingerprint != "fp-x" || f.hello.Ralphex[0].SHA256 != fileDigest(t, w.ralphex) {
+		t.Fatalf("hello = %+v", f.hello.Wall)
+	}
+	j := newJob(t, w, "run-1")
+	f.send(j)
+	prepared := expect[*builderproto.Prepared](f)
+	if len(prepared.ArgvPrefix) == 0 || prepared.ArgvPrefix[0] != bwrap || prepared.ArgvPrefix[len(prepared.ArgvPrefix)-1] != "--" ||
+		prepared.Isolation["kind"] != runctl.BuildIsolationKindV1 || prepared.Isolation["wall_file_sha256"] != w.wall.SHA256() {
+		t.Fatalf("prepared = %#v", prepared)
+	}
+	// The folder is the run's, made from the bundle as cloneRepository makes it on df-live-1.
+	repo := filepath.Join(j.spec.RunFolder, "repo")
+	if head := git(t, repo, "rev-parse", "HEAD"); head != j.start {
+		t.Fatalf("HEAD %s, not the start commit", head)
+	}
+	if remotes := git(t, repo, "remote"); remotes != "" {
+		t.Fatalf("remotes: %q", remotes)
+	}
+	if name := git(t, repo, "config", "user.name"); name != "Builder Test" {
+		t.Fatalf("user.name = %q", name)
+	}
+	if hook, err := os.ReadFile(filepath.Join(repo, ".git", "hooks", "reference-transaction")); err != nil || !strings.Contains(string(hook), "'refs/heads/abcp/run-1'") {
+		t.Fatalf("rewrite guard: %v", err)
+	}
+	if mark, _ := os.ReadFile(filepath.Join(repo, ".git", "abcp-brought-back")); strings.TrimSpace(string(mark)) != j.start {
+		t.Fatalf("mark = %q", mark)
+	}
+	if base, _ := os.ReadFile(filepath.Join(repo, ".git", "refs", "heads", "abcp-review-base")); strings.TrimSpace(string(base)) != j.start {
+		t.Fatalf("review base = %q", base)
+	}
+	if copy, _ := os.ReadFile(filepath.Join(repo, "abcp-ralphex-plan-x", "plan.md")); string(copy) != "### Task 1: build it\n" {
+		t.Fatalf("plan copy = %q", copy)
+	}
+	for _, dir := range []string{"home", "tmp", "engine-home"} {
+		if info, err := os.Stat(filepath.Join(j.spec.RunFolder, dir)); err != nil || info.Mode().Perm() != 0o700 {
+			t.Fatalf("%s: %v", dir, err)
+		}
+	}
+	if state := readState(t, w); !state.Registered || state.Dispatches != 1 || state.SessionID != strings.Repeat("5", 32) {
+		t.Fatalf("state = %+v", state)
+	}
+	if err := f.conn.Send(w.start(j.spec, "--plan", "abcp-ralphex-plan-x/plan.md"), nil); err != nil {
+		t.Fatal(err)
+	}
+	got, exit := f.output()
+	if exit.Outcome != "succeeded" || exit.ExitCode != 0 {
+		t.Fatalf("exit = %#v\nstdout:\n%s\nstderr:\n%s", exit, got["stdout"], got["stderr"])
+	}
+	stdout := got["stdout"].String()
+	for _, want := range []string{"engine stdout: --plan abcp-ralphex-plan-x/plan.md", "### Task 1: build it", "OWN read-path link", "OWN sign-in", "OWN sessions", "task_retry_count = 1", "OWN settings-folder"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("the engine did not see %q:\n%s", want, stdout)
+		}
+	}
+	if strings.Contains(stdout, "OPEN") {
+		t.Errorf("the engine wrote what it must not:\n%s", stdout)
+	}
+	if exit.Stdout.Bytes != int64(got["stdout"].Len()) || exit.Stdout.SHA256 != digest(got["stdout"].Bytes()) || got["stderr"].String() != "engine stderr\n" {
+		t.Fatalf("the exit's counts are not the output: %#v", exit)
+	}
+	// The lane's key is only in the runtime folder (tmpfs): never in the builds root or the staging.
+	for _, root := range []string{w.builds, w.state} {
+		if found := searchFor(t, root, []byte(laneKey)); len(found) != 0 {
+			t.Fatalf("the lane's key is written in %v", found)
+		}
+	}
+	if found := searchFor(t, w.runtime, []byte(laneKey)); len(found) != 1 {
+		t.Fatalf("the sign-in made from the key: %v", found)
+	}
+	if strings.Contains(log.String(), laneKey) {
+		t.Fatal("the log holds the lane's key")
+	}
+	_ = f.conn.Send(&builderproto.Release{Ref: j.spec.Ref}, nil)
+	if released := expect[*builderproto.Released](f); !released.Removed {
+		t.Fatal("not removed")
+	}
+	for _, gone := range []string{j.spec.RunFolder, filepath.Join(w.state, "runs", runKey("run-1")), filepath.Join(w.runtime, "runs", runKey("run-1"))} {
+		if _, err := os.Lstat(gone); !os.IsNotExist(err) {
+			t.Errorf("%s is still there", gone)
+		}
+	}
+	if state := readState(t, w); state.Dispatches != 0 {
+		t.Fatalf("state = %+v", state)
+	}
+}
+
+func readState(t *testing.T, w *world) StateV1 {
+	t.Helper()
+	var state StateV1
+	data, err := os.ReadFile(filepath.Join(w.runtime, "state.json"))
+	if err != nil || json.Unmarshal(data, &state) != nil {
+		t.Fatalf("state file: %v %s", err, data)
+	}
+	return state
+}
+
+func TestTheFolderIsMadeFromTheBundleWithoutAWall(t *testing.T) {
+	w := newWorld(t, "", "")
+	j := newJob(t, w, "run-1")
+	bundle := filepath.Join(t.TempDir(), "bundle")
+	os.WriteFile(bundle, j.streams[builderproto.StreamBundle], 0o600)
+	folder := filepath.Join(t.TempDir(), "run-1")
+	staged := Staged{Spec: j.spec, Bundle: bundle, Files: map[string]string{}}
+	for _, file := range j.spec.Files {
+		path := filepath.Join(t.TempDir(), file.ID)
+		os.WriteFile(path, j.streams[builderproto.FileStream(file.ID)], 0o600)
+		staged.Files[file.ID] = path
+	}
+	staged.Spec.RunFolder = folder
+	for index := range staged.Spec.Files {
+		staged.Spec.Files[index].Target = strings.Replace(staged.Spec.Files[index].Target, j.spec.RunFolder, folder, 1)
+	}
+	if err := MakeFolder(context.Background(), folder, staged); err != nil {
+		t.Fatal(err)
+	}
+	if head := git(t, filepath.Join(folder, "repo"), "rev-parse", "HEAD"); head != j.start {
+		t.Fatalf("HEAD %s", head)
+	}
+	if data, _ := os.ReadFile(filepath.Join(folder, "engine-home", "config.toml")); string(data) != "model = \"test\"\n" {
+		t.Fatalf("engine settings = %q", data)
+	}
+	// Another history than the dispatch names is refused, and a folder already there.
+	other := j.spec
+	other.Repository.HistorySHA256 = strings.Repeat("0", 64)
+	staged.Spec = other
+	staged.Spec.RunFolder = filepath.Join(t.TempDir(), "run-1")
+	if err := MakeFolder(context.Background(), staged.Spec.RunFolder, staged); err == nil || !strings.Contains(err.Error(), "another history") {
+		t.Fatalf("another history: %v", err)
+	}
+	if err := MakeFolder(context.Background(), folder, staged); err == nil {
+		t.Fatal("a folder already there was made again")
+	}
+}
+
+func TestADispatchTheBuilderMustNotTakeIsRefused(t *testing.T) {
+	w := newWorld(t, "", "")
+	log := &syncBuffer{}
+	s := serveBuilder(t, w.config(log), nil)
+	f := s.next(t)
+	cases := map[string]func(*builderproto.Dispatch){
+		"a folder not the run's":      func(d *builderproto.Dispatch) { d.RunFolder = filepath.Join(w.builds, "other") },
+		"another wall file":           func(d *builderproto.Dispatch) { d.WallFileSHA256 = strings.Repeat("0", 64) },
+		"a Ralphex it lacks":          func(d *builderproto.Dispatch) { d.Ralphex.Path = "/opt/other-ralphex" },
+		"a Ralphex of another digest": func(d *builderproto.Dispatch) { d.Ralphex.SHA256 = strings.Repeat("0", 64) },
+		"a plan in the builds root":   func(d *builderproto.Dispatch) { d.Files[1].Target = filepath.Join(w.builds, "x", "plan.md") },
+		"a plan over a tool":          func(d *builderproto.Dispatch) { d.Files[1].Target = filepath.Join(w.tools, "bin", "node") },
+		"a plan copy outside":         func(d *builderproto.Dispatch) { d.Files[0].Target = filepath.Join(w.root, "elsewhere", "plan.md") },
+		"settings outside":            func(d *builderproto.Dispatch) { d.Files[2].Target = filepath.Join(d.RunFolder, "home", "config.toml") },
+		"a settings folder off /tmp":  func(d *builderproto.Dispatch) { d.Folders[1].Target = filepath.Join(w.root, "abcp-ralphex-config-x") },
+		"a read path of another app": func(d *builderproto.Dispatch) {
+			d.ReadPaths[0].Target = filepath.Join(w.reads, "4f2a1b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b", "v1")
+		},
+		"a read path under no root": func(d *builderproto.Dispatch) { d.ReadPaths[0].Target = filepath.Join(w.root, testApp) },
+		"a sign-in elsewhere":       func(d *builderproto.Dispatch) { d.SignIn.Target = filepath.Join(d.RunFolder, "home", "auth.json") },
+		"a sign-in with tokens":     func(d *builderproto.Dispatch) { d.SignIn.Kind = "codex_tokens" },
+		"a slot it does not have":   func(d *builderproto.Dispatch) { d.Slot = 2 },
+		"a file of another role":    func(d *builderproto.Dispatch) { d.Files[3].Role = "secret" },
+	}
+	for name, edit := range cases {
+		j := newJob(t, w, "run-1")
+		edit(&j.spec)
+		_ = f.conn.Send(&j.spec, nil)
+		if failed := expect[*builderproto.Failed](f); failed.Stage != "prepare" || failed.Code != "spec" {
+			t.Errorf("%s: %#v", name, failed)
+		}
+	}
+	// A run folder already there (another run's leftover) is refused.
+	j := newJob(t, w, "run-1")
+	os.MkdirAll(j.spec.RunFolder, 0o700)
+	_ = f.conn.Send(&j.spec, nil)
+	if failed := expect[*builderproto.Failed](f); failed.Code != "spec" {
+		t.Errorf("an existing run folder: %#v", failed)
+	}
+	os.RemoveAll(j.spec.RunFolder)
+	// A file whose bytes are not what the dispatch names is refused when it ends.
+	j = newJob(t, w, "run-2")
+	j.streams[builderproto.FileStream("f1")] = []byte("# another plan\n")
+	f.send(j)
+	if failed := expect[*builderproto.Failed](f); failed.Code != "protocol" || !strings.Contains(failed.Words, "file:f1") {
+		t.Errorf("a file of other bytes: %#v", failed)
+	}
+	waitFor(t, func() bool {
+		_, err := os.Lstat(filepath.Join(w.state, "runs", runKey("run-2")))
+		return os.IsNotExist(err)
+	})
+}
+
+func waitFor(t *testing.T, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !condition() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// stubWorkspace makes the run's folder from the bundle where the dispatch says, without a wall.
+type stubWorkspace struct{}
+
+func (stubWorkspace) Folder(spec builderproto.Dispatch) string { return spec.RunFolder }
+
+func (stubWorkspace) Prepare(ctx context.Context, staged Staged) ([]string, map[string]any, error) {
+	if err := MakeFolder(ctx, staged.Spec.RunFolder, staged); err != nil {
+		return nil, nil, err
+	}
+	if _, err := StageMounts(staged); err != nil {
+		return nil, nil, err
+	}
+	return []string{}, map[string]any{"kind": "test"}, nil
+}
+
+func (stubWorkspace) Command(_ builderproto.Dispatch, argv []string, cwd string) ([]string, string) {
+	return argv, cwd
+}
+
+func (stubWorkspace) Remove(spec builderproto.Dispatch) error { return removeTree(spec.RunFolder) }
+
+func TestAStartThatIsNotTheEnginesCommandIsRefused(t *testing.T) {
+	w := newWorld(t, "", "#!/bin/sh\necho engine\n")
+	config := w.config(&syncBuffer{})
+	config.Workspace = stubWorkspace{}
+	s := serveBuilder(t, config, nil)
+	f := s.next(t)
+	cases := map[string]func(*builderproto.Start){
+		"argv[0] not Ralphex": func(s *builderproto.Start) { s.Argv[0] = "/bin/sh" },
+		"another folder":      func(s *builderproto.Start) { s.Cwd = w.root },
+		"a PATH folder it lacks": func(s *builderproto.Start) {
+			s.Env[0] = "PATH=/usr/bin:" + filepath.Join(w.tools, "versions", "node", "v99.0.0", "bin")
+		},
+		"no lane key for a sign-in":  func(s *builderproto.Start) { s.Env[2] = "OTHER=x" },
+		"an output limit past 64 MB": func(s *builderproto.Start) { s.OutputLimitBytes = 1 << 30 },
+	}
+	index := 0
+	for name, edit := range cases {
+		index++
+		j := newJob(t, w, fmt.Sprintf("run-%d", index))
+		j.spec.DispatchID = strings.Repeat(fmt.Sprint(index), 32)
+		f.send(j)
+		expect[*builderproto.Prepared](f)
+		start := w.start(j.spec)
+		edit(start)
+		_ = f.conn.Send(start, nil)
+		if failed := expect[*builderproto.Failed](f); failed.Stage != "start" {
+			t.Errorf("%s: %#v", name, failed)
+		}
+		_ = f.conn.Send(&builderproto.Release{Ref: j.spec.Ref}, nil)
+		expect[*builderproto.Released](f)
+	}
+}
+
+func TestAWallThatDoesNotStartAnswersFailedAtPrepare(t *testing.T) {
+	w := newWorld(t, "", "")
+	s := serveBuilder(t, w.config(&syncBuffer{}), nil)
+	f := s.next(t)
+	j := newJob(t, w, "run-1")
+	f.send(j)
+	failed := expect[*builderproto.Failed](f)
+	if failed.Stage != "prepare" || failed.Code != "prepare" || !strings.Contains(failed.Words, "the build's wall does not start") {
+		t.Fatalf("failed = %#v", failed)
+	}
+	_ = f.conn.Send(&builderproto.Release{Ref: j.spec.Ref}, nil)
+	expect[*builderproto.Released](f)
+	if _, err := os.Lstat(j.spec.RunFolder); !os.IsNotExist(err) {
+		t.Fatal("the run's folder was left")
+	}
+}
+
+func TestACancelEndsTheCommandAndAStaleDispatchIsRemoved(t *testing.T) {
+	w := newWorld(t, "", "#!/bin/sh\necho started\nexec sleep 60\n")
+	config := w.config(&syncBuffer{})
+	config.Workspace = stubWorkspace{}
+	s := serveBuilder(t, config, nil)
+	f := s.next(t)
+	j := newJob(t, w, "run-1")
+	f.send(j)
+	expect[*builderproto.Prepared](f)
+	_ = f.conn.Send(w.start(j.spec), nil)
+	expect[*builderproto.Started](f)
+	_ = f.conn.Send(&builderproto.Cancel{Ref: j.spec.Ref, CommandID: "c1", Reason: "cancelled"}, nil)
+	_, exit := f.output()
+	if exit.Outcome != "canceled" {
+		t.Fatalf("exit = %#v", exit)
+	}
+	// serve says the dispatch is stale: the builder removes it without an answer.
+	_ = f.conn.Send(&builderproto.Stale{Ref: j.spec.Ref}, nil)
+	waitFor(t, func() bool {
+		_, err := os.Lstat(j.spec.RunFolder)
+		return os.IsNotExist(err)
+	})
+	// A frame for a dispatch it no longer has is answered stale.
+	_ = f.conn.Send(&builderproto.Cancel{Ref: j.spec.Ref, CommandID: "c1", Reason: "cancelled"}, nil)
+	if stale := expect[*builderproto.Stale](f); stale.Ref != j.spec.Ref {
+		t.Fatalf("stale = %#v", stale)
+	}
+	// A cancel right behind its start, before the command is under way, still ends it cancelled.
+	for i := 0; i < 5; i++ {
+		next := newJob(t, w, fmt.Sprintf("run-early-%d", i))
+		next.spec.DispatchID = strings.Repeat(fmt.Sprint(i), 32)
+		f.send(next)
+		expect[*builderproto.Prepared](f)
+		_ = f.conn.Send(w.start(next.spec), nil)
+		_ = f.conn.Send(&builderproto.Cancel{Ref: next.spec.Ref, CommandID: "c1", Reason: "cancelled"}, nil)
+		if _, exit := f.output(); exit.Outcome != "canceled" {
+			t.Fatalf("an early cancel: %#v", exit)
+		}
+		_ = f.conn.Send(&builderproto.Release{Ref: next.spec.Ref}, nil)
+		expect[*builderproto.Released](f)
+	}
+}
+
+func TestWithoutAcksTheBuilderRemovesEverythingAndReconnects(t *testing.T) {
+	w := newWorld(t, "", "#!/bin/sh\nexec sleep 60\n")
+	config := w.config(&syncBuffer{})
+	config.Workspace = stubWorkspace{}
+	config.Timing.ControllerGone, config.Timing.Heartbeat = 300*time.Millisecond, 50*time.Millisecond
+	s := serveBuilder(t, config, nil)
+	f := s.next(t)
+	f.silent.Store(true)
+	j := newJob(t, w, "run-1")
+	f.send(j)
+	expect[*builderproto.Prepared](f)
+	_ = f.conn.Send(w.start(j.spec), nil)
+	expect[*builderproto.Started](f)
+	// No ack comes: the controller is gone, the command stops, the folder goes, and the builder connects again.
+	again := s.next(t)
+	again.conn.Close()
+	for _, gone := range []string{j.spec.RunFolder, filepath.Join(w.state, "runs", runKey("run-1"))} {
+		if _, err := os.Lstat(gone); !os.IsNotExist(err) {
+			t.Errorf("%s is still there", gone)
+		}
+	}
+	if !strings.Contains(s.log.String(), "controller gone after") {
+		t.Fatalf("log:\n%s", s.log)
+	}
+}
+
+func TestARestartRemovesWhatItMadeAndRefusesWhatItDidNot(t *testing.T) {
+	w := newWorld(t, "", "")
+	log := &syncBuffer{}
+	os.MkdirAll(filepath.Join(w.builds, ".wall-probe-0011"), 0o700)
+	os.MkdirAll(filepath.Join(w.builds, "run-1", "repo"), 0o700)
+	os.MkdirAll(filepath.Join(w.state, "runs", runKey("run-1")), 0o700)
+	os.WriteFile(filepath.Join(w.state, "runs", runKey("run-1"), "run"), []byte("run-1\n"), 0o600)
+	os.Chmod(w.state, 0o700)
+	os.MkdirAll(filepath.Join(w.runtime, "runs", runKey("run-1")), 0o700)
+	os.Chmod(w.runtime, 0o700)
+	// A canary that exists is reported, so serve refuses it.
+	os.MkdirAll(filepath.Join(w.root, "abcp-config"), 0o700)
+	b, err := Start(context.Background(), w.config(log))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, gone := range []string{filepath.Join(w.builds, ".wall-probe-0011"), filepath.Join(w.builds, "run-1"), filepath.Join(w.state, "runs", runKey("run-1")), filepath.Join(w.runtime, "runs", runKey("run-1"))} {
+		if _, err := os.Lstat(gone); !os.IsNotExist(err) {
+			t.Errorf("%s is still there", gone)
+		}
+	}
+	if b.hello.Wall.CanariesPresent != 1 {
+		t.Fatalf("canaries present = %d", b.hello.Wall.CanariesPresent)
+	}
+	os.MkdirAll(filepath.Join(w.builds, "admission-someone-elses"), 0o700)
+	if _, err := Start(context.Background(), w.config(log)); err == nil || !strings.Contains(err.Error(), "not a builder") {
+		t.Fatalf("an unmarked entry: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(w.builds, "admission-someone-elses")); err != nil {
+		t.Fatal("abcp builder removed what it did not make")
+	}
+}
+
+func TestAStartRefusesRootAndAHomeOfAnotherUser(t *testing.T) {
+	w := newWorld(t, "", "")
+	config := w.config(&syncBuffer{})
+	config.Getuid = func() int { return 0 }
+	if _, err := Start(context.Background(), config); err == nil || !strings.Contains(err.Error(), "root") {
+		t.Fatalf("root: %v", err)
+	}
+	config.Getuid = func() int { return w.uid + 1 }
+	if _, err := Start(context.Background(), config); err == nil || !strings.Contains(err.Error(), "home owner") {
+		t.Fatalf("another user's home: %v", err)
+	}
+	config = w.config(&syncBuffer{})
+	os.Chmod(config.CredentialFile, 0o644)
+	if _, err := Start(context.Background(), config); err == nil || strings.Contains(err.Error(), testCredential) {
+		t.Fatalf("a credential others read: %v", err)
+	}
+}
+
+func TestRefusalsExitWithTheCodeOfWhatFixesThem(t *testing.T) {
+	for code, exit := range map[string]int{builderproto.CodeAbcpMismatch: ExitResync, builderproto.CodeSyncMismatch: ExitResync, builderproto.CodeWallMismatch: ExitResync,
+		builderproto.CodeBwrapMismatch: ExitImage, builderproto.CodeCanaries: ExitImage} {
+		w := newWorld(t, "", "")
+		s := serveBuilder(t, w.config(&syncBuffer{}), func(*builderproto.Hello) builderproto.Message { return &builderproto.Refused{Code: code} })
+		select {
+		case got := <-s.exit:
+			if got != exit {
+				t.Errorf("%s: exit %d, want %d", code, got, exit)
+			}
+		case <-time.After(10 * time.Second):
+			t.Errorf("%s: no exit", code)
+		}
+	}
+	// Any other refusal is retried with backoff until stopped.
+	w := newWorld(t, "", "")
+	tries := make(chan struct{}, 16)
+	s := serveBuilder(t, w.config(&syncBuffer{}), func(*builderproto.Hello) builderproto.Message {
+		tries <- struct{}{}
+		return &builderproto.Refused{Code: builderproto.CodeDuplicate}
+	})
+	for i := 0; i < 3; i++ {
+		select {
+		case <-tries:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the builder did not try again")
+		}
+	}
+	s.cancel()
+	if got := <-s.exit; got != ExitStopped {
+		t.Fatalf("stopped: %d", got)
+	}
+}
+
+func TestANoticeFileBecomesANoticeFrame(t *testing.T) {
+	w := newWorld(t, "", "")
+	s := serveBuilder(t, w.config(&syncBuffer{}), nil)
+	f := s.next(t)
+	writeSmall(t, filepath.Join(w.runtime, "notice.json"), `{"kind":"terminating","action_at":"2026-11-29T10:02:00Z"}`, 0o644)
+	select {
+	case frame := <-f.frames:
+		notice, ok := frame.Message.(*builderproto.Notice)
+		if !ok || notice.Kind != "terminating" || notice.ActionAt != "2026-11-29T10:02:00Z" {
+			t.Fatalf("frame = %#v", frame.Message)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("no notice came")
+	}
+}
+
+// slowWorkspace makes the folder as the wall's workspace does, after a pause: a release can come while it prepares.
+type slowWorkspace struct{ stubWorkspace }
+
+func (slowWorkspace) Prepare(ctx context.Context, staged Staged) ([]string, map[string]any, error) {
+	time.Sleep(300 * time.Millisecond)
+	return stubWorkspace{}.Prepare(ctx, staged)
+}
+
+// Stream B's review, finding 3: a release during prepare left a run folder without its marker, and the builder then
+// would not start.
+func TestAReleaseDuringPrepareLeavesNothingAndTheBuilderStartsAgain(t *testing.T) {
+	w := newWorld(t, "", "#!/bin/sh\nexit 0\n")
+	config := w.config(&syncBuffer{})
+	config.Workspace = slowWorkspace{}
+	s := serveBuilder(t, config, nil)
+	f := s.next(t)
+	j := newJob(t, w, "run-1")
+	f.send(j)
+	_ = f.conn.Send(&builderproto.Release{Ref: j.spec.Ref}, nil)
+	for {
+		frame := <-f.frames
+		if released, ok := frame.Message.(*builderproto.Released); ok {
+			if !released.Removed {
+				t.Fatal("not removed")
+			}
+			break
+		}
+	}
+	time.Sleep(500 * time.Millisecond)
+	if entries, _ := os.ReadDir(w.builds); len(entries) != 0 {
+		t.Fatalf("the builds root holds %v after a release during prepare", entries)
+	}
+	s.cancel()
+	<-time.After(100 * time.Millisecond)
+	if _, err := Start(context.Background(), w.config(&syncBuffer{})); err != nil {
+		t.Fatalf("the builder does not start again: %v", err)
+	}
+}
+
+// Stream B's review, finding 5: the runtime folder, where the lane's sign-in is made, was not checked to be tmpfs.
+func TestTheRuntimeFolderMustBeTmpfs(t *testing.T) {
+	w := newWorld(t, "", "")
+	config := w.config(&syncBuffer{})
+	onDisk := filepath.Join(t.TempDir(), "run")
+	if isTmpfs(t, filepath.Dir(onDisk)) {
+		t.Skip("the test's temporary folder is tmpfs here")
+	}
+	config.RuntimeDir, config.StateFile, config.NoticeFile = onDisk, "", ""
+	if _, err := Start(context.Background(), config); err == nil || !strings.Contains(err.Error(), "tmpfs") {
+		t.Fatalf("a runtime folder on disk: %v", err)
+	}
+}
+
+// stuckWorkspace cannot remove a run's folder (a build left something it may not remove).
+type stuckWorkspace struct{ stubWorkspace }
+
+func (stuckWorkspace) Remove(builderproto.Dispatch) error {
+	return errors.New("the folder cannot be removed")
+}
+
+// Stream B's re-check, item 2: a release of a dispatch the builder dropped answered removed=true even when the run's
+// marked folder was kept.
+func TestAReleaseOfADroppedDispatchSaysWhetherItsFolderIsGone(t *testing.T) {
+	w := newWorld(t, "", "#!/bin/sh\nexit 0\n")
+	config := w.config(&syncBuffer{})
+	config.Workspace = stuckWorkspace{}
+	s := serveBuilder(t, config, nil)
+	f := s.next(t)
+	j := newJob(t, w, "run-1")
+	f.send(j)
+	expect[*builderproto.Prepared](f)
+	// A bad frame: data after its stream ended. The builder drops the dispatch, and cannot remove its folder.
+	_ = f.conn.Send(&builderproto.Data{Ref: j.spec.Ref, Stream: builderproto.StreamBundle, Offset: 0}, []byte("x"))
+	expect[*builderproto.Failed](f)
+	time.Sleep(200 * time.Millisecond)
+	_ = f.conn.Send(&builderproto.Release{Ref: j.spec.Ref}, nil)
+	if released := expect[*builderproto.Released](f); released.Removed {
+		t.Fatal("a release said removed while the run's folder is still there")
+	}
+	// A release of a dispatch the builder never held has nothing left: removed.
+	_ = f.conn.Send(&builderproto.Release{Ref: builderproto.Ref{DispatchID: strings.Repeat("9", 32), Epoch: 1}}, nil)
+	if released := expect[*builderproto.Released](f); !released.Removed {
+		t.Fatal("a release of a dispatch never held said not removed")
+	}
+}

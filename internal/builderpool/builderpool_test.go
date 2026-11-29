@@ -1,0 +1,1165 @@
+package builderpool
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
+)
+
+const testCredential = "pool-credential-0123456789-abcdefghijklmnop"
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func testFacts() builderproto.Facts {
+	return builderproto.Facts{
+		AbcpSHA256: strings.Repeat("a", 64),
+		Wall:       builderproto.WallFacts{FileSHA256: strings.Repeat("b", 64), BwrapSHA256: strings.Repeat("c", 64), BwrapVersion: "bubblewrap 0.9.0", Links: [][2]string{{"usr/bin", "/bin"}}},
+		Ralphex:    []builderproto.Binary{{Path: "/opt/ralphex", SHA256: strings.Repeat("d", 64)}},
+		Tools:      []builderproto.Tool{{Name: "git", Version: "git version 2.43.0"}, {Name: "node", Version: "v22.1.0"}},
+	}
+}
+
+var testSync = builderproto.SyncFacts{WallFileSHA256: strings.Repeat("b", 64),
+	Folders: []builderproto.SyncFolder{{Path: "/home/devagent/autobuild-vendor/node", Role: "library", Fingerprint: "fp-node-1"}},
+	Files:   []builderproto.SyncFile{{Path: "/opt/abcp", Role: "abcp", SHA256: strings.Repeat("a", 64)}, {Path: "/opt/ralphex", Role: "ralphex", SHA256: strings.Repeat("d", 64)}}}
+
+// writeManifest writes the packer's manifest in its own shape, with the fields ABCP does not read.
+func writeManifest(t *testing.T, path string, facts builderproto.SyncFacts) {
+	t.Helper()
+	folders, files := []map[string]any{}, []map[string]any{}
+	for _, folder := range facts.Folders {
+		folders = append(folders, map[string]any{"path": folder.Path, "role": folder.Role, "fingerprint": folder.Fingerprint, "entries": 207000, "size": 3 << 30,
+			"object": "s3://pack/node.tar.zst", "bytes": 1 << 30, "sha256": strings.Repeat("9", 64)})
+	}
+	for _, file := range facts.Files {
+		files = append(files, map[string]any{"path": file.Path, "role": file.Role, "sha256": file.SHA256, "size": 1024, "mode": "0755", "object": "s3://pack/x"})
+	}
+	data, _ := json.Marshal(map[string]any{"schema_version": 1, "packed_at": "2026-11-29T10:00:00Z", "wall_file_sha256": facts.WallFileSHA256, "folders": folders, "files": files})
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type harness struct {
+	t      *testing.T
+	server *Server
+	config Config
+	log    *syncBuffer
+	addr   string
+}
+
+func shortTemp(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "bp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
+func newConfig(t *testing.T, root string) Config {
+	t.Helper()
+	manifest := filepath.Join(root, "sync-manifest.json")
+	writeManifest(t, manifest, testSync)
+	peers, _ := builderproto.AllowedPeers([]string{"127.0.0.0/8"})
+	pool := Pool{File: PoolFileV1{SchemaVersion: 1, Listen: "127.0.0.1:0", AllowedPeers: []string{"127.0.0.0/8"}, MaxBuilders: 3, SlotsPerBuilder: 2,
+		Lanes: []string{"codex-api"}, SyncManifestFile: manifest}, Credentials: [][]byte{[]byte(testCredential)}, KeySHA256: strings.Repeat("f", 64), Peers: peers}
+	return Config{Pool: pool, Root: filepath.Join(root, FolderName), Dispatch: true, Facts: func(context.Context) (builderproto.Facts, error) { return testFacts(), nil },
+		OwnerCheck: func(runID, _ string, pid int) error {
+			if runID == "run-not-owned" || pid != os.Getpid() {
+				return errors.New("not the owner")
+			}
+			return nil
+		},
+		Timing: Timing{Hello: 2 * time.Second, Heartbeat: time.Second, LostAfter: 5 * time.Second, FactsEvery: time.Hour}}
+}
+
+func start(t *testing.T, edit func(*Config)) *harness {
+	t.Helper()
+	root := shortTemp(t)
+	config := newConfig(t, root)
+	if edit != nil {
+		edit(&config)
+	}
+	return startWith(t, config)
+}
+
+func startWith(t *testing.T, config Config) *harness {
+	t.Helper()
+	log := &syncBuffer{}
+	config.Log = log
+	if config.Listener == nil {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		config.Listener = listener
+	}
+	server, err := Start(context.Background(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.Close() })
+	return &harness{t: t, server: server, config: config, log: log, addr: server.Addr().String()}
+}
+
+func goodHello(instance string) *builderproto.Hello {
+	facts := testFacts()
+	facts.Wall.Probe = "passed"
+	return &builderproto.Hello{Protocol: builderproto.Protocol, InstanceID: instance, PrivateIP: "127.0.0.1", Market: "spot", Credential: testCredential,
+		BootID: "0b3c2f1e-0000-4000-8000-000000000001", AbcpSHA256: facts.AbcpSHA256, Slots: 2, Wall: facts.Wall, Ralphex: facts.Ralphex, Tools: facts.Tools, Sync: testSync}
+}
+
+type fakeBuilder struct {
+	conn    *builderproto.Conn
+	welcome *builderproto.Welcome
+	frames  chan builderproto.Frame
+}
+
+// connect sends hello and answers the first frame: welcome or refused.
+func (h *harness) connect(hello builderproto.Message) (*fakeBuilder, builderproto.Message) {
+	h.t.Helper()
+	raw, err := net.Dial("tcp", h.addr)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if hello != nil {
+		header, _ := builderproto.Encode(hello)
+		if err := builderproto.WriteFrame(raw, header, nil); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+	_ = raw.SetReadDeadline(time.Now().Add(10 * time.Second))
+	frame, err := builderproto.ReadFrame(raw)
+	if err != nil {
+		raw.Close()
+		return nil, nil
+	}
+	_ = raw.SetReadDeadline(time.Time{})
+	welcome, ok := frame.Message.(*builderproto.Welcome)
+	if !ok {
+		raw.Close()
+		return nil, frame.Message
+	}
+	b := &fakeBuilder{conn: builderproto.NewConn(raw), welcome: welcome, frames: make(chan builderproto.Frame, 64)}
+	go func() {
+		defer close(b.frames)
+		for {
+			frame, err := b.conn.Receive()
+			if err != nil {
+				return
+			}
+			if _, ack := frame.Message.(*builderproto.HeartbeatAck); ack {
+				continue
+			}
+			b.frames <- frame
+		}
+	}()
+	h.t.Cleanup(func() { b.conn.Close() })
+	return b, welcome
+}
+
+func (b *fakeBuilder) next(t *testing.T) builderproto.Frame {
+	t.Helper()
+	select {
+	case frame, ok := <-b.frames:
+		if !ok {
+			t.Fatal("the builder's connection closed")
+		}
+		return frame
+	case <-time.After(10 * time.Second):
+		t.Fatal("no frame reached the builder")
+	}
+	return builderproto.Frame{}
+}
+
+func (b *fakeBuilder) quiet(t *testing.T) {
+	t.Helper()
+	select {
+	case frame, ok := <-b.frames:
+		if ok {
+			t.Fatalf("a %s frame reached the builder", builderproto.TypeOf(frame.Message))
+		}
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func (h *harness) socket() string { return filepath.Join(h.config.Root, socketName) }
+
+func (h *harness) reserve(runID string) (builderproto.Lease, error) {
+	h.t.Helper()
+	client, err := NewClient(h.socket(), strings.Repeat("1", 64))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	client.ReleaseWait = 2 * time.Second
+	return client.Reserve(context.Background(), builderproto.Reserve{RunID: runID, Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("2", 64)})
+}
+
+func noBuilderReason(err error) string {
+	var none *builderproto.ErrNoBuilder
+	if errors.As(err, &none) {
+		return none.Reason
+	}
+	return fmt.Sprint(err)
+}
+
+func TestTheRightHelloIsWelcomed(t *testing.T) {
+	h := start(t, nil)
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	if b == nil {
+		t.Fatalf("refused:\n%s", h.log)
+	}
+	w := b.welcome
+	if len(w.SessionID) != 32 || w.Generation != h.server.Generation() || w.HeartbeatSeconds != 1 || w.LostAfterSeconds != 5 ||
+		w.MaxHeaderBytes != builderproto.MaxHeaderBytes || w.MaxBodyBytes != builderproto.MaxBodyBytes || w.WindowBytes != builderproto.WindowBytes {
+		t.Fatalf("welcome = %#v", w)
+	}
+	want := fmt.Sprintf("abcp builder registered instance=i-0123456789abcdef0 slots=2 session=%s\n", w.SessionID[:8])
+	if !strings.Contains(h.log.String(), want) {
+		t.Fatalf("log:\n%s", h.log)
+	}
+	if !strings.Contains(h.log.String(), "abcp builder pool ready=true listen=127.0.0.1:") || !strings.Contains(h.log.String(), "dispatch=true") {
+		t.Fatalf("no start line:\n%s", h.log)
+	}
+	if builders := h.server.Builders(); len(builders) != 1 || builders[0].Slots != 2 || builders[0].SessionID != w.SessionID {
+		t.Fatalf("registry = %#v", builders)
+	}
+}
+
+func TestEveryRefusalHasItsCodeAndTheLogNeverTheCredential(t *testing.T) {
+	cases := []struct {
+		code  string
+		hello func(*builderproto.Hello)
+		edit  func(*Config)
+	}{
+		{builderproto.CodeVersion, func(h *builderproto.Hello) { h.Protocol = "abcp-builder/2" }, nil},
+		{builderproto.CodeCredential, func(h *builderproto.Hello) { h.Credential = "another-credential-0123456789-abcdefghijk" }, nil},
+		{builderproto.CodeInstanceID, func(h *builderproto.Hello) { h.InstanceID = "i-012345" }, nil},
+		{builderproto.CodeAddress, func(h *builderproto.Hello) { h.PrivateIP = "10.40.0.9" }, nil},
+		{builderproto.CodeSlots, func(h *builderproto.Hello) { h.Slots = 0 }, nil},
+		{builderproto.CodeSlots, func(h *builderproto.Hello) { h.Slots = 3 }, nil},
+		{builderproto.CodeWallMismatch, func(h *builderproto.Hello) { h.Wall.FileSHA256 = strings.Repeat("0", 64) }, nil},
+		{builderproto.CodeBwrapMismatch, func(h *builderproto.Hello) { h.Wall.BwrapVersion = "bubblewrap 0.8.0" }, nil},
+		{builderproto.CodeBwrapMismatch, func(h *builderproto.Hello) { h.Wall.Links = nil }, nil},
+		{builderproto.CodeAbcpMismatch, func(h *builderproto.Hello) { h.AbcpSHA256 = strings.Repeat("0", 64) }, nil},
+		{builderproto.CodeRalphexMismatch, func(h *builderproto.Hello) { h.Ralphex = nil }, nil},
+		{builderproto.CodeRalphexMismatch, func(h *builderproto.Hello) { h.Ralphex[0].SHA256 = strings.Repeat("0", 64) }, nil},
+		{builderproto.CodeToolsMismatch, func(h *builderproto.Hello) { h.Tools[1].Version = "v20.0.0" }, nil},
+		{builderproto.CodeCanaries, func(h *builderproto.Hello) { h.Wall.CanariesPresent = 1 }, nil},
+		{builderproto.CodeProbe, func(h *builderproto.Hello) { h.Wall.Probe = "failed" }, nil},
+		{builderproto.CodeSyncMismatch, func(h *builderproto.Hello) { h.Sync = builderproto.SyncFacts{} }, nil},
+		{builderproto.CodeSyncMismatch, func(h *builderproto.Hello) {
+			h.Sync.Folders = []builderproto.SyncFolder{{Path: testSync.Folders[0].Path, Fingerprint: "fp-node-0"}}
+		}, nil},
+		{builderproto.CodeSyncMismatch, func(h *builderproto.Hello) {
+			h.Sync.Folders = append(append([]builderproto.SyncFolder{}, h.Sync.Folders...), builderproto.SyncFolder{Path: "/x", Fingerprint: "fp"})
+		}, nil},
+		{builderproto.CodeSyncMismatch, func(h *builderproto.Hello) { h.Sync.Files = h.Sync.Files[:1] }, nil},
+		{builderproto.CodeSyncUnavailable, nil, func(c *Config) { c.Pool.File.SyncManifestFile = "/nonexistent/sync-manifest.json" }},
+		{builderproto.CodeSyncUnavailable, nil, func(c *Config) {
+			other := testSync
+			other.WallFileSHA256 = strings.Repeat("0", 64)
+			writeManifest(t, c.Pool.File.SyncManifestFile, other)
+		}},
+		{builderproto.CodeSyncUnavailable, nil, func(c *Config) {
+			other := testSync
+			other.Files = []builderproto.SyncFile{{Path: "/opt/abcp", Role: "abcp", SHA256: strings.Repeat("0", 64)}, testSync.Files[1]}
+			writeManifest(t, c.Pool.File.SyncManifestFile, other)
+		}},
+		{builderproto.CodeRalphexMismatch, nil, func(c *Config) {
+			other := testSync
+			other.Files = []builderproto.SyncFile{testSync.Files[0], {Path: "/opt/ralphex-v2", Role: "ralphex", SHA256: strings.Repeat("d", 64)}}
+			writeManifest(t, c.Pool.File.SyncManifestFile, other)
+		}},
+	}
+	for _, c := range cases {
+		h := start(t, c.edit)
+		hello := goodHello("i-0123456789abcdef0")
+		if c.hello != nil {
+			c.hello(hello)
+		}
+		b, answer := h.connect(hello)
+		refused, ok := answer.(*builderproto.Refused)
+		if b != nil || !ok || refused.Code != c.code {
+			t.Errorf("%s: answer %#v\n%s", c.code, answer, h.log)
+			continue
+		}
+		if !strings.Contains(h.log.String(), "abcp builder refused peer=127.0.0.1 instance=") || !strings.Contains(h.log.String(), "reason="+c.code) {
+			t.Errorf("%s: log:\n%s", c.code, h.log)
+		}
+		if strings.Contains(h.log.String(), testCredential) || strings.Contains(h.log.String(), "another-credential") || strings.Contains(refused.Detail, "credential-0") {
+			t.Errorf("%s: the log or the detail holds a credential", c.code)
+		}
+	}
+}
+
+func TestAFirstFrameThatIsNotHelloOrNoneInTimeIsRefused(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.Hello = 200 * time.Millisecond })
+	if _, answer := h.connect(&builderproto.Heartbeat{}); answer == nil || answer.(*builderproto.Refused).Code != builderproto.CodeProtocol {
+		t.Fatalf("another frame first: %#v", answer)
+	}
+	if _, answer := h.connect(nil); answer == nil || answer.(*builderproto.Refused).Code != builderproto.CodeProtocol {
+		t.Fatalf("no hello in time: %#v", answer)
+	}
+}
+
+func TestADuplicateInstanceAndAFullPoolAreRefused(t *testing.T) {
+	h := start(t, func(c *Config) { c.Pool.File.MaxBuilders = 1 })
+	if b, _ := h.connect(goodHello("i-0123456789abcdef0")); b == nil {
+		t.Fatal("the first builder was refused")
+	}
+	if _, answer := h.connect(goodHello("i-0123456789abcdef0")); answer.(*builderproto.Refused).Code != builderproto.CodeDuplicate {
+		t.Fatalf("a duplicate: %#v", answer)
+	}
+	if _, answer := h.connect(goodHello("i-0123456789abcdef1")); answer.(*builderproto.Refused).Code != builderproto.CodePoolFull {
+		t.Fatalf("a full pool: %#v", answer)
+	}
+}
+
+func TestABuilderSilentPastItsTimeIsLostAndItsDispatchGetsLost(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = 400 * time.Millisecond })
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	if b == nil {
+		t.Fatal("refused")
+	}
+	lease, err := h.reserve("run-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The builder sends nothing: within its lost-after time it is lost, and so is the dispatch.
+	_, err = lease.Prepare(context.Background(), builderproto.Dispatch{RunID: "run-1"}, nil)
+	if !errors.Is(err, builderproto.ErrBuilderLost) || !strings.Contains(err.Error(), "heartbeat") {
+		t.Fatalf("prepare on a lost builder = %v", err)
+	}
+	waitFor(t, func() bool {
+		return strings.Contains(h.log.String(), "abcp builder lost instance=i-0123456789abcdef0 after=")
+	})
+	if !strings.Contains(h.log.String(), "dispatches=1") {
+		t.Fatalf("log:\n%s", h.log)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(h.config.Root, leasesName)); len(entries) != 0 {
+		t.Fatalf("the lost dispatch's lease is still there: %v", entries)
+	}
+	if len(h.server.Builders()) != 0 {
+		t.Fatal("the lost builder is still registered")
+	}
+}
+
+func TestHeartbeatsKeepABuilderRegistered(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = 300 * time.Millisecond })
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	for i := 0; i < 8; i++ {
+		_ = b.conn.Send(&builderproto.Heartbeat{Seq: uint64(i), Dispatches: []builderproto.DispatchState{}}, nil)
+		time.Sleep(100 * time.Millisecond)
+	}
+	if len(h.server.Builders()) != 1 {
+		t.Fatalf("a builder sending heartbeats was lost:\n%s", h.log)
+	}
+}
+
+func waitFor(t *testing.T, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !condition() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestTheGenerationRisesAtEachStartAndSoDoEpochs(t *testing.T) {
+	root := shortTemp(t)
+	config := newConfig(t, root)
+	first := startWith(t, config)
+	if b, _ := first.connect(goodHello("i-0123456789abcdef0")); b == nil {
+		t.Fatal("refused")
+	}
+	lease, err := first.reserve("run-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The lease file is written before reserved is answered.
+	data, err := os.ReadFile(filepath.Join(config.Root, leasesName, leaseName("run-1")))
+	if err != nil {
+		t.Fatalf("no lease file when reserved came: %v", err)
+	}
+	var record LeaseV1
+	if err := json.Unmarshal(data, &record); err != nil || record.Kind != leaseKind || record.Epoch != lease.Reserved().Epoch || record.State != leaseReserved ||
+		record.InstanceID != "i-0123456789abcdef0" || record.OwnerLeaseID != strings.Repeat("1", 64) {
+		t.Fatalf("lease file = %s", data)
+	}
+	if info, _ := os.Stat(filepath.Join(config.Root, leasesName, leaseName("run-1"))); info.Mode().Perm() != 0o600 {
+		t.Fatalf("lease file mode %v", info.Mode())
+	}
+	firstEpoch, firstGeneration := lease.Reserved().Epoch, first.server.Generation()
+	if firstEpoch>>32 != firstGeneration {
+		t.Fatalf("epoch %d is not of generation %d", firstEpoch, firstGeneration)
+	}
+	first.server.Close()
+	// A serve that stopped without freeing its leases (killed) leaves their files; the next start clears them.
+	if err := writeLease(config.Root, record); err != nil {
+		t.Fatal(err)
+	}
+	config.Listener = nil
+	second := startWith(t, config)
+	if second.server.Generation() != firstGeneration+1 {
+		t.Fatalf("generation %d after %d", second.server.Generation(), firstGeneration)
+	}
+	if !strings.Contains(second.log.String(), "stale_leases=1 kept in builders/leases.previous") {
+		t.Fatalf("the last start's lease was not cleared:\n%s", second.log)
+	}
+	if b, _ := second.connect(goodHello("i-0123456789abcdef0")); b == nil {
+		t.Fatal("refused")
+	}
+	again, err := second.reserve("run-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Reserved().Epoch <= firstEpoch {
+		t.Fatalf("epoch %d after a restart is not above %d", again.Reserved().Epoch, firstEpoch)
+	}
+}
+
+func TestReservationsPackTheBusiestBuilderAndAnswerNoBuilderWhenAllAreBusy(t *testing.T) {
+	h := start(t, nil)
+	if _, err := h.reserve("run-0"); noBuilderReason(err) != ReasonNoneRegistered {
+		t.Fatalf("no builder registered: %v", err)
+	}
+	a, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	b, _ := h.connect(goodHello("i-0123456789abcdef1"))
+	if a == nil || b == nil {
+		t.Fatal("refused")
+	}
+	var instances []string
+	for i := 1; i <= 4; i++ {
+		lease, err := h.reserve(fmt.Sprintf("run-%d", i))
+		if err != nil {
+			t.Fatalf("run-%d: %v", i, err)
+		}
+		instances = append(instances, fmt.Sprintf("%s/%d", lease.Reserved().InstanceID, lease.Reserved().Slot))
+	}
+	want := []string{"i-0123456789abcdef0/0", "i-0123456789abcdef0/1", "i-0123456789abcdef1/0", "i-0123456789abcdef1/1"}
+	if strings.Join(instances, " ") != strings.Join(want, " ") {
+		t.Fatalf("slots %v, want %v", instances, want)
+	}
+	if _, err := h.reserve("run-5"); noBuilderReason(err) != ReasonAllBusy {
+		t.Fatalf("all busy: %v", err)
+	}
+	if !strings.Contains(h.log.String(), "no_builder run=run-5 reason=all_busy free=0") {
+		t.Fatalf("log:\n%s", h.log)
+	}
+}
+
+func TestReservationsTheRunMayNotHaveAreRefused(t *testing.T) {
+	h := start(t, func(c *Config) { c.Pool.File.MaxBuilders = 3 })
+	if b, _ := h.connect(goodHello("i-0123456789abcdef0")); b == nil {
+		t.Fatal("refused")
+	}
+	if _, err := h.reserve("run-not-owned"); noBuilderReason(err) != ReasonNotOwner {
+		t.Fatalf("not the owner: %v", err)
+	}
+	client, _ := NewClient(h.socket(), strings.Repeat("1", 64))
+	if _, err := client.Reserve(context.Background(), builderproto.Reserve{RunID: "run-1", Lane: "claude-bedrock", RepositoryIdentityDigest: strings.Repeat("2", 64)}); noBuilderReason(err) != ReasonLane {
+		t.Fatalf("a lane not pooled: %v", err)
+	}
+	if _, err := h.reserve("run-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.reserve("run-1"); noBuilderReason(err) != ReasonHeld {
+		t.Fatalf("a run holding a lease asks again: %v", err)
+	}
+	off := start(t, func(c *Config) { c.Dispatch = false })
+	if _, err := os.Lstat(off.socket()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("a pool without dispatch opened its socket")
+	}
+	if !strings.Contains(off.log.String(), "dispatch=false") {
+		t.Fatalf("log:\n%s", off.log)
+	}
+}
+
+// TestReserveHelperOfAnotherUser connects to the socket as another user (started by the test below).
+func TestReserveHelperOfAnotherUser(t *testing.T) {
+	socket := os.Getenv("BUILDERPOOL_TEST_SOCKET")
+	if socket == "" {
+		return
+	}
+	conn, err := net.Dial("unix", socket)
+	if err != nil {
+		fmt.Println("REFUSED", err)
+		return
+	}
+	header, _ := builderproto.Encode(&builderproto.Reserve{RunID: "run-1", OwnerLeaseID: strings.Repeat("1", 64), Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("2", 64)})
+	_ = builderproto.WriteFrame(conn, header, nil)
+	frame, err := builderproto.ReadFrame(conn)
+	if err != nil {
+		fmt.Println("CLOSED", err)
+		return
+	}
+	if none, ok := frame.Message.(*builderproto.NoBuilder); ok {
+		fmt.Println("NO_BUILDER", none.Reason)
+		return
+	}
+	fmt.Println("RESERVED")
+}
+
+func TestAnotherUserNeverReservesASlot(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("only root can start a process of another user here")
+	}
+	h := start(t, nil)
+	if b, _ := h.connect(goodHello("i-0123456789abcdef0")); b == nil {
+		t.Fatal("refused")
+	}
+	// Let another user reach the socket itself, so the uid check is what refuses it.
+	for dir := h.config.Root; dir != "/" && dir != os.TempDir(); dir = filepath.Dir(dir) {
+		os.Chmod(dir, 0o755)
+	}
+	os.Chmod(h.socket(), 0o666)
+	binary := filepath.Join(shortTemp(t), "builderpool.test")
+	data, err := os.ReadFile(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(binary, data, 0o755)
+	os.Chmod(filepath.Dir(binary), 0o755)
+	helper := exec.Command(binary, "-test.run=^TestReserveHelperOfAnotherUser$")
+	helper.Dir = "/"
+	helper.Env = append(os.Environ(), "BUILDERPOOL_TEST_SOCKET="+h.socket())
+	helper.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 1000, Gid: 1000}}
+	output, _ := helper.CombinedOutput()
+	if !strings.Contains(string(output), "NO_BUILDER not_owner") {
+		t.Fatalf("another user: %s", output)
+	}
+	if builders := h.server.Builders(); builders[0].Used != 0 {
+		t.Fatal("another user's reservation took a slot")
+	}
+}
+
+func TestReleaseFreesTheSlotAndAClosedRunSocketCancelsAndReleases(t *testing.T) {
+	h := start(t, func(c *Config) { c.Pool.File.MaxBuilders = 1 })
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	// A release before anything reached the builder frees the slot at once.
+	lease, err := h.reserve("run-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lease.Release(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	b.quiet(t)
+	waitFor(t, func() bool { return h.server.Builders()[0].Used == 0 })
+
+	// A dispatched lease's release reaches the builder; its released frees the slot.
+	lease, err = h.reserve("run-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := lease.Reserved().Ref
+	prepared := make(chan error, 1)
+	go func() {
+		_, err := lease.Prepare(context.Background(), builderproto.Dispatch{RunID: "run-1"}, nil)
+		prepared <- err
+	}()
+	dispatch := b.next(t).Message.(*builderproto.Dispatch)
+	if dispatch.Ref != ref || dispatch.RunID != "run-1" || dispatch.Slot != lease.Reserved().Slot {
+		t.Fatalf("dispatch = %#v", dispatch)
+	}
+	_ = b.conn.Send(&builderproto.Prepared{Ref: ref, ArgvPrefix: []string{"/usr/bin/bwrap", "--"}, Isolation: map[string]any{"kind": "bwrap-v1"}}, nil)
+	if err := <-prepared; err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan error, 1)
+	go func() { released <- lease.Release(context.Background()) }()
+	if _, ok := b.next(t).Message.(*builderproto.Release); !ok {
+		t.Fatal("the release did not reach the builder")
+	}
+	_ = b.conn.Send(&builderproto.Released{Ref: ref, Removed: true}, nil)
+	if err := <-released; err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return h.server.Builders()[0].Used == 0 })
+
+	// A run whose socket closes has its command cancelled and its slot released by serve.
+	lease, err = h.reserve("run-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref = lease.Reserved().Ref
+	go lease.Prepare(context.Background(), builderproto.Dispatch{RunID: "run-2"}, nil)
+	b.next(t)
+	lease.(*clientLease).conn.Close()
+	if cancel, ok := b.next(t).Message.(*builderproto.Cancel); !ok || cancel.Ref != ref {
+		t.Fatal("serve did not cancel a gone run's command")
+	}
+	if _, ok := b.next(t).Message.(*builderproto.Release); !ok {
+		t.Fatal("serve did not release a gone run's slot")
+	}
+	if h.server.Builders()[0].Used != 1 {
+		t.Fatal("the slot was freed before the builder released it")
+	}
+	_ = b.conn.Send(&builderproto.Released{Ref: ref, Removed: true}, nil)
+	waitFor(t, func() bool { return h.server.Builders()[0].Used == 0 })
+}
+
+func rawRun(t *testing.T, h *harness, runID string) (*builderproto.Conn, builderproto.Ref) {
+	t.Helper()
+	raw, err := net.Dial("unix", h.socket())
+	if err != nil {
+		t.Fatal(err)
+	}
+	header, _ := builderproto.Encode(&builderproto.Reserve{RunID: runID, OwnerLeaseID: strings.Repeat("1", 64), Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("2", 64)})
+	if err := builderproto.WriteFrame(raw, header, nil); err != nil {
+		t.Fatal(err)
+	}
+	frame, err := builderproto.ReadFrame(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reserved, ok := frame.Message.(*builderproto.Reserved)
+	if !ok {
+		t.Fatalf("answer %#v", frame.Message)
+	}
+	conn := builderproto.NewConn(raw)
+	t.Cleanup(func() { conn.Close() })
+	return conn, reserved.Ref
+}
+
+func TestFramesOfAnotherEpochOrDispatchAreAnsweredStaleAndDropped(t *testing.T) {
+	h := start(t, nil)
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	run, ref := rawRun(t, h, "run-1")
+	other, otherRef := rawRun(t, h, "run-2")
+	_ = other
+	old := builderproto.Ref{DispatchID: ref.DispatchID, Epoch: ref.Epoch - 1}
+	// From the run: an old epoch, then another run's dispatch.
+	for _, bad := range []builderproto.Ref{old, otherRef} {
+		_ = run.Send(&builderproto.Cancel{Ref: bad, CommandID: "c", Reason: "cancelled"}, nil)
+		frame, err := run.Receive()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stale, ok := frame.Message.(*builderproto.Stale); !ok || stale.Ref != bad {
+			t.Fatalf("answer %#v", frame.Message)
+		}
+	}
+	b.quiet(t)
+	// The run's own frame passes.
+	_ = run.Send(&builderproto.Cancel{Ref: ref, CommandID: "c", Reason: "cancelled"}, nil)
+	if cancel, ok := b.next(t).Message.(*builderproto.Cancel); !ok || cancel.Ref != ref {
+		t.Fatal("the run's own frame did not pass")
+	}
+	// From the builder: an old epoch and an unknown dispatch are answered stale and never reach a run.
+	for _, bad := range []builderproto.Ref{old, {DispatchID: strings.Repeat("9", 32), Epoch: ref.Epoch}} {
+		_ = b.conn.Send(&builderproto.Exit{Ref: bad, CommandID: "c", Outcome: "succeeded"}, nil)
+		if stale, ok := b.next(t).Message.(*builderproto.Stale); !ok || stale.Ref != bad {
+			t.Fatal("serve did not answer the builder stale")
+		}
+	}
+	_ = b.conn.Send(&builderproto.Exit{Ref: ref, CommandID: "c", Outcome: "succeeded"}, nil)
+	frame, err := run.Receive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exit, ok := frame.Message.(*builderproto.Exit); !ok || exit.Ref != ref {
+		t.Fatalf("the run got %#v, not its own exit", frame.Message)
+	}
+	// A frame from the builder for a dispatch of another builder is stale too.
+	second, _ := h.connect(goodHello("i-0123456789abcdef1"))
+	_ = second.conn.Send(&builderproto.Exit{Ref: ref, CommandID: "c", Outcome: "succeeded"}, nil)
+	if _, ok := second.next(t).Message.(*builderproto.Stale); !ok {
+		t.Fatal("another builder's frame for this dispatch was not stale")
+	}
+}
+
+func TestTheRunsClientRefusesAFrameOfAnotherDispatch(t *testing.T) {
+	h := start(t, nil)
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	lease, err := h.reserve("run-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := lease.Reserved().Ref
+	prepared := make(chan error, 1)
+	go func() {
+		_, err := lease.Prepare(context.Background(), builderproto.Dispatch{RunID: "run-1"}, nil)
+		prepared <- err
+	}()
+	b.next(t)
+	// serve relays only the lease's own frames; the client checks again, with serve's relay bypassed here.
+	client := lease.(*clientLease)
+	client.ref = builderproto.Ref{DispatchID: ref.DispatchID, Epoch: ref.Epoch + 1}
+	_ = b.conn.Send(&builderproto.Prepared{Ref: ref, ArgvPrefix: []string{"--"}, Isolation: map[string]any{}}, nil)
+	select {
+	case err := <-prepared:
+		t.Fatalf("the client acted on another epoch's prepared: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+func writePoolFile(t *testing.T, edit func(map[string]any)) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	_, key, _ := ed25519.GenerateKey(rand.Reader)
+	der, _ := x509.MarshalPKCS8PrivateKey(key)
+	keyFile := filepath.Join(dir, "server.key")
+	os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600)
+	credential := filepath.Join(dir, "pool.credential")
+	os.WriteFile(credential, []byte(testCredential+"\n"), 0o600)
+	file := map[string]any{"schema_version": 1, "listen": "10.40.0.5:18890", "allowed_peers": []string{"10.40.0.0/24", "10.40.1.0/24"},
+		"tls_key_file": keyFile, "credential_files": []string{credential}, "sync_manifest_file": filepath.Join(dir, "sync-manifest.json"),
+		"max_builders": 20, "slots_per_builder": 2, "lanes": []string{"claude-api", "codex-api"}, "dispatch": false}
+	if edit != nil {
+		edit(file)
+	}
+	data, _ := json.Marshal(file)
+	path := filepath.Join(dir, "builder-pool.json")
+	os.WriteFile(path, data, 0o600)
+	pin, _ := builderproto.KeySHA256(key.Public())
+	return path, pin
+}
+
+func TestThePoolFileLoadsAndRefusesWhatPR2CannotDo(t *testing.T) {
+	path, pin := writePoolFile(t, nil)
+	pool, err := Load(path, []string{"claude-own"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pool.KeySHA256 != pin || len(pool.Credentials) != 1 || string(pool.Credentials[0]) != testCredential || pool.File.Dispatch {
+		t.Fatalf("pool = %+v", pool.File)
+	}
+	if !pool.Peers(net.ParseIP("10.40.1.7")) || pool.Peers(net.ParseIP("10.41.0.7")) {
+		t.Fatal("allowed_peers")
+	}
+	refused := map[string]func(map[string]any){
+		"dispatch true":    func(f map[string]any) { f["dispatch"] = true },
+		"a wildcard":       func(f map[string]any) { f["listen"] = "0.0.0.0:18890" },
+		"a public address": func(f map[string]any) { f["listen"] = "8.8.8.8:18890" },
+		"no port":          func(f map[string]any) { f["listen"] = "10.40.0.5" },
+		"an account lane":  func(f map[string]any) { f["lanes"] = []string{"claude-own"} },
+		"a lane twice":     func(f map[string]any) { f["lanes"] = []string{"codex-api", "codex-api"} },
+		"no lanes":         func(f map[string]any) { f["lanes"] = []string{} },
+		"a bad CIDR":       func(f map[string]any) { f["allowed_peers"] = []string{"10.40.0.1/24"} },
+		"too many slots":   func(f map[string]any) { f["slots_per_builder"] = 9 },
+		"an unknown field": func(f map[string]any) { f["extra"] = 1 },
+		"no key":           func(f map[string]any) { f["tls_key_file"] = "/nonexistent/server.key" },
+		"three credentials": func(f map[string]any) {
+			c := f["credential_files"].([]string)
+			f["credential_files"] = []string{c[0], c[0], c[0]}
+		},
+	}
+	for name, edit := range refused {
+		path, _ := writePoolFile(t, edit)
+		_, err := Load(path, []string{"claude-own"})
+		if err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+		if name == "dispatch true" && !errors.Is(err, ErrDispatchNotYet) {
+			t.Errorf("dispatch true: %v", err)
+		}
+	}
+	os.Chmod(path, 0o644)
+	if _, err := Load(path, nil); err == nil {
+		t.Error("a pool file others can read was accepted")
+	}
+}
+
+func TestServeRefusesItsOwnAddresses(t *testing.T) {
+	addresses, _ := net.InterfaceAddrs()
+	var own net.IP
+	for _, address := range addresses {
+		if ip, _, err := net.ParseCIDR(address.String()); err == nil && !ip.IsLoopback() && ip.To4() != nil {
+			own = ip
+		}
+	}
+	if own == nil {
+		t.Skip("no address but loopback here")
+	}
+	cidr := own.String() + "/32"
+	peers, _ := builderproto.AllowedPeers([]string{cidr})
+	pool := Pool{File: PoolFileV1{Listen: own.String() + ":18890", AllowedPeers: []string{cidr}}, Peers: peers}
+	check, err := pool.PeerCheck()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if check(own) {
+		t.Fatalf("serve accepted its own address %s, which a build on df-live-1 shares", own)
+	}
+	if check(net.ParseIP("127.0.0.1")) {
+		t.Fatal("serve listening on a private address accepted loopback")
+	}
+	loopback, _ := builderproto.AllowedPeers([]string{"127.0.0.0/8"})
+	tests := Pool{File: PoolFileV1{Listen: "127.0.0.1:18890"}, Peers: loopback}
+	if check, _ := tests.PeerCheck(); !check(net.ParseIP("127.0.0.1")) {
+		t.Fatal("a loopback listener (tests) refused loopback")
+	}
+}
+
+func TestServeListensWithTLSOnThePoolFilesAddress(t *testing.T) {
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := free.Addr().String()
+	free.Close()
+	path, pin := writePoolFile(t, func(f map[string]any) {
+		f["listen"], f["allowed_peers"] = address, []string{"127.0.0.0/8"}
+	})
+	pool, err := Load(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeManifest(t, pool.File.SyncManifestFile, testSync)
+	config := newConfig(t, shortTemp(t))
+	config.Pool = pool
+	log := &syncBuffer{}
+	config.Log = log
+	server, err := Start(context.Background(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	tlsConfig, _ := builderproto.ClientTLS([]string{pin})
+	conn, err := builderproto.TLSDialer(server.Addr().String(), tlsConfig).Dial(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	header, _ := builderproto.Encode(goodHello("i-0123456789abcdef0"))
+	builderproto.WriteFrame(conn, header, nil)
+	frame, err := builderproto.ReadFrame(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := frame.Message.(*builderproto.Welcome); !ok {
+		t.Fatalf("answer %#v\n%s", frame.Message, log)
+	}
+	if !strings.Contains(log.String(), "key_sha256="+pin) {
+		t.Fatalf("log:\n%s", log)
+	}
+}
+
+// Stream B's review, finding 2: a stale from a lease's own builder (it no longer holds the dispatch) frees the lease.
+func TestAStaleFromTheLeasesOwnBuilderFreesTheSlot(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = time.Minute })
+	freed := func() bool { builders := h.server.Builders(); return len(builders) == 1 && builders[0].Used == 0 }
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	run, ref := rawRun(t, h, "run-1")
+	_ = run.Send(&builderproto.Release{Ref: ref}, nil)
+	// Nothing reached the builder: serve frees it at once. Dispatch, then release: the builder answers stale.
+	waitFor(t, freed)
+	run, ref = rawRun(t, h, "run-2")
+	_ = run.Send(&builderproto.Dispatch{Ref: ref, RunID: "run-2", Slot: 0}, nil)
+	b.next(t)
+	_ = run.Send(&builderproto.Release{Ref: ref}, nil)
+	b.next(t)
+	_ = b.conn.Send(&builderproto.Stale{Ref: ref}, nil)
+	waitFor(t, freed)
+	if frame, err := run.Receive(); err != nil {
+		t.Fatal(err)
+	} else if _, ok := frame.Message.(*builderproto.Stale); !ok {
+		t.Fatalf("the run got %#v", frame.Message)
+	}
+}
+
+// flakyListener fails its first accepts with a temporary error, as a process out of file descriptors does.
+type flakyListener struct {
+	net.Listener
+	mu    sync.Mutex
+	fails int
+}
+
+func (f *flakyListener) Accept() (net.Conn, error) {
+	f.mu.Lock()
+	if f.fails > 0 {
+		f.fails--
+		f.mu.Unlock()
+		return nil, &net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept4", syscall.EMFILE)}
+	}
+	f.mu.Unlock()
+	return f.Listener.Accept()
+}
+
+// Stream B's review, finding 4: an accept error ended the listener for good, with no log.
+func TestATemporaryAcceptErrorIsRetriedAndLogged(t *testing.T) {
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := start(t, func(c *Config) { c.Listener = &flakyListener{Listener: inner, fails: 3} })
+	if b, _ := h.connect(goodHello("i-0123456789abcdef0")); b == nil {
+		t.Fatalf("no builder registers after the listener's accept failed:\n%s", h.log)
+	}
+	if strings.Count(h.log.String(), "accept retried") != 1 || !strings.Contains(h.log.String(), "too many open files") {
+		t.Fatalf("log:\n%s", h.log)
+	}
+}
+
+// Stream B's review, finding 6: serve's own addresses were read once, at listen; an address the host gains later was
+// accepted as a builder's.
+func TestServeRereadsItsOwnAddresses(t *testing.T) {
+	gained := net.ParseIP("10.40.0.9")
+	addresses := []net.Addr{}
+	var mu sync.Mutex
+	defer func(saved func() ([]net.Addr, error), every time.Duration) {
+		interfaceAddrs, ownAddressesEvery = saved, every
+	}(interfaceAddrs, ownAddressesEvery)
+	interfaceAddrs = func() ([]net.Addr, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]net.Addr{}, addresses...), nil
+	}
+	ownAddressesEvery = 50 * time.Millisecond
+	peers, _ := builderproto.AllowedPeers([]string{"10.40.0.0/24"})
+	pool := Pool{File: PoolFileV1{Listen: "10.40.0.5:18890", AllowedPeers: []string{"10.40.0.0/24"}}, Peers: peers}
+	check, err := pool.PeerCheck()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !check(gained) {
+		t.Fatal("a builder's address was refused")
+	}
+	mu.Lock()
+	addresses = append(addresses, &net.IPNet{IP: gained, Mask: net.CIDRMask(24, 32)})
+	mu.Unlock()
+	time.Sleep(100 * time.Millisecond)
+	if check(gained) {
+		t.Fatal("an address serve gained after it started listening was accepted as a builder's")
+	}
+}
+
+// Stream B's review, finding 7: the relay did not hold a run to its credit, so a run sending past its window filled the
+// builder's queue (32 MiB) and closed the whole builder session, the other slot's run with it.
+func TestARunPastItsCreditLosesItsOwnRelayNotTheBuilders(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = time.Minute })
+	// A builder that registers and then reads nothing more.
+	raw, err := net.Dial("tcp", h.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	header, _ := builderproto.Encode(goodHello("i-0123456789abcdef0"))
+	builderproto.WriteFrame(raw, header, nil)
+	if frame, err := builderproto.ReadFrame(raw); err != nil {
+		t.Fatal(err)
+	} else if _, ok := frame.Message.(*builderproto.Welcome); !ok {
+		t.Fatalf("answer %#v", frame.Message)
+	}
+	flooding, floodRef := rawRun(t, h, "run-flood")
+	other, otherRef := rawRun(t, h, "run-other")
+	_ = other.Send(&builderproto.Dispatch{Ref: otherRef, RunID: "run-other", Slot: 1}, nil)
+	_ = flooding.Send(&builderproto.Dispatch{Ref: floodRef, RunID: "run-flood", Slot: 0}, nil)
+	chunk := make([]byte, builderproto.ChunkBytes)
+	for offset := int64(0); offset < 40<<20; offset += int64(len(chunk)) {
+		if flooding.Send(&builderproto.Data{Ref: floodRef, Stream: builderproto.StreamBundle, Offset: offset}, chunk) != nil {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case <-flooding.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve kept relaying a run past its credit")
+	}
+	time.Sleep(200 * time.Millisecond)
+	if builders := h.server.Builders(); len(builders) != 1 {
+		t.Fatalf("one run past its credit closed the builder's session:\n%s", h.log)
+	}
+	select {
+	case <-other.Done():
+		t.Fatal("the other slot's run lost its relay")
+	default:
+	}
+	if !strings.Contains(h.log.String(), "past its credit") {
+		t.Fatalf("log:\n%s", h.log)
+	}
+}
+
+// Stream B's review, finding 8: a notice's kind was logged as it came, so a builder could put a line of its own in
+// serve's log.
+func TestANoticeCannotWriteALineOfItsOwnInServesLog(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = time.Minute })
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	_ = b.conn.Send(&builderproto.Notice{Kind: "terminating\nabcp builder registered instance=i-0000000000000000f slots=8 session=forged00", ActionAt: "x"}, nil)
+	_ = b.conn.Send(&builderproto.Notice{Kind: "terminating", ActionAt: "2026-11-29T10:02:00Z"}, nil)
+	waitFor(t, func() bool { return strings.Contains(h.log.String(), `kind="terminating"`) })
+	for _, line := range strings.Split(h.log.String(), "\n") {
+		if strings.HasPrefix(line, "abcp builder registered instance=i-0000000000000000f") {
+			t.Fatalf("a builder wrote a line in serve's log:\n%s", h.log)
+		}
+	}
+	if !strings.Contains(h.log.String(), "abcp builder notice instance=i-0123456789abcdef0 refused: an unknown kind") {
+		t.Fatalf("log:\n%s", h.log)
+	}
+}
+
+// Stream B's re-check: with the live manifest (it lists the wall file among its files), a builder whose report matches
+// registers.
+func TestABuilderRegistersAgainstTheLiveManifest(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "builderproto", "testdata", "live-sync-manifest-20261129.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := filepath.Join(t.TempDir(), "manifest.json")
+	os.WriteFile(manifest, data, 0o600)
+	os.Chmod(manifest, 0o644)
+	live, err := builderproto.ReadSyncManifest(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var abcp, ralphex builderproto.SyncFile
+	for _, file := range live.Files {
+		switch file.Role {
+		case "abcp":
+			abcp = file
+		case "ralphex":
+			ralphex = file
+		}
+	}
+	h := start(t, func(c *Config) {
+		c.Pool.File.SyncManifestFile = manifest
+		c.Facts = func(context.Context) (builderproto.Facts, error) {
+			facts := testFacts()
+			facts.AbcpSHA256, facts.Wall.FileSHA256 = abcp.SHA256, live.WallFileSHA256
+			facts.Ralphex = []builderproto.Binary{{Path: ralphex.Target, SHA256: ralphex.SHA256}}
+			return facts, nil
+		}
+	})
+	hello := goodHello("i-0123456789abcdef0")
+	hello.AbcpSHA256, hello.Wall.FileSHA256, hello.Sync = abcp.SHA256, live.WallFileSHA256, live
+	hello.Ralphex = []builderproto.Binary{{Path: ralphex.Target, SHA256: ralphex.SHA256}}
+	if b, answer := h.connect(hello); b == nil {
+		t.Fatalf("a matching builder was refused: %#v\n%s", answer, h.log)
+	}
+	// The same report with the abcp the builder runs at /usr/local/bin/abcp of another digest is refused.
+	other := *hello
+	other.InstanceID, other.AbcpSHA256 = "i-0123456789abcdef1", strings.Repeat("0", 64)
+	if _, answer := h.connect(&other); answer == nil || answer.(*builderproto.Refused).Code != builderproto.CodeAbcpMismatch {
+		t.Fatalf("another abcp: %#v", answer)
+	}
+}
+
+// Stream B's re-check, item 3: the relay's credit was per stream name the run gave, with no check that the dispatch
+// declared it and no total.
+func TestTheRelayHoldsARunToItsDeclaredStreamsAndATotal(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = time.Minute })
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	chunk := make([]byte, 512<<10)
+	// A stream the dispatch does not declare.
+	run, ref := rawRun(t, h, "run-undeclared")
+	_ = run.Send(&builderproto.Dispatch{Ref: ref, RunID: "run-undeclared", Slot: 0, Files: []builderproto.FileSpec{{ID: "f0"}}}, nil)
+	b.next(t)
+	_ = run.Send(&builderproto.Data{Ref: ref, Stream: "file:f9", Offset: 0}, chunk)
+	go func(run *builderproto.Conn) {
+		for {
+			if _, err := run.Receive(); err != nil {
+				return
+			}
+		}
+	}(run)
+	select {
+	case <-run.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve relayed a stream the dispatch does not declare")
+	}
+	b.next(t) // its cancel
+	b.next(t) // its release
+	_ = b.conn.Send(&builderproto.Released{Ref: ref, Removed: true}, nil)
+	waitFor(t, func() bool { return h.server.Builders()[0].Used == 0 })
+	// Many declared streams, each within its window, past the lease's total.
+	var files []builderproto.FileSpec
+	for i := 0; i < 20; i++ {
+		files = append(files, builderproto.FileSpec{ID: fmt.Sprintf("f%d", i)})
+	}
+	run, ref = rawRun(t, h, "run-total")
+	_ = run.Send(&builderproto.Dispatch{Ref: ref, RunID: "run-total", Slot: 0, Files: files}, nil)
+	go func(run *builderproto.Conn) {
+		for {
+			if _, err := run.Receive(); err != nil {
+				return
+			}
+		}
+	}(run)
+	for _, file := range files {
+		if run.Send(&builderproto.Data{Ref: ref, Stream: builderproto.FileStream(file.ID), Offset: 0}, chunk) != nil {
+			break
+		}
+	}
+	select {
+	case <-run.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve relayed past the lease's total")
+	}
+	if len(h.server.Builders()) != 1 || !strings.Contains(h.log.String(), "past what a run may owe") || !strings.Contains(h.log.String(), "undeclared stream") {
+		t.Fatalf("log:\n%s", h.log)
+	}
+}
+
+// Stream B's re-check, item 4: the previous start's lease files were deleted; they are moved aside for PR 4's resume,
+// the last set only.
+func TestThePreviousStartsLeasesAreKeptAside(t *testing.T) {
+	root := shortTemp(t)
+	config := newConfig(t, root)
+	first := startWith(t, config)
+	first.server.Close()
+	lease := LeaseV1{RunID: "run-1", OwnerLeaseID: strings.Repeat("1", 64), InstanceID: "i-0123456789abcdef0", DispatchID: strings.Repeat("d", 32), Epoch: 1<<32 | 1, State: leaseDispatched}
+	if err := writeLease(config.Root, lease); err != nil {
+		t.Fatal(err)
+	}
+	config.Listener = nil
+	second := startWith(t, config)
+	if !strings.Contains(second.log.String(), "stale_leases=1 kept in "+filepath.Join(FolderName, previousLeasesName)) {
+		t.Fatalf("log:\n%s", second.log)
+	}
+	kept, err := os.ReadFile(filepath.Join(config.Root, previousLeasesName, leaseName("run-1")))
+	if err != nil || !strings.Contains(string(kept), `"run_id":"run-1"`) {
+		t.Fatalf("the previous start's lease was not kept aside: %v", err)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(config.Root, leasesName)); len(entries) != 0 {
+		t.Fatalf("this start's leases hold %v", entries)
+	}
+	if info, err := os.Stat(filepath.Join(config.Root, previousLeasesName)); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("leases.previous: %v", err)
+	}
+	second.server.Close()
+	config.Listener = nil
+	startWith(t, config)
+	// Only the last set is kept: the second start left none.
+	if entries, _ := os.ReadDir(filepath.Join(config.Root, previousLeasesName)); len(entries) != 0 {
+		t.Fatalf("leases.previous holds an older start's: %v", entries)
+	}
+}

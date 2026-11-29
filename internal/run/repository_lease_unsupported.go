@@ -24,6 +24,10 @@ func acquireExecutionSlots(context.Context, string, int, bool) (*executionSlots,
 
 func (s *executionSlots) Close() error { return nil }
 
+func tryExecutionSlots(context.Context, string, int) (*executionSlots, error) {
+	return nil, errors.New("run slots are Linux-only")
+}
+
 func lockExecutionPlanHandoff(string) (*os.File, error) {
 	return nil, errors.New("Ralphex execution plan handoff locks are supported only on Linux")
 }

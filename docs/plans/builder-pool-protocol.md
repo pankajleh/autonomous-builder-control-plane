@@ -1,0 +1,961 @@
+# Builds on builder machines: the protocol, `abcp builder`, and the remote command runner (builder pool PR 2 of 5)
+
+Date: 2026-11-29
+
+Exact base: `e18f30d` (PR #215), with `main` at `1059ae3` (#216, `GET /v1/capacity`) merged in before the code.
+
+Status: **agreed by Stream B (2026-11-29); PR 2's code is in this PR (§11), off by default.** Merging and any restart
+need the owner's word. Repo C design note `BUILDER_POOL.md`: §4 is ABCP's side, §5 is AWS's. PR 1 of the five is
+`GET /v1/capacity` (#216, live). Stream B's review and the facts measured on `df-live-1` are folded in below; §10's
+questions are settled.
+
+## 1. Why, and the principle
+
+- The owner, 2026-11-29: builds must scale up and down with the load. Today every build runs on `df-live-1`, at most
+  `--parallel-runs` per repository (`run.go:522-547`, slots in `repository_lease_linux.go:126-185`).
+- **The principle (`BUILDER_POOL.md` §4): only processes move to builders, never the state.**
+  - `abcp run` stays on `df-live-1`. It keeps the run's lifecycle: the ledger, the evidence, the runtime catalog, the
+    owner lease, the action journal and the activity store.
+  - A builder runs only the walled commands, through a second implementation of the runner `abcp run` already uses
+    (`run.CommandRunner`, `run.go:250-261`), with the run's folder made on the builder.
+- **The five PRs:** (1) `GET /v1/capacity`; (2) this plan: the protocol, `abcp builder`, the listener and the remote
+  runner, the engine's command only; (3) the fetch-back by bundle and the mirror; (4) lost builders, Spot's notice,
+  restarts and paused runs; (5) acceptance on builders.
+
+## 2. Where the code and §4 differ, and the fixes
+
+§4 holds, but the code shows six places where it needs a precise fix. Each fix is part of this plan.
+
+1. **The runner is not the whole seam.** Ralphex goes through `r.processes` (`run.go:936`), but `abcp run` also reads
+   and writes the walled run's folder directly around it:
+   - `prepareWalledRun` makes the folder and clones the repository (`walled.go:171-273`);
+   - `executionPlanFor` writes the plan copy into it (`walled.go:298-346`);
+   - `prepareEngine` writes the engine's settings and binds its sign-in and session folder (`walled.go:371-444`);
+   - `guardRewrites`, `markBroughtBack` and `pointRunBranch` write its hook, its mark and the review base
+     (`walled.go:72-97`, `reviewbase_linux.go:82-123`);
+   - `Wall.Args` checks that every source is a real path on this machine (`wall.go:358-410`);
+   - `Wall.Check` starts a wall here (`wall.go:451-463`);
+   - `bringBack` runs `git fetch` from the folder's `.git` (`walled.go:637-685`).
+
+   **Fix:** the remote runner takes a description of the prepared folder (a dispatch spec, §4.2), and `abcp builder`
+   makes the same folder from it on the builder, then builds and checks the wall itself.
+2. **Acceptance shares the runner with Ralphex** (`acceptance.New(r.processes, …)`, `run.go:1117`). A remote
+   `processes` would send acceptance too. **Fix:** a second runner, only for the engine's command
+   (`Runner.SetBuilderDispatch`). `r.processes` stays local. PR 5 moves acceptance on purpose.
+3. **The slot is taken in `abcp run`, not in serve's admission.** Serve launches `abcp run` at once
+   (`controller_linux.go:606-633`). The run then waits for its slot itself (`run.go:534`). **Fix:** the local-or-builder
+   choice is made in `abcp run`. It asks serve for a builder lease over a local socket (§6). Serve keeps the builder
+   registry and the leases.
+4. **The activity collector needs more than the progress files.** Its Git reads find the worktree that holds the run's
+   branch inside the run's repository (`resolveWorktree`, `binding.go:413-467`). A checkpoint needs that worktree clean
+   at its HEAD (`checkpoint`, `checkpointClean`, `binding.go:368-521`). A mirror of `.ralphex/progress` alone would leave
+   a remote run's activity at "worktree missing", with no checkpoints and so no previews during the build. **Fix
+   (PR 3):** see §5.3.
+5. **The same wall file bytes do not make the same wall.** `LoadBuildWall` also records the host's `/bin` and `/lib*`
+   links (`wall.go:147-163`) and bubblewrap's digest and version (`wall.go:137-146`). All three go into every wall's
+   arguments and evidence. **Fix:** registration carries the links and bubblewrap's digest and version, and serve
+   compares them (§3.4).
+6. **The repository's template wall file differs from live; the builder image follows live.**
+   - The live `abcp-config/build-wall.json` lists `~/autobuild-vendor/templates-mirror.git` among the **canaries**, not
+     the libraries. `templates`, `library` and `brands` are **shared read roots**. The libraries are only the kits:
+     `~/autobuild-vendor/{forms,eol,node,expo,pwa,electron,extension,shopify,woo,woo-plugin,wp-site}`.
+   - `checkWallFile` requires every library path to exist (`wall.go:205-214`) and refuses a canary inside a bound path
+     (`wall.go:239-247`). A builder has no `templates-mirror.git`, so it loads the live file as it is: the mirror is a
+     canary there, and must be absent, as it is.
+   - The template copy reads the mirror outside the wall, in `abcp run` (`templatecopy.go`), so no build reads it.
+   - **Fix (done in PR 2):** the repository's template `deploy/build-wall/build-wall.json` now has the live layout, and
+     `TestTheTemplateWallFileHasTheLiveLayout` holds it there. The builder image carries the live file's bytes.
+
+Three details that are not contradictions but change how the pieces fit:
+- The API-key lanes are env files only (`abcp-config/lanes/codex-api.env`: `CODEX_HOME`, `OPENAI_API_KEY`;
+  `claude-api.env`: `CLAUDE_CONFIG_DIR`, `ANTHROPIC_API_KEY`, model names; `change-api.env`). They reach the engine
+  through the environment (`lane.Environment`, `run.go:846-849`), so the key travels in the `start` frame's environment.
+  - `prepareEngine` binds `<CODEX_HOME>/auth.json` read-write whenever that file is there (`walled.go:400-403`), so the
+    bind does apply to an API-key Codex lane whose home holds one. Live's `~/.codex/lanes/codex-api/auth.json` holds only
+    `OPENAI_API_KEY` and `auth_mode`, no tokens.
+  - **So the builder makes that file from the key alone** (§4.2): the dispatch names it (`sign_in`, with its
+    `auth_mode`), and the builder writes `{"OPENAI_API_KEY": <the start frame's key>, "auth_mode": …}` in its tmpfs at
+    `start`. No file's bytes and no secret travel; the key is in memory only, as the environment is.
+  - The claude-api lane's home holds no sign-in. A Codex `auth.json` with tokens, or another key than the lane's, or any
+    Claude `.credentials.json`, makes the run not dispatchable.
+- The wall also binds the plan and the context capsule at their own paths, in the profile's input folder inside the
+  product repository, and Ralphex's settings folder from `abcp run`'s `/tmp` (`walled.go:564-593`, `run.go:721`).
+  These travel too.
+- Forget reads the engine session folder from the start evidence (`isolation.sessions`, `eviction/forget.go:701-718`).
+  A remote run's start evidence keeps the session path on `df-live-1`, where PR 3 mirrors the log.
+
+## 3. The protocol
+
+### 3.1 Two legs
+
+```text
+abcp builder (builder, uid 1000) --TLS 1.3, port 18890, out only--> abcp serve (df-live-1) <--Unix socket-- abcp run
+```
+
+- **Builder to serve:** one TLS connection per builder, opened by the builder to `df-live-1`'s private address. A
+  builder has no inbound port.
+- **`abcp run` to serve:** a Unix socket, `<service root>/builders/dispatch.sock` (0600, in a 0700 folder). It carries
+  the same frames. Serve relays a dispatch's frames between the run and its builder and checks each one's epoch.
+- **Decision: serve relays; `abcp run` never opens a network port.** Builders reach one address and port, and serve
+  already owns the registry. The other ways are worse: each `abcp run` listening needs a port per run, and passing the
+  builder's connection to the run's process needs descriptor passing between processes.
+- **The cost:** a remote run also depends on serve. If serve stops or crashes, its builders' connections go. A local
+  build would keep running, since `abcp run` is a plain child of serve (`controller_linux.go:1583-1590`). PR 4 handles
+  this like a lost builder (§7).
+
+### 3.2 Transport and framing
+
+**Decision: one TLS 1.3 connection per builder, carrying length-prefixed frames.** Each frame has a strict-JSON header
+and an optional binary body:
+
+```text
+uint32 header length | header (JSON, at most 64 KiB) | uint32 body length | body (bytes, at most 1 MiB)
+```
+
+Every header has `type`. Each dispatch frame also has `dispatch_id` and `epoch`. Headers are decoded with
+`strictjson`: unknown fields, duplicate fields and unknown types are refused, and the connection is closed. Streams
+(output now; bundles, files and progress later) are cut into chunks of at most 256 KiB and interleaved. Each stream has
+a credit window of 1 MiB: the receiver sends `credit` as it consumes, so one slow stream never blocks a heartbeat or
+another run's output.
+
+Why this, from what the codebase uses:
+- **ABCP's own local protocols are framed JSON over one connection.** The change jobs' broker uses JSON lines over a
+  Unix socket (`stackjob/changetool.go:99-140`). The stack tool uses JSON over stdio. The same codec serves both legs
+  here, so serve's relay forwards frames.
+- **Only the standard library:** `crypto/tls`, `encoding/binary`, `strictjson`. `go.mod` has two direct dependencies
+  (pgx, x/crypto). This adds none.
+- **Binary bodies stay binary.** Output, bundles and progress bytes are not base64 in JSON (a third larger).
+- **Serve must start work on the builder.** HTTP/2 is client-initiated, so it would need a long-poll stream with frames
+  inside it anyway. Go 1.23's standard library has no HTTP/2 without TLS for the local leg.
+- **The service API does not fit.** It is loopback-only (`server.go:306-339`), with 10 s read and 30 s write timeouts
+  (`server.go:36-37`). That suits requests, not hour-long streams.
+- **Rejected:** gRPC (a large new dependency), WebSocket (not in the standard library), SSH (`remotetarget` uses it for
+  customers' hosts; it brings keys per host and a shell surface ABCP does not need).
+
+### 3.3 TLS and authentication
+
+- **Serve's key.** The pool file (§8) names an Ed25519 private key (PKCS#8, a protected 0600 file). Stream B makes it
+  once and keeps it in `abcp-config`. At each start, serve makes a self-signed certificate for it in memory. It logs
+  `key_sha256=<SHA-256 of the key's SubjectPublicKeyInfo>`.
+- **The builder pins that key.** `abcp builder --server-key-sha256 <hex>`, repeatable (two for a rotation), set in the
+  launch template; it is not a secret. The builder checks the pin in `VerifyConnection` and ignores the certificate's
+  names and dates.
+  - **Decision: a pinned key, not a CA.** One server and a pool of short-lived clients need no CA. A pin is checked
+    exactly. A key kept across restarts keeps the pin.
+- **TLS 1.3 only**, with ALPN `abcp-builder/1`. Anything else fails the handshake.
+- **The builder authenticates in its first frame**, `hello`, with:
+  - **the pool credential.** It lives in a Secrets Manager secret; the builder role may `GetSecretValue` on that one ARN
+    (Stream B). The instance metadata service is closed to uid 1000 on `df-live-1` since 2026-11-29 (Stream B's
+    `df-imds-root-only.service`), and builders get the same rule, so **`abcp builder` cannot read the credential through
+    IMDS itself: root reads it once at boot and hands it over as a 0400 file** of the builder's user,
+    `/run/abcp-builder/pool.credential` (tmpfs). Serve's copy is a file in `abcp-config` (0600, devagent), read like the
+    bearer token (`ReadProtectedToken`, 32 to 512 bytes, `config.go:103-120`); the pool file may name two, for a
+    rotation. Serve compares in constant time. **Both sides read files; neither calls AWS;**
+  - **its EC2 instance ID**, which the boot script (root) reads from the instance metadata into
+    `/run/abcp-builder/instance.json` with the private address and the market (Spot or on-demand).
+  - **Decision: `abcp builder` never reads the instance metadata itself.** Everything it needs is in `/run/abcp-builder`
+    (instance, credential, Spot's or the termination hook's notice).
+- **Checked before TLS:** the peer address must be in the pool file's `allowed_peers`, the builders' public subnets
+  `10.40.0.0/24` and `10.40.1.0/24`, and **must not be one of serve's own addresses**: `df-live-1` is in `10.40.0.0/24`,
+  and a connection from `df-live-1` to its own private address skips the security group, so a build on `df-live-1`
+  (which shares its network) could otherwise reach the listener. Loopback is refused too, unless the listener itself
+  is on loopback (tests). Otherwise the connection is closed. The pool credential stays the main lock: `abcp-config` is a
+  canary to builds.
+- **Not in PR 2: the signed instance identity document.** Checking AWS's signature would prove the instance ID, the
+  account and the address. It comes in PR 4, as Stream B agreed (§10, question 3).
+
+What is refused, with the code the builder is told (`refused`, then the connection closes):
+
+| Refused | Code |
+|---|---|
+| a peer outside `allowed_peers`; TLS below 1.3; another ALPN | none (closed) |
+| no `hello` within 10 s, or another frame first | `protocol` |
+| another `protocol` value | `version` |
+| a credential that is not the pool's (the log says `reason=credential`, never the value) | `credential` |
+| an instance ID that is not `i-` and 8 or 17 hex digits | `instance_id` |
+| a `private_ip` other than the TCP peer's address | `address` |
+| an instance already connected, until that session is lost (30 s) | `duplicate` |
+| more than `max_builders` connected | `pool_full` |
+| `slots` outside 1 to 8 | `slots` |
+| a wall file of other bytes | `wall_mismatch` |
+| bubblewrap of another digest or version, or other system links | `bwrap_mismatch` |
+| another `abcp` binary (by SHA-256) | `abcp_mismatch` |
+| a missing Ralphex binary that a pooled profile names, or one with another digest | `ralphex_mismatch` |
+| a tool of another version | `tools_mismatch` |
+| any of the wall file's canaries existing on the builder | `canaries_present` |
+| a probe that did not pass | `probe` |
+| a folder's fingerprint or a packed file's digest other than the packer's manifest names (§3.4) | `sync_mismatch` |
+| serve's packer manifest missing or unreadable, or packed with another wall file or another `abcp` than serve runs | `sync_manifest_unavailable` |
+
+`detail` names what differed (a digest, a tool, a path), never a credential. **Exit codes of `abcp builder`:**
+- **3: refused for what a re-sync from `df-live-1` fixes:** `abcp_mismatch` above all (every ABCP deploy changes
+  `abcp`'s SHA-256, and the packer packs serve's running binary), and `wall_mismatch`, `ralphex_mismatch`,
+  `tools_mismatch`, `sync_mismatch`. Stream B's unit re-syncs and restarts it on exactly this code.
+- **4: refused for what only a new image fixes:** `bwrap_mismatch` (bubblewrap is held at `0.9.0-1ubuntu0.3` on both
+  sides), `canaries_present`.
+- 0 stopped by a signal, 1 refused at start (§3.4), 2 usage.
+- Every other refusal (`sync_manifest_unavailable` among them: the packer has not run since serve's restart) is retried
+  with backoff (1 s, doubling to 30 s, with jitter).
+
+### 3.4 Registration
+
+Before it connects, `abcp builder`:
+1. refuses to run as root, and runs as the wall file's home owner (uid 1000);
+2. loads its wall file with `LoadBuildWall`, from `/var/lib/abcp-builder/build-wall.json`;
+   - not `$R/abcp-config`, which must not exist on a builder;
+   - the file must have the same bytes as `df-live-1`'s;
+3. **refuses to start where a builds root holds anything it did not make.** Each folder it makes carries a marker. At
+   start, it removes only marked folders, their staging and a probe's leftovers (`.wall-probe-*`). Any other entry
+   stops it: "not a builder". So `abcp builder` started on `df-live-1` by mistake removes nothing;
+4. counts the wall file's canaries that exist here (on a builder, none should);
+5. runs `Wall.Probe` with its own extra canaries: `/run/abcp-builder`, `/var/lib/abcp-builder` and the credential file;
+6. reads its tools' versions (below), with 30 s for all of them.
+
+`hello` then says:
+
+| Field | What |
+|---|---|
+| `protocol` | `abcp-builder/1` |
+| `instance_id`, `private_ip`, `market` | from `/run/abcp-builder/instance.json` |
+| `credential` | the pool credential |
+| `boot_id` | `/proc/sys/kernel/random/boot_id`, so serve can tell a reboot from a reconnect |
+| `abcp_sha256` | its own binary's SHA-256 |
+| `slots` | 2 on `m7i.xlarge` (`--slots`) |
+| `wall` | `file_sha256`, `bwrap_sha256`, `bwrap_version`, `links` (`[[target, link]]`), `probe` (`passed`), `canaries_present` (a count) |
+| `ralphex` | `[{path, sha256}]` for each `--ralphex <path>`, hashed on the builder. Live has one shared binary, `/home/devagent/ralphex-behavior-lab/tools/ralphex/.bin/ralphex-v1.7.0-abcp2`: every live manifest template's `ralphex.binary_path`, packed at that same path. The activity sidecar's `ralphex --serve` stays on `df-live-1`. |
+| `tools` | `[{name, version}]`: every Node folder under `~/.nvm/versions/node`, `claude --version`, `codex --version`, `git --version`, pnpm's store version, the Playwright browser folder names |
+| `sync` | the manifest the builder's boot sync extracted by: its `wall_file_sha256`, each folder's `{path, role, fingerprint}`, each packed file's `{path, role, sha256}` (Ralphex, `abcp`) |
+
+**Freshness (Stream B's review): serve does not re-hash about 6 GB.** A root packer on `df-live-1` (Stream B's) writes
+one zstd tar per synced folder to S3 and a manifest, `/var/lib/df-builder-sync/manifest.json` (0644, root's):
+`{schema_version: 1, packed_at, wall_file_sha256, folders: [{path, role: tools|library|shared_root, fingerprint,
+entries, size, object, bytes, sha256}], files: [{path, role: ralphex|abcp|wall, target, sha256, size, mode, object}]}`
+(`path` on `df-live-1`, `target` on a builder; the wall file's `sha256` must be the manifest's own `wall_file_sha256`).
+A copy of the live one is `internal/builderproto/testdata/live-sync-manifest-20261129.json`. The pool
+file names it (`sync_manifest_file`, that path by default). At each registration serve reads it afresh and:
+- refuses every builder as `sync_manifest_unavailable` while it is missing or unreadable, or names another
+  `wall_file_sha256` than serve's loaded wall file, or another `abcp` than serve's running binary (the packer has not run
+  since serve's restart);
+- compares the builder's `sync` with it exactly: the wall file, every folder's fingerprint, every file's digest
+  (`sync_mismatch`);
+- requires the builder's own Ralphex digests to include every `files[role=ralphex]` and every pooled profile's Ralphex
+  with the digest its manifest names (`ralphex_mismatch`).
+
+Serve computes its own `abcp` digest, wall facts and tools' versions when the listener starts and again every 10
+minutes, and compares them field by field. The manifest's fields ABCP does not read are ignored (it is the packer's
+format).
+
+Two files for root's helper on the builder (Stream B's review):
+- **`/run/abcp-builder/state.json`** (`--state-file`): written whole on every change (temp, then rename),
+  `{session_id, registered, dispatches, draining, updated_at}`. Root's helper sets the Auto Scaling group's scale-in
+  protection while `dispatches > 0`.
+- **`/run/abcp-builder/notice.json`** (`--notice-file`): the termination lifecycle hook makes the helper write
+  `{kind: terminating, action_at}` (Spot's notice and a rebalance likewise). `abcp builder` sends it as a `notice` frame
+  once per change. Serve logs it in PR 2; PR 4 acts on it.
+
+`welcome` answers `session_id` (128 random bits, hex), `generation` (§6.2), `heartbeat_seconds` 10,
+`lost_after_seconds` 30, `max_header_bytes`, `max_body_bytes` and `window_bytes`.
+
+Log lines (never a credential or an environment value):
+- `abcp builder registered instance=i-… slots=2 session=<8 hex>`;
+- `abcp builder refused peer=10.0.3.7 instance=i-… reason=wall_mismatch detail=…`;
+- `abcp builder lost instance=i-… after=30s dispatches=1`.
+
+### 3.5 Heartbeats
+
+- The builder sends `heartbeat` every 10 s. Serve answers `heartbeat_ack`.
+- **Serve declares a builder lost** after 30 s without a frame from it, or when its connection closes. Each of its
+  dispatches then gets `lost`. PR 2 fails the run as `builder_lost`; PR 4 dispatches it again.
+- **The builder declares its controller gone** after 60 s without an ack. It cancels every command, removes every run
+  folder, and reconnects (§4 of the design note: "stops its command after 60 s and deletes the run folder").
+- Only monotonic timers on each side. No clock is compared across machines.
+
+### 3.6 A dispatch
+
+1. **Reserve** (run to serve): `abcp run` asks for a builder slot (§6). Serve checks the caller, picks a builder and
+   writes the lease with a new epoch, then answers `reserved`. Otherwise it answers `no_builder` at once.
+2. **Dispatch** (run to builder, relayed): the spec of the run's folder (§4.2), then its data streams: the base bundle,
+   the files and the read paths. Each stream ends with `end`, which carries its byte count and SHA-256.
+3. **Prepared** (builder to run): the builder has made the folder, built the wall from its own file and started it once
+   (`Wall.Check`). It answers its wall's arguments up to `--` and its wall's evidence (`Wall.Evidence`). On a failure it
+   answers `failed` with `stage: prepare`.
+4. **Start** (run to builder): the engine's argv after the wall, its working folder, its exact environment (with the
+   lane's key), its timeout, wait delay and output limit. The builder answers `started`.
+5. **Output** (builder to run): stdout and stderr chunks as the process writes them, up to the output limit.
+6. **Exit** (builder to run): the process's outcome, classified by the same supervisor as on `df-live-1` (§4.3).
+7. **Cancel** (run to builder), at any time: the builder cancels the command. The supervisor kills its process group
+   (`process_linux.go:21-30`), as a local cancel does. The builder then answers `exit` with `canceled`.
+8. **Release** (run to builder): the builder kills anything left, removes the run folder, its staging and its sign-in,
+   and answers `released`. Serve then removes the lease.
+
+**Epochs fence a late builder.** Serve forwards a dispatch frame only when its `dispatch_id` and `epoch` are the run's
+current lease, sent by or to that lease's builder. Anything else is answered `stale` and dropped. A builder told
+`stale` kills that command and removes its folder. `abcp run` checks the epoch again on every frame it acts on. PR 3
+adds a third check: before it applies a bundle under the setup lease. A builder that comes back after its dispatch went
+elsewhere can change nothing.
+
+### 3.7 The messages
+
+**Connection** (builder and serve):
+
+| Message | From | Fields |
+|---|---|---|
+| `hello` | builder | §3.4 |
+| `welcome` | serve | `session_id`, `generation`, `heartbeat_seconds`, `lost_after_seconds`, `max_header_bytes`, `max_body_bytes`, `window_bytes` |
+| `refused` | serve | `code`, `detail` |
+| `heartbeat` | builder | `seq`, `free_slots`, `dispatches` (`[{dispatch_id, epoch, state}]`), `load1`, `mem_available_bytes`, `builds_free_bytes`, `draining` |
+| `heartbeat_ack` | serve | `seq` |
+| `drain` | serve | `reason`: take no new dispatch; finish or release the current ones |
+| `notice` | builder | `kind` (`spot_interruption`, `rebalance`, `terminating`), `action_at`. Defined now; behaviour in PR 4 |
+| `bye` | either | `reason` |
+
+**Reservation** (`abcp run` and serve, on the local socket):
+
+| Message | From | Fields |
+|---|---|---|
+| `reserve` | run | `run_id`, `owner_lease_id`, `lane`, `repository_identity_digest` |
+| `reserved` | serve | `dispatch_id`, `epoch`, `instance_id`, `slot`, `abcp_sha256`, `wall` (the builder's registered wall facts) |
+| `no_builder` | serve | `reason` (`off`, `lane`, `none_registered`, `all_busy`, `not_owner`, `held`: the run holds a lease already), `free` |
+
+**Dispatch** (relayed; every frame also has `dispatch_id` and `epoch`):
+
+| Message | From | Fields |
+|---|---|---|
+| `dispatch` | run | `run_id`, `slot`, `run_folder`, `repository` (`branch`: the bundle's, `run_branch`: the run's own, which the rewrite guard names, `start_sha`, `history_sha256`, `user_name`, `user_email`), `review_base` (`branch`, `at`), `files` (`[{id, role, target, size, sha256}]`, roles `plan_copy`, `engine_settings`, `plan`, `capsule`, `ralphex_config`), `folders` (`[{role, target}]`, roles `sessions`, `ralphex_config`: writable, made empty), `read_paths` (`[{id, target, app}]`, each a tar stream), `sign_in` (`{kind: codex_api_key, target, auth_mode}`, made from the key alone), `ralphex` (`path`, `sha256`), `wall_file_sha256` |
+| `data` | the stream's sender | `stream` (`bundle`, `file:<id>`, `read:<id>`), `offset`; body: the bytes |
+| `end` | the stream's sender | `stream`, `bytes`, `sha256` |
+| `credit` | the stream's receiver | `stream`, `bytes` |
+| `prepared` | builder | `argv_prefix` (its wall's arguments up to `--`), `isolation` (its `Wall.Evidence`) |
+| `start` | run | `command_id`, `argv`, `cwd`, `env` (kept in memory only, never logged or written), `timeout_ms`, `wait_delay_ms`, `output_limit_bytes` |
+| `started` | builder | `command_id`, `pid`, `pgid`, `started_at` |
+| `output` | builder | `command_id`, `stream` (`stdout`, `stderr`), `offset`; body: the bytes |
+| `exit` | builder | `command_id`, `outcome`, `exit_code`, `signal`, `started_at`, `ended_at`, `stdout` and `stderr` (each `bytes`, `sha256`, `truncated`) |
+| `cancel` | run | `command_id`, `reason` (`cancelled`, `interrupted`, `deadline`) |
+| `failed` | builder | `stage` (`prepare`, `start`, `run`), `code`, `words` (at most 1 KiB, never a value) |
+| `release` | run | none |
+| `released` | builder | `removed` (true when the folder, staging and sign-in are gone) |
+| `lost` | serve | `reason` (`heartbeat`, `connection`, `notice`) |
+| `stale` | serve or run | `dispatch_id`, `epoch` it refused |
+
+Times in frames (`started_at`, `ended_at`) are RFC 3339 strings, each side's own; no clock is compared across
+machines, so the dispatch carries no deadline (the `start` frame's `timeout_ms` is the bound, and `abcp run` keeps its
+own, §4.4).
+
+**PR 3 adds:** `fetch` (builder: `head`, `previous`, `worktree` `{clean}`, then a `fetch-bundle` stream), `fetched`
+(run: the `head` it applied), `move_ref` (run: `branch`, `sha`, for the review base), `progress` (builder: a file name
+and an append, as a stream), and `sessions` (builder: the engine's session log appends). **PR 4 adds** the `notice`
+behaviour and a `resume` of a dispatch after a reconnect.
+
+### 3.8 Limits
+
+- Header 64 KiB, body 1 MiB, chunk 256 KiB, window 1 MiB per stream.
+- At most `max_builders` + 4 connections before hello at once, each holding its slot from its handshake (10 s) until its
+  hello is answered (10 s); at most 2 connections per peer address, counted before TLS (Stream B's code review).
+- A connection's first frame (hello; `reserve` on the socket) has a header of at most 16 KiB and no body, both refused
+  from their lengths before anything is allocated. A live builder's hello is about 5 KiB.
+- serve holds each run to its credit: a run's stream past its 1 MiB window loses that run's relay only. A run that
+  stops reading overflows its own connection's queue (32 MiB), never the builder's.
+- A dispatch's files at most 64 (each at most 16 MiB), its read paths at most `MaxReadPaths` (16). Each read path
+  holds at most 20,000 entries. A dispatch carries at most 2 GiB in all, the bundle included. Stream B's measurements
+  (§10) put a dispatch well under 1 GB, so these stand. No secret travels in a dispatch.
+- The Unix socket's path must fit in 107 bytes. On the live host it is about 80. Serve refuses a longer one at start.
+
+## 4. The remote runner
+
+### 4.1 Where it plugs in
+
+- `Runner.SetBuilderDispatch(d BuilderDispatcher)` is set before `Run`, as `SetParallelRuns` is (`run.go:438-449`).
+  `abcp run --builder-dispatch-socket <path>` sets it. Without it, nothing below happens.
+- A run is **dispatchable** when it is walled, worktree-enabled and not V3. Its lane must be on the pool file's `lanes`
+  list (`claude-api`, `codex-api`). It must name no open-model provider. Its lane's home must hold no sign-in (§4.2).
+  Every other run (the server's sign-ins, account lanes, open models, exact edits) takes a local slot only, as today.
+- The lease is itself a `run.CommandRunner`. It is used for the engine's command only. `r.processes` stays the local
+  supervisor for everything else: acceptance, template checks, review checks.
+- **It never implements `RunContained`.** The cgroup handoff is only for V3 bounds (`run.go:921-935`), and V3 is never
+  walled (`walled.go:179-181`). So a V3 run is never dispatched.
+
+What a remote run does at each step, against today:
+
+| Step | Today | Remote, PR 2 |
+|---|---|---|
+| slot | a local `flock` (`run.go:534`) | a local slot if one is free, else a builder lease (§6) |
+| setup lease | as today | as today |
+| run folder | `prepareWalledRun`, on `df-live-1` | the same, unchanged: the local folder is the mirror PR 3 fills, at the path the manifest names |
+| base for the builder | none | a bundle of the run's own repository (§4.2) |
+| plan copy, Ralphex settings, engine home | written locally | written locally as today; their bytes go in the dispatch |
+| wall arguments and check | `walled.args`, `Wall.Check` here (`run.go:853-860`) | built and checked by the builder from its own wall file |
+| branch start | `startBranch` in the product repository (`run.go:861`) | the same |
+| fetch-back while running | `bringBackWhileRunning` (`run.go:916-919`) | none in PR 2 (PR 3, by bundle) |
+| the command | `r.processes.Run` (`run.go:936`) | the lease's `Run` |
+| final fetch-back | `bringBackFinally` (`run.go:945-947`) | none in PR 2: the run stops (§9) |
+| fresh attempt (R3), resume (R6) | in the same folder | not on a builder in PR 2 (`attemptCanStartAgain` answers false for a remote run) |
+
+### 4.2 What `prepareWalledRun` does for a remote run, and what the dispatch carries
+
+**`prepareWalledRun` runs unchanged on `df-live-1`.** It makes the folder, the clone (checked to hold exactly the start
+commit's history), the home, `/tmp` and engine home, the rewrite guard and the git identity.
+- **Decision: the local folder is kept.** A paused run's `--resume` finds it. Eviction, forget, activity and the
+  provider proofs all use the path the manifest names (`isolation.run_folder`). PR 3's mirror goes there. Nothing
+  `df-live-1` keeps per run changes.
+
+Then `walledRun.dispatchSpec` describes the folder, reading every file it sends with the same real-path checks as
+today:
+
+- **The base, as a git bundle.** `git bundle create - refs/heads/<start branch>`, run in the run's own repository and
+  streamed. `history_sha256` is the SHA-256 of `git rev-list <start>` there.
+  - **Decision: the bundle is made from the run's own repository, after the setup lease is let go.** Under the lease
+    (`run.go:672-683`), `cloneRepository` made that repository from `product-repo` and checked it holds the start
+    commit's history only (`walled.go:233-273`). Nothing else writes it. Packing a long history under the setup lease
+    would hold up every other build's setup and fetch-back.
+  - This differs in wording from §4 ("makes from `product-repo` under the setup lease") but is the same base.
+- **The plan copy**, at its path in the repository (`executionPlanFor`), when the start commit does not track the plan.
+- **The governed plan and the context capsule** (`args`, `walled.go:565-569`). Each is sent as a read-only file whose
+  target is its own path in the profile's input folder.
+- **Ralphex's settings folder** (`run.go:721`) and every file in it. The folder is a writable target at its own `/tmp`
+  path. Its files are read-only targets, as `args` binds them (`walled.go:570-591`).
+- **The engine home's settings:** Codex's `config.toml` as `codexConfigFor` writes it (`walled.go:474-501`), or Claude
+  Code's `settings.json`.
+- **The lane's key.**
+  - It is in the `start` frame's environment, from the lane file (`lane.Environment`, `run.go:846-849`): memory only on
+    the builder.
+  - A Codex lane's `auth.json` in API-key form (`OPENAI_API_KEY`, the lane's own key, and `auth_mode`; no `tokens`) is
+    named in `sign_in`, and the builder makes it from the key alone (§2). Nothing of the file travels.
+  - **Decision: a builder never gets a sign-in.** A Codex `auth.json` with tokens or another key, or any Claude
+    `.credentials.json`, makes the run not dispatchable, and it waits for a local slot. A sign-in's refresh token cannot
+    be shared between machines (`BUILDER_POOL.md` §6, decision 1).
+- **The manifest's read paths** (`isolation.read_paths`, already checked by `ValidateReadPaths`, `walled.go:186`). Each
+  is sent as a tree whose target is its own path.
+  - Each read path is copied as it is: folders, regular files and symbolic links (the link's text, never followed).
+    Any other kind of file is refused.
+  - **Decision: every read path is sent, shared root or not.** A brand changed a minute before the build must be the
+    one built, and a builder's synced copy may be minutes old. A brand folder is small. So the builder's boot sync of
+    the shared roots is never what a build is shown.
+- **`review_base`:** for a build from a template copy, the branch and the commit `startReviewBase` points it at
+  (`reviewbase.go:21-37`).
+- **The git identity:** `user.name` and `user.email` as `cloneRepository` set them.
+
+The files and the environment are read into memory and sent. **Nothing new is written on `df-live-1`'s disk.**
+
+### 4.3 On the builder
+
+For a `dispatch`, `abcp builder`:
+1. **Checks the spec.**
+   - The run folder must be `<builds_root>/<run id>` and must not exist.
+   - Every target must be one of these:
+     - in the run folder;
+     - the governed plan or capsule path;
+     - in `/tmp` (Ralphex's settings);
+     - a read path under a read root of its wall file, naming the app's task ID as `ValidateReadPath` requires
+       (`wall.go:280-306`).
+   - The sign-in goes only to the engine home's `auth.json`. The Ralphex path and SHA-256 must be its own. The wall file
+     digest must be its own.
+2. **Stages the data outside the run folder,** so a build sees it only at its target:
+   - the bundle and the files in `/var/lib/abcp-builder/runs/<sha256(run)>/` (0700), marked with the run;
+   - the sign-in made from the key in `/run/abcp-builder/runs/<sha256(run)>/` (tmpfs, 0700, file 0600), written at
+     `start`.
+   - Neither folder is ever bound into a wall, and the probe checks both are hidden.
+3. **Makes the folder from the bundle, as `cloneRepository` does:**
+   - `git clone --no-local --no-hardlinks --no-tags --single-branch --branch <branch>` of the bundle;
+   - HEAD must be `start_sha`;
+   - the remote is removed, and the repository may borrow no objects;
+   - the SHA-256 of `git rev-list --all` must be `history_sha256`;
+   - then the git identity, the rewrite guard, the brought-back mark at the start commit, the plan copy (`O_EXCL`,
+     0600), the review base (`pointRunBranch`), and `home`, `tmp` and `engine-home` (0700) with the engine's settings.
+   - Git runs here only on a repository fresh from a bundle, as it does today on a fresh clone. Once the build has run
+     in it, `abcp builder` runs Git there only inside an observer wall (PR 3's bundles, §5.1).
+4. **Builds the wall from its own wall file:** `Home`, `Tmp` and `Chdir` in the run folder; Ralphex read-only at its
+   path; then the mounts in `args`'s order (`walled.go:564-593`):
+   - the plan and the capsule, read-only, from staging;
+   - the read paths, read-only, from staging;
+   - the sign-in, writable, from tmpfs;
+   - the session folder, writable, from staging;
+   - Ralphex's settings folder, writable, and its files read-only, from staging.
+
+   A build sees every path at the same target as on `df-live-1`. Only the sources differ, and a build never sees a
+   source. It runs `Wall.Check`, then answers `prepared`.
+5. **On `start`,** refuses anything but the engine's command:
+   - `argv[0]` must be the dispatch's Ralphex path;
+   - `cwd` must be the run's repository;
+   - every `PATH` folder under a `tools` root must exist here.
+
+   It then runs the wall's arguments plus `argv` with `supervisor.Runner`. That is the same code as `df-live-1`: its
+   own process group, `SIGKILL` to the group on cancel, the same timeout, wait delay and output limit, and the same
+   outcome classification (`supervisor.go:98-191`).
+6. **Streams output** through an optional live copy of each stream's kept bytes. **Decision: `supervisor.Command` gains
+   `Live func(stream string, kept []byte)`, nil for every existing caller.** One supervisor on both machines classifies
+   outcomes the same.
+7. **On `release`,** or once its controller is gone (60 s): kills what is left, removes the run folder, its staging and
+   its sign-in, then answers `released`.
+
+Two slots run side by side. Each dispatch has its own folder, staging and process group.
+
+### 4.4 The result and the evidence
+
+- **The result.** The lease builds `supervisor.Result` from `started` and `exit`:
+  - `Argv` is the builder's wall arguments plus `argv` (what ran), and `Cwd` the run's repository;
+  - `PID` and `ProcessGroupID` are the builder's. Nothing reads them but the metadata.
+- **The output, into the evidence sinks.** The lease keeps each stream in the same bounded buffer as the supervisor.
+  At `exit` it writes each to its `EvidenceSink`, with the same name and kind, once, as `supervisor.Runner.Run` does
+  (`supervisor.go:177-187`).
+  - The `exit` frame's byte count and SHA-256 must match what arrived. A gap or a difference fails the command
+    (`BUILDER_OUTPUT_INCOMPLETE` in the ledger) and the run fails closed.
+  - R1's reading of how Ralphex ended reads that evidence (`failure_detail.go:81-111`), so it is unchanged. So are the
+    human-decision check and the own-validation check.
+- **The containment evidence.** A walled run has no cgroup evidence today; that is V3's. Its containment is the wall.
+  - **Start evidence:** the transition to `EXECUTION_STARTING` records `isolation` (`run.go:864-868`). For a remote
+    run:
+    - the wall's fields are the builder's own `Wall.Evidence` (`wall.go:541-556`);
+    - `walled.evidence` stays as today (run folder, read paths, engine home, sign-in, sessions);
+    - **`sessions` stays the path on `df-live-1`,** which forget reads (`eviction/forget.go:701-718`) and where PR 3
+      mirrors the log;
+    - `repository` reads `own clone of a bundle (git clone --no-local)`;
+    - `runs_on` is `{kind: "builder", instance_id, slot, dispatch_id, epoch, abcp_sha256}`.
+  - **Process metadata:** `ralphex-process.json` (`run.go:980-985`) gains an optional `builder` field, with the same
+    identity and each stream's byte count and SHA-256. A local run's metadata stays byte for byte as before.
+- **The deadline.** `abcp run` keeps its own deadline: the timeout plus 2 minutes. If no `exit` has come by then, the
+  lease reports `timed_out` and retires the epoch. If no `exit` comes within the wait delay plus 10 s after a
+  `cancel`, it reports `canceled` and retires the epoch. Anything the builder sends later is `stale`.
+
+### 4.5 What stays local and unchanged
+
+- **The run's lifecycle stays in `abcp run` on `df-live-1`,** written as today:
+  - the owner lease (`registerRuntimeOwner`, `main.go:771-832`, a PID and boot ID in local `/proc`);
+  - the ledger and every transition, including the snapshot coordinator;
+  - the evidence store, the runtime catalog, the cancel watcher and the action journal.
+- **Admission, receipts, bindings and manifests are unchanged,** with their digests. A remote run's manifest is the
+  same as a local one's.
+- **So are** `startBranch`, the product repository, its slots and its setup lease, previews, hosted apps, stack and
+  change jobs, and the Resumer.
+- **API cancellation and SIGTERM work as today.** The run's context ends, the lease sends `cancel`, and the run's
+  existing code decides the state from its own context's cause: `CANCELLED`, or R6's `RECOVERY_REQUIRED` once a run on
+  a builder can resume (PR 4).
+
+## 5. The fetch-back and the activity mirror (PR 3)
+
+### 5.1 The branch, by bundle
+
+- **Every 2 s** (`fetchBackInterval`, `walled.go:100`), the builder looks at the run's branch. When it has moved, the
+  builder sends `fetch` with the new head, then a bundle stream `<head> ^<last applied>`.
+  - **The builder makes the bundle without running Git in the build's repository outside a wall.** It fetches from the
+    run's repository into a shadow repository of its own, outside the run folder. That is upload-pack, which Git makes
+    safe on a repository it does not trust, as `bringBack` relies on today (`walled.go:10-11`). It then bundles from
+    the shadow.
+- **Also at exit,** before `exit` is sent, and before a Spot stop (PR 4).
+- **`abcp run` applies it as today:**
+  - under the setup lease, `git fetch <bundle> refs/heads/<branch>:refs/heads/<branch>` in `product-repo`. Without
+    `+`, Git refuses anything but a fast-forward, which counts as a rewrite (`walled.go:666-677`);
+  - with `transfer.fsckObjects=true` (the objects come from another machine);
+  - only when the frame's epoch is the run's current one, checked under the lease.
+- It then answers `fetched` with the head. The builder writes the brought-back mark, so the rewrite guard
+  (`walled.go:49-66`) works there as here. `moveReviewBase` runs on `df-live-1` after each fetch, as today
+  (`reviewbase.go:42-67`), and sends `move_ref` when the base moves.
+- Previews of a checkpoint read the product repository, so they work unchanged.
+
+### 5.2 The activity mirror
+
+- **Progress.** The builder sends each `.ralphex/progress` file's new bytes as appends. `abcp run` writes them into the
+  same file in the local folder's repository (`<run folder>/repo/.ralphex/progress/`). It refuses anything that is not
+  an append at the current size: a shorter file, a changed byte before the end, or a new name for the same session.
+  - The file is only appended in place. Its identity (device, inode, birth time, generation) is stable, so the
+    collector's provider proofs anchor on `df-live-1`'s file (`progressProof`, `provider.go:364-399`), never on a
+    disposable machine's.
+- **The sidecar and the proofs run there unchanged.** `ralphex --serve --watch <run repository>` in an observer wall
+  over the local folder (`provider.go:147-160`), with the port proof through `/proc` and the provider proofs. The mirror
+  lags the builder by about 2 s.
+- **Session logs.** The engine's session folder is mirrored the same way into `<the meter's folder>/runs/<run>/` on
+  `df-live-1`, the path the start evidence names. The meter and forget read it there.
+
+### 5.3 The activity's Git reads (§2, point 4)
+
+- **Proposed: the builder reports the worktree's state with each `fetch`.** It runs `resolveWorktree`'s and
+  `checkpointClean`'s own checks (`binding.go:368-467`) inside an observer wall on the builder, and sends `{path,
+  branch, head, clean}`.
+- `abcp run` writes the report into the local folder (`<run folder>/abcp-builder-worktree.json`, 0600).
+- For a run with that file, the collector takes the worktree, HEAD and clean state from it. It runs its ancestry
+  checks on the product repository, where the branch is brought back (`binding.go:491-495`, as today for a walled
+  run).
+- **Rejected: a worktree ABCP checks out itself in the mirror.** It would always be clean, so it would offer a
+  checkpoint the build's own worktree never had.
+- This changes the collector's code. §4's claim that its Git reads stay "exactly today's" does not hold for these
+  reads. The sidecar's and the proofs' reads do stay as they are.
+
+### 5.4 What is PR 2 and what is PR 3
+
+| Part | PR |
+|---|---|
+| the frames, streams, credits and epochs that carry bundles and appends | 2 (the codec is the same) |
+| the base bundle to the builder | 2 |
+| fetch-back bundles every 2 s and at exit, applied under the setup lease | 3 |
+| the brought-back mark and `move_ref` on the builder | 3 |
+| the progress mirror and its append-only receiver | 3 |
+| the session log mirror | 3 |
+| the worktree report and the collector reading it | 3 |
+| R3's fresh attempt on a builder (the worktree's removal through the same dispatch, then a second `start`) | 3 |
+| `"dispatch": true` accepted in the pool file | 3 |
+
+## 6. Admission and slots
+
+### 6.1 Which slot a build takes
+
+- In `acquireLease` (`run.go:522-547`), a dispatchable run looks for both slots in the same loop every 250 ms, as
+  `acquireExecutionSlots` does:
+  1. one free local slot (`tryLock` on each slot file, as today);
+  2. if there is none, `reserve` on the local socket. Serve answers at once.
+- **A local slot first, when one is free.** That keeps today's behaviour at low load, and costs no machine time. A
+  non-dispatchable run only ever waits for a local slot.
+- **Serve fills the busiest builder that still has a free slot,** oldest registration first.
+  - **Decision: pack, don't spread.** Stream B's scale-in removes a builder idle for 10 minutes (`BUILDER_POOL.md`
+    §5). Spreading would keep every builder half-busy.
+- **Serve checks the caller:**
+  - its uid (`SO_PEERCRED`) must be serve's own;
+  - its PID must be the process the run's active owner lease names (`InstallOwnerLease` with
+    `CaptureProcessIdentity`, `main.go:823-827`), and `owner_lease_id` that lease's.
+  - Only the process that owns run X can take a builder slot for run X.
+- No queue order is promised, as for local slots today.
+
+### 6.2 Builder slots are leases with epochs, not flocks
+
+- **The folder:** `<service root>/builders/` (0700), made only when the pool file is loaded. It holds:
+  - `generation` (0600): `{generation, started_at}`. Serve reads it at start, writes `generation + 1`, syncs the file
+    and the folder, and only then listens;
+  - `leases/<sha256(run)>.json` (0600, `BuilderSlotLeaseV1`): `run_id`, `owner_lease_id`, `instance_id`, `slot`,
+    `dispatch_id`, `epoch`, `state` (`reserved`, `dispatched`, `releasing`) and `at`. It is written whole (temp file,
+    sync, rename, folder sync) before `reserved` is answered, and removed after `released`.
+- **Epoch** = `generation × 2^32 + n`, where `n` counts dispatches since this start. Every epoch is higher than any
+  before, across restarts, with one sync per start instead of one per dispatch.
+- **Decision: leases, not flocks.**
+  - A flock is held by a local file descriptor and goes when that process dies. A builder slot's life is tied to a
+    remote machine's heartbeats and to the run's owner.
+  - An epoch is what lets a late builder be refused.
+  - The files let the next serve, and PR 4's resume, see which dispatches existed.
+- **A lease is freed** when:
+  - the run sends `release` and the builder answers `released`;
+  - the run's socket closes (its `abcp run` ended): serve sends `cancel` and `release` itself;
+  - its builder is lost. PR 2 then frees it at once, since the run fails. PR 4 keeps it until the run decides.
+- **Relocation:** `builders/` holds no device or inode anchor. `relocate-manifest` lists it as a top-level entry and
+  walks only the anchored ones (`relocation/scan_linux.go:27-31`, `232-258`). `relocate` checks it is still there after
+  the copy (`relocate_linux.go:814-830`), as for any other entry the anchors don't cover. Its leases are void after a
+  move, since the next start raises the generation. Serve removes a stale socket file at start.
+- **At start, serve moves the previous start's lease files aside into `builders/leases.previous/`** (logged as
+  `stale_leases=N kept in builders/leases.previous`), replacing the set an older start left there: the new generation
+  fences them, PR 2 resumes nothing, and PR 4's resume reads them.
+
+### 6.3 `GET /v1/capacity` (#216, merged at `1059ae3`)
+
+- #216 as merged (`internal/capacity`, `serviceapi/capacity.go`) answers `slots` as `{local, builders}`, and per
+  repository numbers keyed by the repository identity digest. It counts a run as `running` when its process holds a
+  slot `flock`, read from the lock table (`run.RunSlotDirectory`, `run.RunSlotPaths`), and reads owners through
+  `runtimecatalog.Catalog.OwnerLeases`. A remote run's `abcp run` holds no flock, so #216 would count it as
+  `waiting_for_slot` while it sets up and as nothing once it implements.
+- **PR 2 leaves `GET /v1/capacity` exactly as #216 has it, and `slots.builders` stays 0:** nothing dispatches live
+  (`"dispatch": true` is refused).
+- **From PR 3**, the count also reads the builder leases and the registry (`builderpool.Server.Builders` already
+  answers each builder's slots and used slots):
+  - `slots.builders`: the slots of builders registered and not draining;
+  - a new `builders` object: `registered`, `draining`, `slots`, `running` (leases held), `free`;
+  - `running` in the totals adds the leases held;
+  - a live run holding a lease is never `waiting_for_slot`;
+  - each repository gains `running_on_builders`, counted from the lease's run's `repository_identity_digest`.
+- **Decision: a repository's own `slots` and `running` stay local.** #216 keeps the invariant that running plus free
+  slots equals the slots, in all and for each repository. Builder slots belong to no repository.
+- **The product's line** is then the product repository's free local slots plus `builders.free`. A builder still
+  starting is AWS's to know, so Repo C adds it from the Auto Scaling group.
+
+## 7. A lost builder, Spot's notice, a restart, a paused run (PR 4)
+
+In PR 2 each of these ends the run. `builder_lost` fails it, and the builder's folder goes. PR 4 makes them recover:
+
+- **A lost builder** (no frame for 30 s, or a closed connection): the run records the interruption as R6 records one,
+  `IMPLEMENTING` to `RECOVERY_REQUIRED` with `interruption: builder_lost`. It then starts the attempt again in the same
+  `abcp run`, on another builder or a local slot, from the last fetched-back commit and the mirrored progress. After 2
+  losses it fails as `builder_lost`. It loses at most the current step's uncommitted edits.
+- **Spot's 2-minute notice:** Stream B's root helper writes `/run/abcp-builder/notice.json`, and `abcp builder` sends
+  `notice`. Serve drains that builder. The builder sends a last bundle and the progress, then stops Ralphex as a cancel
+  does. The run goes on as for a loss, with nothing lost.
+- **A restart of `df-live-1`'s ABCP:**
+  - **the `abcp` handover is Stream A's script work, not PR 2's code:** devagent writes the new binary's path to
+    `$R/builder-pack/abcp-binary`, and the packer writes `/var/lib/df-builder-sync/abcp.sha256` and packs it. Until it
+    has, serve refuses builders as `sync_manifest_unavailable`; after, a builder with the old `abcp` is refused
+    `abcp_mismatch`, exits 3, re-syncs and comes back;
+  - `abcp run` gets `SIGTERM` and stops at `RECOVERY_REQUIRED` (R6);
+  - builders lose the connection; after 60 s each stops its commands and removes its folders;
+  - the new serve's generation fences every old dispatch;
+  - the resume dispatches afresh.
+- **A run paused for a person** (`HUMAN_DECISION_REQUIRED`) gives its builder back once its branch and progress are
+  mirrored. Its `--resume` dispatches it again: a bundle of the run's branch from `product-repo`, with the mirrored
+  progress sent back so Ralphex picks up its plan where it was. A paused run never holds a machine.
+- **A builder that comes back late,** after its dispatch went elsewhere: refused by epoch (§3.6), told `stale`, and its
+  folder removed.
+- **Proposed for PR 4, for Stream B to agree:** the signed instance identity document in `hello` (§3.3).
+
+## 8. The setting that keeps it all off
+
+- **`abcp serve --builder-pool-file <protected file>`** (0600, the controller's user, strict JSON, `BuilderPoolFileV1`):
+
+```json
+{"schema_version": 1,
+ "listen": "10.40.0.X:18890",
+ "allowed_peers": ["10.40.0.0/24", "10.40.1.0/24"],
+ "tls_key_file": "$R/abcp-config/builder-pool/server.key",
+ "credential_files": ["$R/abcp-config/builder-pool/pool.credential"],
+ "sync_manifest_file": "/var/lib/df-builder-sync/manifest.json",
+ "max_builders": 20,
+ "slots_per_builder": 2,
+ "lanes": ["claude-api", "codex-api"],
+ "dispatch": false}
+```
+
+- `$R` is the runtime root written out (`/home/devagent/local-integration/repo-c-abcp/runtime`): every path is absolute
+  and clean. `10.40.0.X` is `df-live-1`'s private address. The file itself is 0600, devagent's.
+- `server.key`: Ed25519, PKCS#8 PEM, devagent 0600. `pool.credential`: 64 hex characters, no newline (one trailing
+  newline is also accepted), devagent 0600; a second file may follow during a rotation.
+- `sync_manifest_file` may be left out: that path is its default.
+- **serve logs `key_sha256=<64 hex>` at start**, in `abcp builder pool ready=true listen=… key_sha256=… max_builders=…
+  dispatch=false generation=…`. It is the SHA-256 of the key's SubjectPublicKeyInfo DER, the same as
+  `openssl pkey -in server.key -pubout -outform DER | sha256sum`, and is the launch template's `--server-key-sha256`.
+
+- `listen` must be a private (RFC 1918) or loopback address and a port. Never a wildcard or a public address. The tests
+  use loopback.
+- `tls_key_file` is serve's Ed25519 key, `abcp-config/builder-pool/server.key` (PKCS#8 PEM, 0600, devagent), made by
+  Stream B, whose pin goes in the launch template. `credential_files` are serve's copies of the pool credential in
+  `abcp-config` (0600, devagent). `sync_manifest_file` is the packer's manifest (§3.4), that path when not given.
+- `lanes` must be API-key engine lanes that a profile names, and never account lanes.
+- **PR 2 refuses `"dispatch": true`:** the file does not load (`ready=false`, below). Its builds would bring nothing
+  back. PR 3 accepts it.
+- **Without the flag, nothing changes:**
+  - no listener and no socket;
+  - no `builders/` folder in the service root;
+  - `abcp run` launched with exactly today's arguments (`runArgs`, `controller.go:197-205`, adds
+    `--builder-dispatch-socket` only with `"dispatch": true`);
+  - `GET /v1/capacity` as #216 answers it.
+- **With the file and `"dispatch": false`** (what PR 2 can put live), builders connect and register, and nothing is
+  dispatched. Stream B can then prove the image, the boot sync, the credential and the wall's digest against
+  `df-live-1` before PR 3.
+- **A file that does not load or check** logs `abcp builder pool ready=false reason=…`. Serve then runs as without it,
+  as a refused wall file leaves the service up (`main.go:961-970`). Builds are never stopped for the pool's sake.
+- **Start line:** `abcp builder pool ready=true listen=10.0.1.23:18890 key_sha256=<64 hex> max_builders=20
+  dispatch=false`.
+- **Changing the file takes an ABCP restart,** as the wall file does.
+
+## 9. PR 2's exact scope
+
+### 9.1 In PR 2
+
+- **`internal/builderproto`:** the frames, the strict headers, the messages of §3.7, the limits, the streams, credits
+  and epochs.
+- **`internal/builderpool`** (serve's side):
+  - the pool file;
+  - the TLS listener with the pinned key, the peer check, registration and its comparisons;
+  - the registry and heartbeats;
+  - the generation, epochs and lease files;
+  - the local socket, with its peer and owner check, and the relay with its epoch checks.
+- **`internal/builder`** (`abcp builder`):
+  - the start checks of §3.4;
+  - connect, register, heartbeats, the 60 s watchdog and reconnects;
+  - dispatches: staging, the clone from a bundle, the wall from its own file, `Wall.Check`, the engine's command with
+    `supervisor.Runner`, output, exit, cancel and release.
+- **`internal/run`:**
+  - `SetBuilderDispatch` and the dispatchable test;
+  - the local-or-builder choice in `acquireLease`;
+  - `walledRun.dispatchSpec`;
+  - the lease as a `CommandRunner`, with the remote start evidence and the process metadata's `builder` field;
+  - **the PR 2 stop:** after the engine's command, a remote run brings nothing back, so `abcp run` fails it with a
+    fixed reason, `builder_bring_back_unavailable` (in the ledger `BUILDER_BRING_BACK_UNAVAILABLE`: the timeline reads
+    only upper-case codes), and never starts acceptance. PR 3 removes the stop.
+- **`internal/supervisor`:** the optional `Live` copy (§4.3), and an optional `Started` hook for the `started` frame's
+  PID, process group and start.
+- **`cmd/abcp`:** `serve --builder-pool-file`, `run --builder-dispatch-socket`, and `builder`:
+
+```text
+/usr/local/bin/abcp builder --controller 10.40.0.X:18890 --server-key-sha256 <hex> [--server-key-sha256 <hex>]
+  --ralphex /home/devagent/ralphex-behavior-lab/tools/ralphex/.bin/ralphex-v1.7.0-abcp2
+```
+
+  Every other flag defaults to what Stream B's boot sync writes:
+
+  | Flag | Default | What |
+  |---|---|---|
+  | `--credential-file` | `/run/abcp-builder/pool.credential` | 0400, the builder's user (devagent) |
+  | `--instance-file` | `/run/abcp-builder/instance.json` | `{instance_id, private_ip, market}` (`schema_version` optional) |
+  | `--wall-file` | `/var/lib/abcp-builder/build-wall.json` | `df-live-1`'s bytes, 0600 |
+  | `--sync-manifest-file` | `<state-dir>/manifest.json` = `/var/lib/abcp-builder/manifest.json` | the manifest it extracted by |
+  | `--slots` | 2 | 1 to 8, at most `slots_per_builder` |
+  | `--runtime-dir` | `/run/abcp-builder` | tmpfs (checked), 0700 |
+  | `--state-dir` | `/var/lib/abcp-builder` | 0700: staging under `runs/` |
+  | `--state-file` | `<runtime-dir>/state.json` = `/run/abcp-builder/state.json` | for root's helper |
+  | `--notice-file` | `<runtime-dir>/notice.json` = `/run/abcp-builder/notice.json` | from root's helper |
+
+  Exit codes (§3.3): 0 stopped by a signal, 1 refused at start, 2 usage, 3 refused for what a re-sync from `df-live-1`
+  fixes (`abcp_mismatch` above all), 4 refused for what only a new image fixes.
+
+### 9.2 Not yet
+
+- **Bringing anything back** (PR 3): the branch, the progress, checkpoints, previews during a build, the session log.
+  In PR 2 a remote run's session log goes with the builder's folder.
+- **Recovering** (PR 4): R3's fresh attempt and R6's resume on a builder, dispatching again after a loss, Spot's
+  notice, a paused run giving its builder back.
+- **Acceptance on builders** (PR 5).
+- **Live:** `slots.builders` stays 0, and `"dispatch": true` is refused.
+
+### 9.3 Tests
+
+- **`internal/builderproto`:**
+  - round trips of every message;
+  - refused: an oversized header or body, an unknown or duplicate field, an unknown type, a cut frame, a body on a
+    control frame;
+  - a sender stops at its window until `credit`;
+  - a fuzz test of the frame reader.
+- **`internal/builderpool`, registration:**
+  - the right `hello` is welcomed;
+  - each row of §3.3's table is refused with its code, and the log holds no credential;
+  - a builder pinned to another key refuses serve (a test server with another key), and one with two pins accepts
+    either;
+  - a builder with no frame for 30 s is lost (shortened in tests), and its dispatches get `lost`.
+- **`internal/builderpool`, leases:**
+  - the generation goes up at each start, and epochs rise across a restart;
+  - the lease file is written before `reserved`;
+  - pack, not spread; `no_builder` when all are busy;
+  - `release` frees the slot, and a closed run socket cancels and releases;
+  - refused: another uid, a PID that is not the run's owner, a lane not pooled.
+- **`internal/builderpool`, fencing:** in both directions, a frame with an old epoch, or for another run's dispatch, is
+  answered `stale` and dropped. `abcp run` refuses it as well.
+- **`internal/builder`:**
+  - the folder from a bundle: HEAD, the history's digest, no remote, the guard, the mark, the plan copy and the review
+    base;
+  - the lane's key only under the runtime folder, in the sign-in made from it (the test searches the builds root and
+    the staging for the key's bytes);
+  - read paths copied with links as links, and a device or a FIFO refused;
+  - refused: an existing run folder, a target outside §4.3's places, a read path naming another app, a size or digest
+    that does not match, a Ralphex binary or a `PATH` folder it lacks, an `argv[0]` that is not Ralphex;
+  - `Wall.Check` failing answers `failed` at `prepare`;
+  - `release`, and the watchdog without acks, remove everything;
+  - a restart removes marked folders and refuses an unmarked entry; a canary existing is reported.
+- **A test builder inside the same test process** (the in-process half):
+  - it runs `internal/builder` behind a pipe;
+  - its folder-making and wall are a test double rooted in a temporary folder, since one process cannot have two
+    builds roots at the same path;
+  - it covers the runner's whole path through the protocol, with the existing fake Ralphex (`run_test.go`):
+    - the output in the sinks byte for byte;
+    - `Result` and the process metadata's `builder`;
+    - the start evidence, with the builder's wall and the local `sessions` path;
+    - then `FAILED` with `builder_bring_back_unavailable`;
+  - API cancel ends `CANCELLED`; `SIGTERM` ends `CANCELLED` (no resume on a builder in PR 2);
+  - the timeout gives `timed_out`, and the output limit gives `output_limit_exceeded` with truncation;
+  - a cut connection gives `FAILED` with `builder_lost`;
+  - with a free local slot, the run runs locally and never reserves;
+  - a sign-in, account-lane or open-model run never reserves.
+- **A two-process test on one machine:**
+  - the real `abcp builder` binary as the second process, against the test's listener over real TLS on 127.0.0.1, with
+    a real credential file, a real wall file and bubblewrap;
+  - the builder's process runs in a mount namespace of its own: `bwrap --dev-bind / /` with its own builds root,
+    runtime folder and state folder. The same path is then two folders, as on two machines, and the builder starts its
+    walls inside;
+  - it registers, and a copy of the wall file with one more byte is refused and exits 3;
+  - one dispatch end to end, with the canary script of
+    `TestTheWallShowsABuildItsOwnFolderAndNoOtherBuildSecretRepositoryOrSocket` (`wall_linux_test.go:173`) run as the
+    engine: its report on the builder matches its report in a local wall, line for line;
+  - a cancel, then `kill -9` of the builder: the run sees `builder_lost` within the shortened timeout, and the builder,
+    started again, removes its folder;
+  - **as built:** a wall starts inside that namespace; when the test runs as root (as in this PR's sandbox) the builder
+    runs as uid 1000 too, since `abcp builder` refuses root. The canary script reports by label only, so the two walls'
+    reports compare line for line. The wall file with one more byte is the `cmd/abcp` test's (exit 3).
+- **`cmd/abcp`:**
+  - `abcp serve` with a pool file and `"dispatch": false` listens and logs a real builder's registration;
+  - without the file, no port is bound, no `builders/` folder exists, and `runArgs` is unchanged;
+  - `"dispatch": true` is refused in PR 2 (the pool file does not load);
+  - `abcp builder`'s exit codes.
+- **Every existing test** of `internal/run`, `internal/supervisor`, `internal/runadmission` and `cmd/abcp` passes
+  unchanged, and the wall tests do not skip on the host (`deploy/build-wall/README.md`, step 1).
+
+## 10. Risks and questions, settled with Stream B (2026-11-29)
+
+Stream B agreed the plan's shape: serve relays, only the engine's command is remote, leases with epochs, pack rather
+than spread, `"dispatch": false` live first. Its answers and the facts it measured on `df-live-1`:
+
+1. **Does the progress sidecar need the working tree?** Still PR 3's spike, against a mirror of the progress files and
+   the brought-back commits (§5.3). The sidecar's `ralphex --serve` stays on `df-live-1`. *Open for PR 3, not PR 2.*
+2. **Services beside the wall. Settled:** loopback on `df-live-1` has only the product's own listeners (web, Redis, the
+   front door's inner ports, otel, ABCP), so no database a build's checks lean on. A builder needs none.
+3. **The instance role and the metadata service. Settled:** IMDS is root-only on `df-live-1` for every uid
+   (`! --uid-owner 0`), and builders get the same rule. The pool credential is a Secrets Manager secret the builder role
+   may read; root reads it at boot into a 0400 file (§3.3). A signed identity document check comes in PR 4: instance ID,
+   private IP, account, region and image ID; the base64 `signature` form verifies with `crypto/rsa`.
+4. **The kits' sync at boot. Settled:** libraries 3.0 GB in about 207k entries, tools 3.2 GB, shared roots 0.17 GB,
+   synced from S3 in 1–3 minutes, by a root packer on `df-live-1` that writes one zstd tar per folder with a manifest.
+   Freshness is the manifest's fingerprints (§3.4), not a re-hash.
+5. **Bundle sizes. Settled:** bundles are tiny: `product-repo`'s newest run branches 0–1.4 MB in at most 0.1 s,
+   `development-repo` 1.8 MB. No base cache is needed.
+6. **Read paths' sizes. Settled:** versions at most 170 MB and 3412 entries; requirements at most 271 MB and 8845
+   entries. A dispatch is well under 1 GB, so the limits of 2 GiB and 20,000 entries stand.
+7. **`templates-mirror.git`. Settled:** live has it among the canaries; `templates`, `library` and `brands` are shared
+   read roots; the libraries are the kits (§2, point 6). The repository's template is aligned in PR 2.
+8. **Tools and `abcp` drift. Settled:** the packer packs the tools, the libraries, Ralphex (one shared binary,
+   `/home/devagent/ralphex-behavior-lab/tools/ralphex/.bin/ralphex-v1.7.0-abcp2`, at that same path) and serve's
+   running `abcp`. A builder whose `abcp` differs is refused `abcp_mismatch` and exits 3; Stream B's unit re-syncs and
+   restarts it. The restart handover is Stream A's script work (§7).
+9. **`df-live-1`'s own load. Settled for now:** 0.3–0.5 on 8 vCPU, 27.5 GiB free. PR 3's two-machine test measures the
+   relay and the fetch-backs again.
+10. **People's files on builders.** Encrypted EBS, deleted on termination; the tmpfs sign-in goes with a reboot (Stream
+    B).
+11. **`df-live-1`'s security group** opens 18890 to the pool's security group only. `allowed_peers` checks it again,
+    and serve refuses its own addresses (§3.3).
+12. **A codex-api `auth.json` in API-key form. Settled:** `~/.codex/lanes/codex-api/auth.json` has only
+    `OPENAI_API_KEY` and `auth_mode`, no tokens, so the builder makes that file from the key alone (§2, §4.2).
+13. **bubblewrap** is held at `0.9.0-1ubuntu0.3` on both sides; `bwrap_mismatch` stays as planned.
+
+## 11. Code (PR 2)
+
+What is built, all behind `abcp serve --builder-pool-file` (off by default; without it there is no listener, no socket,
+no `builders/` folder and no log line, and `abcp run` is launched with exactly today's arguments):
+
+- `internal/builderproto`: frames, strict headers, every message of §3.7, credit windows, streams with their end's
+  count and digest, tar trees (links as links, any other kind refused), the sync manifest reader, and the transport
+  behind two seams (`Dialer`, and a `net.Listener` whose connections are checked and handshaken): TLS 1.3, ALPN
+  `abcp-builder/1`, serve's Ed25519 key pinned.
+- `internal/builderpool`: the pool file, the listener (peer and own-address check before TLS), registration with §3.4's
+  comparisons and the packer's manifest, the registry and heartbeats, the generation, epochs and lease files, the local
+  socket (`SO_PEERCRED` and the run's active owner lease), the relay with its epoch checks in both directions, and
+  abcp run's client of the socket.
+- `internal/builder` (`abcp builder`): the start checks, hello, heartbeats, the 60 s watchdog and reconnects, the state
+  and notice files, a dispatch's staging, the folder from the bundle (`run.MakeBuilderFolder`, the same checks as
+  `cloneRepository`), the wall from its own file and `Wall.Check`, the engine's command with `supervisor.Runner`, its
+  output, exit, cancel and release.
+- `internal/run`: `SetBuilderDispatch`, the dispatchable test, the local-or-builder choice, `walledRun.dispatchSpec`,
+  the lease as the engine's runner, the remote start evidence and the metadata's `builder`, and the PR 2 stop.
+- `cmd/abcp`: `serve --builder-pool-file`, `run --builder-dispatch-socket`, `builder`.
+
+Decisions the code took where the plan was silent or wrong (recorded above):
+- The plan copy is a `files` entry of role `plan_copy`; Ralphex's settings folder and the session folder are `folders`;
+  no `secrets` stream exists, since the only sign-in a builder gets is made from the key alone (`sign_in`).
+- The dispatch carries no `deadline` (no clock compared across machines); `repository` gains `run_branch`.
+- Frame times are RFC 3339 strings (`strictjson` reads a time as an object).
+- The ledger's reasons are upper-case codes (`BUILDER_BRING_BACK_UNAVAILABLE`, `BUILDER_LOST`,
+  `BUILDER_OUTPUT_INCOMPLETE`, `BUILDER_PREPARE_FAILED`); the words go in the failure-reason evidence.
+- A run holding a lease that asks again gets `no_builder` `held`; a release before anything reached the builder frees
+  the slot at once; the run may send `stale`, which serve records and drops.
+- A connection lost ends every dispatch on the builder at once (PR 2 resumes nothing); the 60 s watchdog covers a
+  connection that stays open without acks.
+- `"dispatch": true` makes the pool file not load (`ready=false`), as any other file that does not check, rather than a
+  usage error.
+- Exit code 4 is new: refused for what only a new image fixes; 3 is what a re-sync fixes.
+
+Stream B's code review at `cce5364` (one serious finding, two moderate, five minor), each fixed in its own commit with
+a test that reproduced it first:
+1. Connections before hello were unlimited and cost memory before authentication: a connection now holds its pending
+   slot until its hello is answered, a peer holds at most 2 connections, and the first frame is read with a 16 KiB cap
+   and no body, refused before allocation (4 KiB, as proposed, would refuse a live hello of about 5 KiB).
+2. A dispatch the builder refused or dropped kept its slot: serve frees a current lease on a stale from its own builder,
+   and the builder answers `released` to a release of a dispatch it does not hold.
+3. A release during prepare left an unmarked folder and the builder then would not start: `remove` waits for prepare,
+   no folder is made after the dispatch's context ended, and the marker goes only with the folder.
+4. A temporary accept error ended the listener with no log: retried with backoff, logged once a minute.
+5. The runtime folder is checked to be tmpfs.
+6. serve's own addresses are read again every 30 s.
+7. The relay holds each run to its credit; a run past it loses only its own relay.
+8. A notice's kind is checked and logged quoted.
+
+Stream B's re-check at `8dd3d94`: the live manifest's `wall` file role is read (it refused every builder), with the wall
+file checked against `wall_file_sha256`, and the manifest is read once through `O_NOFOLLOW` within its limit; a release
+of a dropped dispatch says `removed: false` while its run's folder is still there; the relay counts credit only on the
+dispatch's declared streams, with a total per lease (half the builder's queue shared by its slots); the previous start's
+leases are kept aside.
