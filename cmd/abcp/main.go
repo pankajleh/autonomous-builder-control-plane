@@ -122,6 +122,10 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return recoveryInspectCommand(args[1:], stdout, stderr)
 	case "recovery-resume":
 		return recoveryResumeCommand(args[1:], stdout, stderr)
+	case "relocate-manifest":
+		return relocateManifestCommand(args[1:], stdout, stderr)
+	case "relocate":
+		return relocateCommand(args[1:], stdout, stderr)
 	default:
 		usage(stderr)
 		return 2
@@ -1357,7 +1361,7 @@ func loadManifest(path string) (authority.Manifest, error) {
 }
 
 func usage(writer io.Writer) {
-	fmt.Fprintln(writer, "usage: abcp <version|validate-transition|context-build|context-verify|governance-*-validate|governance-lease-issue|run|serve|build-wall-probe|lane-keys|recovery-inspect|recovery-resume>")
+	fmt.Fprintln(writer, "usage: abcp <version|validate-transition|context-build|context-verify|governance-*-validate|governance-lease-issue|run|serve|build-wall-probe|lane-keys|recovery-inspect|recovery-resume|relocate-manifest|relocate>")
 }
 
 // stringList is a repeatable flag: --canary, --git-gc-repository, --session-logs-dir, --lane-session-logs-dir.

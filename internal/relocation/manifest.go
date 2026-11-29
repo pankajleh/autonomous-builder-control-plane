@@ -1,0 +1,127 @@
+// Package relocation moves a service root to another disk (docs/plans/relocate-service-root.md). relocate-manifest,
+// run where the root's anchors were written with its ABCP stopped, records every object the anchors and the catalog
+// cover; relocate, run where the root was copied to, checks the copy against that record and rewrites every anchor
+// for the objects' new devices and inodes, all or nothing, then records the move in the root's relocation ledger.
+package relocation
+
+import (
+	"errors"
+
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/anchor"
+)
+
+const (
+	ManifestKind = "ServiceRootRelocationManifestV1"
+	RecordKind   = "ServiceRootRelocationV1"
+	PendingKind  = "ServiceRootRelocationPendingV1"
+
+	// MaxManifestBytes bounds a manifest read back from disk.
+	MaxManifestBytes = 512 << 20
+	// MaxObjects bounds the objects one manifest may list.
+	MaxObjects = 4_000_000
+
+	NamespaceServiceRoot = "service-root"
+	NamespaceRunLedger   = "run-ledger"
+
+	TypeDirectory = "directory"
+	TypeFile      = "file"
+)
+
+var (
+	// ErrRefused is a relocation or manifest that was refused before anything was written.
+	ErrRefused = errors.New("refused")
+	// ErrNothingToRelocate is a root still on the disk its anchors were written on.
+	ErrNothingToRelocate = errors.New("the service root is still where its anchors were written: nothing to relocate")
+	// ErrUndone is a relocation whose check failed after the swap; every anchor was put back as it was copied.
+	ErrUndone = errors.New("the relocated root did not open as ABCP opens it, so every anchor was put back as copied")
+)
+
+// Manifest is everything relocate checks a moved root against.
+type Manifest struct {
+	Kind          string             `json:"kind"`
+	SchemaVersion int                `json:"schema_version"`
+	CreatedAt     string             `json:"created_at"`
+	ServiceRoot   string             `json:"service_root"`
+	Root          anchor.Identity    `json:"root"`
+	UID           int                `json:"uid"`
+	BootID        string             `json:"boot_id"`
+	Command       []string           `json:"command"`
+	Namespaces    []Namespace        `json:"namespaces"`
+	TopLevel      []Entry            `json:"top_level"`
+	Objects       []Object           `json:"objects"`
+	Anchors       []Anchor           `json:"anchors"`
+	Identities    []RecordedIdentity `json:"identities"`
+	Heads         []Head             `json:"heads"`
+}
+
+// Namespace is one anchored tree: the service root (only its anchored parts) or one registered run's ledger directory.
+type Namespace struct {
+	Kind  string `json:"kind"`
+	Path  string `json:"path"`
+	RunID string `json:"run_id,omitempty"`
+}
+
+// Object is one directory or file in a namespace. Path is relative to the namespace, "." for the namespace itself.
+type Object struct {
+	Namespace int               `json:"ns"`
+	Path      string            `json:"path"`
+	Type      string            `json:"type"`
+	Mode      string            `json:"mode"`
+	UID       int               `json:"uid"`
+	Size      int64             `json:"size"`
+	SHA256    string            `json:"sha256,omitempty"`
+	Device    uint64            `json:"device"`
+	Inode     uint64            `json:"inode"`
+	Xattrs    map[string]string `json:"xattrs,omitempty"`
+}
+
+// Entry is one name at the top of the service root.
+type Entry struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
+// Anchor is one anchor as it was written: a file's bytes, or one extended attribute.
+type Anchor struct {
+	Kind   string `json:"kind"`
+	Path   string `json:"path"`
+	Xattr  string `json:"xattr,omitempty"`
+	SHA256 string `json:"sha256"`
+}
+
+// RecordedIdentity is the identity the anchors record for one object.
+type RecordedIdentity struct {
+	Path   string `json:"path"`
+	Device uint64 `json:"device"`
+	Inode  uint64 `json:"inode"`
+}
+
+// Head is one chain's or journal's head.
+type Head struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+// Options name a relocation's root and manifest and the command that asked for it.
+type Options struct {
+	ServiceRoot string
+	Manifest    string
+	Out         string
+	Command     []string
+}
+
+// Summary is what a manifest or a relocation reports.
+type Summary struct {
+	ServiceRoot    string
+	ManifestSHA256 string
+	OldRoot        anchor.Identity
+	NewRoot        anchor.Identity
+	Namespaces     int
+	Objects        int
+	Bytes          int64
+	Anchors        int
+	Files          int
+	Attributes     int
+	Sequence       int
+	Recovered      string
+}

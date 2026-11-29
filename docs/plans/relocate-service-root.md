@@ -1,6 +1,6 @@
 # Moving a service root to another disk: `abcp relocate-manifest` and `abcp relocate`
 
-Status: **designed**, 2026-11-29, not built. Exact base: `0f5435a` (#211). Repo C's design note `AWS_MOVE.md` and
+Status: **built**, 2026-11-29, not deployed. Exact base: `0f5435a` (#211). Repo C's design note `AWS_MOVE.md` and
 `docs/operator/AWS_MOVE_STREAM_A_A2_A3.md` §4 (Deployflix moves from the VPS to an AWS host).
 
 ## Why
@@ -62,8 +62,9 @@ the root or a ledger directory; it is created `0600`.
 
 1. **It refuses while an ABCP holds the root.** It takes, without waiting, the locks `abcp serve` holds for its life
    (`activity.namespace.json`, `activity/.lock`, `previews/owner.lock`, `activity-sidecars/.lock`) and the ones every
-   catalog and journal operation takes (the root directory's lock, `catalog/.lock`, `actions/.lock`), and holds them to
-   the end. An owner lease in `active/` whose process is alive (`runtimecatalog.VerifyLiveOwner`) refuses it too.
+   catalog, journal and resource-guard operation takes (the root directory's lock, `catalog/.lock`, `actions/.lock`,
+   `read-model-resource-guard/`), and holds them to the end. An owner lease in `active/` whose process is alive
+   (`runtimecatalog.VerifyLiveOwner`) refuses it too.
 2. **It checks that the root is whole where it is.** Every anchor above is read, decoded and checked by the package that
    owns it, against the objects it names, and encoded again from those objects. Each must come out byte for byte as it
    is stored. This proves the root opens, and that `relocate` will write anchors in exactly the format ABCP reads.
@@ -98,28 +99,33 @@ ABCP's records name absolute paths (ledgers, evidence, the product repository), 
    - the anchors are read and checked again by their own packages (every hash chain, every identity digest, every record
      against the object it names), with the manifest's identities, and their heads are the manifest's.
 4. **It rewrites every anchor, all or nothing,** under those locks:
-   1. *Stage.* Each anchor file is written whole to a new file beside it (`.relocate-new.<n>`, `0600`, synced); its new
-      inode is known before any content that records it is computed. Each attribute's old and new bytes are kept.
-      `relocation/pending.json` lists every change (paths, staged and backup names, old and new SHA-256, attribute
-      bytes), synced.
+   1. *Stage.* Each anchor file is written whole to a new file on its own filesystem, outside every directory an
+      anchor's owner lists: `relocation/work/<n>.new` in the service root, or `.relocate-<n>.new` in the run's ledger
+      directory for a ledger's anchors (`0600`, synced). The staged files are created first, so their inodes are known
+      before any content that records them is computed. `relocation/pending.json` lists every change (paths, staged
+      and backup names and identities, old and new SHA-256, each attribute's old and new bytes) and is synced before
+      the first staged file exists.
    2. *Commit.* `relocation/applying` is created and synced. From here on every open of the catalog, the journal and the
       resource guard refuses ("a relocation of this service root is in progress"), so no ABCP sees a mix.
-   3. *Swap.* Each anchor file is renamed to `.relocate-old.<n>` and its staged file renamed into its place; each
-      attribute is set. A crash before the commit leaves every anchor as copied (the next `relocate` discards the stage
-      and starts again); a crash after it is finished by the next `relocate`, which moves every file and attribute to the
-      new set, whatever step it stopped at.
+   3. *Swap.* Each anchor file is renamed to its backup name (`…old`) and its staged file renamed into its place, each
+      rename synced; each attribute is set. A crash before the commit leaves every anchor as copied (the next
+      `relocate` discards the stage and starts again); a crash after it is finished by the next `relocate`, which moves
+      every file and attribute to the new set, whatever step it stopped at, and refuses any state it did not leave.
    4. *Check.* `relocation/applying` is removed and the root is opened as ABCP opens it: `runtimecatalog.Open` and
       every run, attempt and registration; the action journal; the resource guard; the activity store and every run's
-      log; each run's ledger by its registered generation and its run-transition namespace. A failure puts every old
-      file and attribute back (the `.relocate-old` files are the copied objects themselves) and reports it.
-   5. *Record.* The `.relocate-old` files are removed and the move is appended to ABCP's own relocation ledger.
+      log; each run's ledger by its registered generation and its run-transition locks. A failure puts every old file
+      and attribute back (the backups are the copied objects themselves, inodes included) and reports it.
+   5. *Record.* The move is appended to ABCP's own relocation ledger, then the backups and `pending.json` are removed.
+      A crash after the record only finishes the clean-up; the move is recorded once.
 5. **The record.** `relocation/history.jsonl` (a hash chain, with `relocation/head`) gets one
    `ServiceRootRelocationV1` line: the sequence and prior record's SHA-256, when, the command and its arguments, the
    manifest's SHA-256 and creation time, the root's old and new device and inode, how many objects and anchors, each
    head's old and new value, and the SHA-256 of `relocation/<seq>.identities.json`, which lists every object's old and
    new device and inode. The manifest is kept as `relocation/<seq>.manifest.json`.
 
-Afterwards `abcp serve` opens the root as before.
+Afterwards `abcp serve` opens the root as before. `abcp relocate` exits 0 when relocated, 3 when there was nothing to
+relocate and 1 when refused or undone; it prints the root, the manifest's SHA-256, the old and new root identities,
+the objects checked, the files and attributes rewritten and the record's sequence.
 
 ## What a move still changes
 
@@ -132,6 +138,9 @@ Afterwards `abcp serve` opens the root as before.
   detail as unknown. Move with no build running.
 - **Docker.** A hosted app's data volumes and the preview images live in Docker, not in the root; the move copies them on
   its own. Previews of the old host are ended as at every restart.
+- **The new host's filesystem.** Activity anchors its logs by birth time (`statx`) and inode generation
+  (`FS_IOC_GETVERSION`) as well as device and inode. ext4, the VPS's, has both; on a filesystem without them
+  `relocate` refuses, and ABCP's activity store could not anchor a log there anyway. Check the AWS volume is ext4.
 
 ## Preview proofs say why they failed
 
@@ -149,18 +158,27 @@ endpoint or a path, nor a command's output.
 
 ## Tests
 
-- `internal/relocation`: a root built by the real packages (catalog with runs and attempts, journal with actions in two
-  runs, resource guard, activity logs, ledgers with run-transition locks), copied to the same path with new inodes,
-  relocates; afterwards the catalog, journal, guard, activity store and ledgers open, and `relocate-manifest` of the
-  moved root is accepted by itself. A tampered file, a missing and an extra object, two swapped directories, a symlink, a
-  wrong mode, a lost extended attribute and a manifest from another root: each refused, the root unchanged byte for byte
-  and inode for inode. A held lock and a live owner: refused. The root still on its own disk: exit 3, nothing written.
-  A crash at every step of the swap (a subprocess that exits there): before the commit the root is exactly as copied,
-  after it every open refuses until the next `relocate` finishes; never a mix. A failed check puts the copied objects
-  back. The relocation ledger's chain and identities.
-- The owning packages: each planner re-encodes a live root byte for byte; the gate refuses the catalog, journal and
-  guard while `relocation/applying` exists.
-- `internal/preview`: the reason line for each step, and that it holds no path, ID or endpoint.
+- `internal/relocation`: a runtime folder built by the real packages (a catalog with runs, attempts and retired owner
+  leases; the journal with an action in each run; the resource guard; activity logs; each run's ledger with a
+  transition and its run-transition lock) is copied to the same path with new inodes, as `rsync -aX` to another host
+  would, and relocates. It did not open before; afterwards the catalog, journal, guard, activity store and ledgers open,
+  and take new writes (an attempt, a resumed run's registration, a ledger transition, an action, an activity event);
+  the moved root's own `relocate-manifest` is accepted. A tampered file, a missing object, an extra object (in the root
+  and in a ledger), two swapped directories, a symlink, a wrong file or directory mode, a lost extended attribute (and
+  the root's), a manifest from another root and an unprotected manifest: each refused, with the runtime folder
+  unchanged object for object, inodes included. A held lock (the root's, the catalog's, the journal's, the activity
+  store's), `serve`'s activity store and a live run owner: refused. The root still on its own disk: nothing to
+  relocate, nothing written. A crash (a subprocess that exits there) at each of 12 steps, from the first record to the
+  clean-up: ungated, the root's anchors are all as copied or all new, never a mix; gated, the catalog and journal refuse
+  to open; the next `relocate` finishes it, records it once and the root opens. A failed check puts the copied objects
+  back exactly, and `relocate` then succeeds.
+- `internal/runtimecatalog`: a history mixing a legacy V1 line with V2 lines re-encodes byte for byte and relocates,
+  the legacy line kept legacy; an unfinished issuance is refused.
+- `internal/activity`: a log with a provider proof, a registration that changes with the move and a sidecar folder
+  left by a stopped controller relocate; the events and proof come across, and the next start removes the folder.
+- `cmd/abcp`: `relocate-manifest` and `relocate` exit codes (0, 1, 2, 3).
+- `internal/preview`: the reason line for each step (host support, runtime, source mount, pages, volume, start,
+  isolation, health, cleanup, a spent deadline), holding no path or ID; a proved profile logs nothing.
 
 ## Rehearsal 2 (each step after the owner's word)
 

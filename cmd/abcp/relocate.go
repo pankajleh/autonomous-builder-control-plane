@@ -1,0 +1,67 @@
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/relocation"
+)
+
+// relocateManifestCommand records a service root where its anchors were written, with its ABCP stopped
+// (docs/plans/relocate-service-root.md). It writes only --out.
+func relocateManifestCommand(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("relocate-manifest", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	root := flags.String("service-root", "", "canonical service root, with its ABCP stopped")
+	out := flags.String("out", "", "manifest file to create (0600); it must not exist and not be inside the root")
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	if flags.NArg() != 0 || *root == "" || *out == "" {
+		fmt.Fprintln(stderr, "usage: abcp relocate-manifest --service-root <root> --out <file>")
+		return 2
+	}
+	summary, err := relocation.WriteManifest(relocation.Options{ServiceRoot: *root, Out: *out,
+		Command: append([]string{"abcp", "relocate-manifest"}, args...)})
+	if err != nil {
+		fmt.Fprintf(stderr, "abcp relocate-manifest: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "abcp relocate-manifest root=%s root_identity=%s namespaces=%d objects=%d bytes=%d anchors=%d manifest_sha256=%s\n",
+		summary.ServiceRoot, summary.OldRoot, summary.Namespaces, summary.Objects, summary.Bytes, summary.Anchors, summary.ManifestSHA256)
+	return 0
+}
+
+// relocateCommand checks a service root copied to this disk against its manifest and rewrites every anchor for the
+// objects' new devices and inodes, all or nothing (docs/plans/relocate-service-root.md). Exit 3: nothing to relocate.
+func relocateCommand(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("relocate", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	root := flags.String("service-root", "", "canonical service root, copied here at the same path, with no ABCP running on it")
+	manifest := flags.String("manifest", "", "the manifest relocate-manifest wrote where the root's anchors were written")
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	if flags.NArg() != 0 || *root == "" || *manifest == "" {
+		fmt.Fprintln(stderr, "usage: abcp relocate --service-root <root> --manifest <file>")
+		return 2
+	}
+	summary, err := relocation.Relocate(relocation.Options{ServiceRoot: *root, Manifest: *manifest,
+		Command: append([]string{"abcp", "relocate"}, args...)})
+	if summary.Recovered != "" {
+		fmt.Fprintf(stderr, "abcp relocate: %s\n", summary.Recovered)
+	}
+	switch {
+	case errors.Is(err, relocation.ErrNothingToRelocate):
+		fmt.Fprintf(stderr, "abcp relocate: %v (device %d inode %d)\n", err, summary.NewRoot.Device, summary.NewRoot.Inode)
+		return 3
+	case err != nil:
+		fmt.Fprintf(stderr, "abcp relocate: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "abcp relocate root=%s manifest_sha256=%s old_root=%s new_root=%s objects=%d files=%d xattrs=%d record=%d\n",
+		summary.ServiceRoot, summary.ManifestSHA256, summary.OldRoot, summary.NewRoot, summary.Objects, summary.Files, summary.Attributes, summary.Sequence)
+	return 0
+}

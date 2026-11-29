@@ -20,6 +20,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/anchor"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/recovery"
 )
 
@@ -174,6 +175,11 @@ func Open(root string) (*Catalog, error) {
 		return nil, errors.New("open service root safely")
 	}
 	if err := validateDirectoryFD(fd, true); err != nil {
+		syscall.Close(fd)
+		return nil, err
+	}
+	// A relocation swapping this root's anchors (docs/plans/relocate-service-root.md) keeps every open out until done.
+	if err := anchor.InProgress(fd); err != nil {
 		syscall.Close(fd)
 		return nil, err
 	}
