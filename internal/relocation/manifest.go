@@ -106,8 +106,11 @@ type Head struct {
 type Options struct {
 	ServiceRoot string
 	Manifest    string
-	Out         string
-	Command     []string
+	// ExpectManifestSHA256 is the manifest's SHA-256 as relocate-manifest printed it, carried apart from the manifest:
+	// an edited manifest is refused, even with a matching edit to the copy.
+	ExpectManifestSHA256 string
+	Out                  string
+	Command              []string
 }
 
 // Summary is what a manifest or a relocation reports.

@@ -257,31 +257,57 @@ func topLevel(root string) ([]Entry, error) {
 	return entries, nil
 }
 
-// lockSet holds, without waiting, every lock an ABCP holds for its life in a service root and every lock its catalog,
-// journal and resource guard take for an operation, so no ABCP starts while it is held.
-type lockSet struct{ files []*os.File }
+// lockNames are every lock an ABCP holds for its life in a service root and every lock its catalog, journal and
+// resource guard take for an operation. relocate holds them all, but lets go of those its own check of the moved root
+// takes (check), while the relocation gate keeps every ABCP out; the others it holds from start to end.
+var lockNames = []struct {
+	name  string
+	check bool
+}{
+	{".", true}, {"catalog/.lock", true}, {"actions/.lock", true}, {"activity.namespace.json", true}, {"activity/.lock", true},
+	{actioncontrol.ResourceGuardDirectory, true}, {activity.SidecarDirectory + "/.lock", false}, {"previews/owner.lock", false},
+}
+
+type heldLock struct {
+	name  string
+	check bool
+	file  *os.File
+}
+
+type lockSet struct {
+	root  string
+	files []heldLock
+}
+
+func lockOne(root, name string) (*os.File, error) {
+	file, err := anchor.OpenNoFollow(filepath.Join(root, name))
+	if errors.Is(err, syscall.ENOENT) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, refused("%s cannot be opened to lock: %v", filepath.Join(root, name), err)
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		file.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, refused("an ABCP holds %s in %s: stop it first", name, root)
+		}
+		return nil, refused("%s cannot be locked: %v", filepath.Join(root, name), err)
+	}
+	return file, nil
+}
 
 func acquireLocks(root string) (*lockSet, error) {
-	locks := &lockSet{}
-	for _, name := range []string{".", "catalog/.lock", "actions/.lock", "activity.namespace.json", "activity/.lock",
-		activity.SidecarDirectory + "/.lock", "previews/owner.lock", actioncontrol.ResourceGuardDirectory} {
-		file, err := anchor.OpenNoFollow(filepath.Join(root, name))
-		if errors.Is(err, syscall.ENOENT) {
-			continue
-		}
+	locks := &lockSet{root: root}
+	for _, item := range lockNames {
+		file, err := lockOne(root, item.name)
 		if err != nil {
 			locks.release()
-			return nil, refused("%s cannot be opened to lock: %v", filepath.Join(root, name), err)
+			return nil, err
 		}
-		if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-			file.Close()
-			locks.release()
-			if errors.Is(err, syscall.EWOULDBLOCK) {
-				return nil, refused("an ABCP holds %s in %s: stop it first", name, root)
-			}
-			return nil, refused("%s cannot be locked: %v", filepath.Join(root, name), err)
+		if file != nil {
+			locks.files = append(locks.files, heldLock{name: item.name, check: item.check, file: file})
 		}
-		locks.files = append(locks.files, file)
 	}
 	if err := refuseLiveOwners(root); err != nil {
 		locks.release()
@@ -290,13 +316,44 @@ func acquireLocks(root string) (*lockSet, error) {
 	return locks, nil
 }
 
+// releaseForCheck lets go of the locks the check of the moved root takes itself.
+func (l *lockSet) releaseForCheck() {
+	kept := l.files[:0]
+	for _, held := range l.files {
+		if held.check {
+			_ = syscall.Flock(int(held.file.Fd()), syscall.LOCK_UN)
+			_ = held.file.Close()
+			continue
+		}
+		kept = append(kept, held)
+	}
+	l.files = kept
+}
+
+// reacquire takes again, without waiting, the locks the check let go of.
+func (l *lockSet) reacquire() error {
+	for _, item := range lockNames {
+		if !item.check {
+			continue
+		}
+		file, err := lockOne(l.root, item.name)
+		if err != nil {
+			return err
+		}
+		if file != nil {
+			l.files = append(l.files, heldLock{name: item.name, check: true, file: file})
+		}
+	}
+	return refuseLiveOwners(l.root)
+}
+
 func (l *lockSet) release() {
 	if l == nil {
 		return
 	}
-	for _, file := range l.files {
-		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
-		_ = file.Close()
+	for _, held := range l.files {
+		_ = syscall.Flock(int(held.file.Fd()), syscall.LOCK_UN)
+		_ = held.file.Close()
 	}
 	l.files = nil
 }
@@ -388,6 +445,9 @@ func (t *moveTranslator) Open(path string) (*os.File, error) {
 	return anchor.OpenNoFollow(path)
 }
 
+// maxPlanBytes bounds the anchor bytes a plan holds in memory.
+const maxPlanBytes = 512 << 20
+
 // planAll asks every owner of anchors for its plan: the catalog first, whose relocated registrations the run ledgers
 // and the activity store need.
 func planAll(root string, t anchor.Translator) (anchor.Plan, []runtimecatalog.RelocatedRun, error) {
@@ -427,10 +487,17 @@ func planAll(root string, t anchor.Translator) (anchor.Plan, []runtimecatalog.Re
 		}
 		return plan.Changes[i].Xattr < plan.Changes[j].Xattr
 	})
-	for index := 1; index < len(plan.Changes); index++ {
-		if plan.Changes[index].Path == plan.Changes[index-1].Path && plan.Changes[index].Xattr == plan.Changes[index-1].Xattr {
-			return plan, nil, refused("two anchors claim %s %s", plan.Changes[index].Path, plan.Changes[index].Xattr)
+	held := 0
+	for index, change := range plan.Changes {
+		if index > 0 && change.Path == plan.Changes[index-1].Path && change.Xattr == plan.Changes[index-1].Xattr {
+			return plan, nil, refused("two anchors claim %s %s", change.Path, change.Xattr)
 		}
+		held += len(change.Old) + len(change.New)
+	}
+	// Activity logs are re-chained when they are written; every other anchor's new bytes are held. ABCP's own limits
+	// keep them far below this; the live root holds a few MiB.
+	if held > maxPlanBytes {
+		return plan, nil, refused("the anchors to rewrite hold %d bytes, over the %d this relocation holds in memory", held, maxPlanBytes)
 	}
 	return plan, runs, nil
 }

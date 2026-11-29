@@ -3,7 +3,6 @@
 package activity
 
 import (
-	"bytes"
 	"context"
 	"io"
 	"os"
@@ -61,17 +60,30 @@ func copyRoot(t *testing.T, source, target string) {
 	}
 }
 
+func unchanged(t *testing.T, change anchor.Change) bool {
+	t.Helper()
+	content, err := change.Content()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return anchor.SHA256(content) == change.OldSHA256
+}
+
 func applyChanges(t *testing.T, plan anchor.Plan) {
 	t.Helper()
 	for _, change := range plan.Changes {
 		if change.Xattr != "" {
 			t.Fatalf("activity keeps no extended attribute, got %s", change.Xattr)
 		}
+		content, err := change.Content()
+		if err != nil {
+			t.Fatal(err)
+		}
 		file, err := os.OpenFile(change.Path, os.O_WRONLY|os.O_TRUNC, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := file.Write(change.New); err != nil {
+		if _, err := file.Write(content); err != nil {
 			t.Fatal(err)
 		}
 		file.Close()
@@ -121,7 +133,7 @@ func TestTheActivityStoreAndSidecarsRelocate(t *testing.T) {
 	kinds := map[string]bool{}
 	for _, change := range plan.Changes {
 		kinds[change.Kind] = true
-		if !bytes.Equal(change.Old, change.New) {
+		if !unchanged(t, change) {
 			t.Fatalf("%s %s does not re-encode byte for byte where it was written", change.Kind, change.Path)
 		}
 	}
@@ -139,6 +151,9 @@ func TestTheActivityStoreAndSidecarsRelocate(t *testing.T) {
 		s.Close()
 		t.Fatal("a copied activity store opened before it was relocated")
 	}
+	if err := VerifyRelocatedSidecars(root); err == nil {
+		t.Fatal("a copied sidecar owner record checked before it was relocated")
+	}
 	runs["run-1"] = runtimecatalog.RelocatedRun{Component: "run-1", Old: old, New: moved}
 	plan, err = RelocationPlan(root, runs, movedTranslator{root: root, old: root + ".old"})
 	if err != nil {
@@ -147,6 +162,9 @@ func TestTheActivityStoreAndSidecarsRelocate(t *testing.T) {
 	applyChanges(t, plan)
 	if err := VerifyRelocatedStore(root, []runtimecatalog.RunRegistrationV1{moved}); err != nil {
 		t.Fatal(err)
+	}
+	if err := VerifyRelocatedSidecars(root); err != nil {
+		t.Fatal("the relocated sidecar owner record:", err)
 	}
 	store, err = OpenStore(root + "/activity")
 	if err != nil {

@@ -74,6 +74,19 @@ func copyServiceRoot(t *testing.T, source, target string) {
 	}
 }
 
+// unchanged reports whether a change writes back exactly the bytes it read.
+func unchanged(t *testing.T, change anchor.Change) bool {
+	t.Helper()
+	content, err := change.Content()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if change.Xattr != "" {
+		return bytes.Equal(change.Old, content)
+	}
+	return anchor.SHA256(content) == change.OldSHA256
+}
+
 func applyPlan(t *testing.T, plan anchor.Plan) {
 	t.Helper()
 	for _, change := range plan.Changes {
@@ -147,7 +160,7 @@ func TestACatalogWithLegacyAndCurrentHistoryRecordsRelocates(t *testing.T) {
 		t.Fatal(runs, err)
 	}
 	for _, change := range plan.Changes {
-		if !bytes.Equal(change.Old, change.New) {
+		if !unchanged(t, change) {
 			t.Fatalf("%s %s does not re-encode byte for byte where it was written", change.Kind, change.Path)
 		}
 	}
@@ -177,7 +190,7 @@ func TestACatalogWithLegacyAndCurrentHistoryRecordsRelocates(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, change := range again.Changes {
-		if !bytes.Equal(change.Old, change.New) {
+		if !unchanged(t, change) {
 			t.Fatalf("%s %s after relocation is not what the catalog writes", change.Kind, change.Path)
 		}
 	}

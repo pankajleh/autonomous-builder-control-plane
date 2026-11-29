@@ -6,9 +6,12 @@
 package anchor
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 )
 
 // Identity is one object's device and inode.
@@ -56,13 +59,24 @@ func Translate(t Translator, path string, recorded Identity) (Identity, error) {
 }
 
 // Change is one anchor's bytes before and after: a file's whole content, or one extended attribute of a directory or
-// file when Xattr is set.
+// file when Xattr is set. A file's old bytes are kept only as their SHA-256; a large file (an activity log) keeps no
+// new bytes either, and Produce computes them when they are written, so a plan's memory stays bounded.
 type Change struct {
-	Kind  string
-	Path  string
-	Xattr string
-	Old   []byte
-	New   []byte
+	Kind      string
+	Path      string
+	Xattr     string
+	Old       []byte // an attribute's old value; nil for a file
+	OldSHA256 string
+	New       []byte
+	Produce   func() ([]byte, error)
+}
+
+// Content answers the change's new bytes.
+func (c Change) Content() ([]byte, error) {
+	if c.Produce != nil {
+		return c.Produce()
+	}
+	return c.New, nil
 }
 
 // Head is a hash chain's or journal's head before and after.
@@ -83,12 +97,23 @@ func (p *Plan) Add(other Plan) {
 	p.Heads = append(p.Heads, other.Heads...)
 }
 
+// SHA256 is the hex SHA-256 of data.
+func SHA256(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
 func (p *Plan) File(kind, path string, old, next []byte) {
-	p.Changes = append(p.Changes, Change{Kind: kind, Path: path, Old: old, New: next})
+	p.Changes = append(p.Changes, Change{Kind: kind, Path: path, OldSHA256: SHA256(old), New: next})
+}
+
+// LargeFile is a file whose new bytes produce computes when they are written.
+func (p *Plan) LargeFile(kind, path, oldSHA256 string, produce func() ([]byte, error)) {
+	p.Changes = append(p.Changes, Change{Kind: kind, Path: path, OldSHA256: oldSHA256, Produce: produce})
 }
 
 func (p *Plan) Attribute(kind, path, name string, old, next []byte) {
-	p.Changes = append(p.Changes, Change{Kind: kind, Path: path, Xattr: name, Old: old, New: next})
+	p.Changes = append(p.Changes, Change{Kind: kind, Path: path, Xattr: name, Old: old, OldSHA256: SHA256(old), New: next})
 }
 
 func (p *Plan) Head(name, old, next string) {
@@ -98,5 +123,31 @@ func (p *Plan) Head(name, old, next string) {
 // StateDirectory holds, in a service root, a relocation in progress and the record of every relocation.
 const StateDirectory = "relocation"
 
-// ApplyingName exists in StateDirectory from the commit of a relocation until its anchors are all in place.
+// ApplyingName exists in StateDirectory from the commit of a relocation until the move is recorded or undone. It holds
+// the relocation's token: every open of the root refuses while it exists, but in the process that called AllowCheck
+// with that token, which is relocate checking the root it is moving.
 const ApplyingName = "applying"
+
+var (
+	checkMu    sync.Mutex
+	checkToken string
+)
+
+// AllowCheck lets this process open a root whose relocation gate holds token, until the answered function is called.
+// Only relocate calls it, for the check that the moved root opens; an ABCP never does, so it stays out.
+func AllowCheck(token string) func() {
+	checkMu.Lock()
+	checkToken = token
+	checkMu.Unlock()
+	return func() {
+		checkMu.Lock()
+		checkToken = ""
+		checkMu.Unlock()
+	}
+}
+
+func allowedToken() string {
+	checkMu.Lock()
+	defer checkMu.Unlock()
+	return checkToken
+}

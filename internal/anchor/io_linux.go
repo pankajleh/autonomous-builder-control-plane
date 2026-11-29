@@ -112,7 +112,8 @@ func UserXattrs(fd int) (map[string][]byte, error) {
 	return result, nil
 }
 
-// InProgress refuses an open of a service root, given its pinned descriptor, while a relocation is swapping its anchors.
+// InProgress refuses an open of a service root, given its pinned descriptor, while a relocation's gate is up there, but
+// in the process checking that relocation (AllowCheck).
 func InProgress(rootFD int) error {
 	directory, err := syscall.Openat(rootFD, StateDirectory, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
@@ -126,8 +127,18 @@ func InProgress(rootFD int) error {
 	if errors.Is(err, syscall.ENOENT) {
 		return nil
 	}
-	if err == nil {
-		syscall.Close(marker)
+	if err != nil {
+		return ErrInProgress
 	}
-	return ErrInProgress
+	defer syscall.Close(marker)
+	token := allowedToken()
+	if token == "" {
+		return ErrInProgress
+	}
+	buffer := make([]byte, 129)
+	count, err := syscall.Read(marker, buffer)
+	if err != nil || count != len(token) || string(buffer[:count]) != token {
+		return ErrInProgress
+	}
+	return nil
 }

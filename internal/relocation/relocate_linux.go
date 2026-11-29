@@ -4,12 +4,17 @@ package relocation
 
 import (
 	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"syscall"
@@ -25,10 +30,15 @@ import (
 // boundaryHook is overridden only by the crash tests, which end the process at a named step.
 var boundaryHook = func(string) {}
 
-// verifyHook is overridden only by tests, to make the check after the swap fail.
+// verifyHook is overridden only by tests: it runs first in the check of the moved root.
 var verifyHook = func() error { return nil }
 
 var now = func() time.Time { return time.Now().UTC() }
+
+var digestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// recordName is a file the relocation ledger keeps for each move.
+var recordName = regexp.MustCompile(`^[0-9]{4}\.(identities|manifest)\.json$`)
 
 func bootID() string {
 	data, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
@@ -44,20 +54,20 @@ func WriteManifest(opts Options) (Summary, error) {
 	if err := canonicalRoot(root); err != nil {
 		return Summary{}, err
 	}
-	out, err := filepath.Abs(opts.Out)
-	if err != nil || opts.Out == "" {
-		return Summary{}, refused("--out must name a file")
+	out, err := resolveOut(opts.Out)
+	if err != nil {
+		return Summary{}, err
 	}
-	if _, err := os.Lstat(out); !errors.Is(err, os.ErrNotExist) {
-		return Summary{}, refused("%s already exists", out)
+	if within(root, out) {
+		return Summary{}, refused("--out %s is inside the service root, which the manifest covers", out)
 	}
 	locks, err := acquireLocks(root)
 	if err != nil {
 		return Summary{}, err
 	}
 	defer locks.release()
-	if _, err := lstat(filepath.Join(root, anchor.StateDirectory, "pending.json")); err == nil {
-		return Summary{}, refused("a relocation of %s is unfinished: run abcp relocate there first", root)
+	if err := checkStateForManifest(root); err != nil {
+		return Summary{}, err
 	}
 	translator := &liveTranslator{recorded: map[string]anchor.Identity{}}
 	plan, runs, err := planAll(root, translator)
@@ -65,7 +75,11 @@ func WriteManifest(opts Options) (Summary, error) {
 		return Summary{}, refused("%v", err)
 	}
 	for _, change := range plan.Changes {
-		if !bytes.Equal(change.Old, change.New) {
+		content, err := change.Content()
+		if err != nil {
+			return Summary{}, refused("%s %s%s: %v", change.Kind, change.Path, xattrSuffix(change.Xattr), err)
+		}
+		if sha256Hex(content) != change.OldSHA256 {
 			return Summary{}, refused("%s %s%s does not match its own root: it would not open here", change.Kind, change.Path, xattrSuffix(change.Xattr))
 		}
 	}
@@ -75,7 +89,7 @@ func WriteManifest(opts Options) (Summary, error) {
 	}
 	namespaces := append([]Namespace{{Kind: NamespaceServiceRoot, Path: root}}, ledgers...)
 	for _, namespace := range namespaces {
-		if relative, err := filepath.Rel(namespace.Path, out); err == nil && relative != ".." && !strings.HasPrefix(relative, "../") {
+		if within(namespace.Path, out) {
 			return Summary{}, refused("--out %s is inside %s, which the manifest covers", out, namespace.Path)
 		}
 	}
@@ -108,7 +122,7 @@ func WriteManifest(opts Options) (Summary, error) {
 		manifest.Identities = append(manifest.Identities, RecordedIdentity{Path: path, Device: identity.Device, Inode: identity.Inode})
 	}
 	for _, change := range plan.Changes {
-		manifest.Anchors = append(manifest.Anchors, Anchor{Kind: change.Kind, Path: change.Path, Xattr: change.Xattr, SHA256: sha256Hex(change.Old)})
+		manifest.Anchors = append(manifest.Anchors, Anchor{Kind: change.Kind, Path: change.Path, Xattr: change.Xattr, SHA256: change.OldSHA256})
 	}
 	manifest.Heads = heads(root, plan, scanned, namespaces)
 	data, err := json.Marshal(manifest)
@@ -121,6 +135,57 @@ func WriteManifest(opts Options) (Summary, error) {
 	}
 	return Summary{ServiceRoot: root, ManifestSHA256: sha256Hex(data), OldRoot: manifest.Root, Namespaces: len(namespaces),
 		Objects: len(scanned.objects), Bytes: scanned.bytes, Anchors: len(plan.Changes)}, nil
+}
+
+// resolveOut answers --out with its folder resolved through any symlink, so it cannot reach into a namespace that way.
+func resolveOut(out string) (string, error) {
+	if out == "" {
+		return "", refused("--out must name a file")
+	}
+	absolute, err := filepath.Abs(out)
+	if err != nil {
+		return "", refused("--out must name a file")
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(absolute))
+	if err != nil {
+		return "", refused("the folder of --out %s must exist: %v", out, err)
+	}
+	resolved := filepath.Join(parent, filepath.Base(absolute))
+	if _, err := os.Lstat(resolved); !errors.Is(err, os.ErrNotExist) {
+		return "", refused("%s already exists", resolved)
+	}
+	return resolved, nil
+}
+
+// checkStateForManifest refuses a root whose relocation folder holds anything but the record of finished moves.
+func checkStateForManifest(root string) error {
+	present, err := checkStateDirectory(root, false)
+	if err != nil || !present {
+		return err
+	}
+	names, err := readNames(stateDirectory(root))
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		switch {
+		case name == "history.jsonl" || name == "head" || recordName.MatchString(name):
+		case name == "work":
+			if left, err := readNames(workDirectory(root)); err != nil || len(left) != 0 {
+				return refused("%s holds files of an unfinished relocation: run abcp relocate there first", workDirectory(root))
+			}
+		default:
+			return refused("%s holds %s, from an unfinished relocation: run abcp relocate there first", stateDirectory(root), name)
+		}
+	}
+	history, err := anchor.ReadFile(filepath.Join(stateDirectory(root), "history.jsonl"), 64<<20)
+	if errors.Is(err, syscall.ENOENT) {
+		history = nil
+	} else if err != nil {
+		return refused("the relocation ledger cannot be read: %v", err)
+	}
+	_, _, err = checkHistory(root, history, nil)
+	return err
 }
 
 // canonicalRoot refuses a root that is not a canonical absolute path to a directory with no symlink on the way, as
@@ -229,6 +294,11 @@ func readManifest(path string) (Manifest, []byte, error) {
 			return Manifest{}, nil, refused("the manifest names %q, which escapes its namespace or is no directory or file", object.Path)
 		}
 	}
+	for _, item := range manifest.Anchors {
+		if !digestPattern.MatchString(item.SHA256) || !canonicalAbsolute(item.Path) {
+			return Manifest{}, nil, refused("the manifest names an anchor that is not a canonical path with a digest")
+		}
+	}
 	return manifest, data, nil
 }
 
@@ -243,11 +313,10 @@ func compare(manifest Manifest, scanned *scanner) error {
 	for _, object := range manifest.Objects {
 		expected[objectPath(manifest.Namespaces, object)] = object
 	}
-	for path, index := range scanned.byPath {
+	for path := range scanned.byPath {
 		if _, found := expected[path]; !found {
 			return refused("%s is not in the manifest (an extra object)", path)
 		}
-		_ = index
 	}
 	for path, want := range expected {
 		index, found := scanned.byPath[path]
@@ -281,7 +350,8 @@ func sameXattrs(a, b map[string]string) bool {
 	return true
 }
 
-// pending is the relocation in progress, kept in relocation/pending.json.
+// pending is the relocation in progress, kept in relocation/pending.json. relocate trusts none of it until it has
+// checked it against the manifest, the moved root and the plan's own staging names.
 type pending struct {
 	Kind           string          `json:"kind"`
 	SchemaVersion  int             `json:"schema_version"`
@@ -332,21 +402,43 @@ const (
 
 func stateDirectory(root string) string { return filepath.Join(root, anchor.StateDirectory) }
 
+func workDirectory(root string) string { return filepath.Join(stateDirectory(root), "work") }
+
 func pendingPath(root string) string { return filepath.Join(stateDirectory(root), "pending.json") }
 
 func applyingPath(root string) string {
 	return filepath.Join(stateDirectory(root), anchor.ApplyingName)
 }
 
-func ensureStateDirectory(root string) error {
-	if err := os.Mkdir(stateDirectory(root), 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-		return err
+// checkStateDirectory answers whether relocation/ exists, refusing one that is a symlink, another kind of object or not
+// a 0700 directory of the running user, and the same of its work folder. With create, it makes a missing one.
+func checkStateDirectory(root string, create bool) (bool, error) {
+	for _, path := range []string{stateDirectory(root), workDirectory(root)} {
+		stat, err := lstat(path)
+		if errors.Is(err, syscall.ENOENT) {
+			if !create {
+				if path == stateDirectory(root) {
+					return false, nil
+				}
+				continue
+			}
+			if err := os.Mkdir(path, 0o700); err != nil {
+				return false, err
+			}
+			if err := syncDirectory(filepath.Dir(path)); err != nil {
+				return false, err
+			}
+			if stat, err = lstat(path); err != nil {
+				return false, err
+			}
+		} else if err != nil {
+			return false, refused("%s cannot be read: %v", path, err)
+		}
+		if stat.Mode&syscall.S_IFMT != syscall.S_IFDIR || stat.Mode&0o7777 != 0o700 || int(stat.Uid) != os.Geteuid() {
+			return false, refused("%s is not a 0700 directory of the running user (a symlink or another object is refused)", path)
+		}
 	}
-	stat, err := lstat(stateDirectory(root))
-	if err != nil || stat.Mode&syscall.S_IFMT != syscall.S_IFDIR || stat.Mode&0o7777 != 0o700 || int(stat.Uid) != os.Geteuid() {
-		return refused("%s is not a 0700 directory of the running user", stateDirectory(root))
-	}
-	return syncDirectory(root)
+	return true, nil
 }
 
 // replaceFile writes data to path whole: a new file beside it, synced, renamed over it, and the directory synced.
@@ -371,6 +463,10 @@ func savePending(root string, record pending) error {
 }
 
 func loadPending(root string) (pending, bool, error) {
+	present, err := checkStateDirectory(root, false)
+	if err != nil || !present {
+		return pending{}, false, err
+	}
 	data, err := anchor.ReadFile(pendingPath(root), MaxManifestBytes)
 	if errors.Is(err, syscall.ENOENT) {
 		return pending{}, false, nil
@@ -379,7 +475,9 @@ func loadPending(root string) (pending, bool, error) {
 		return pending{}, false, refused("%s cannot be read: %v", pendingPath(root), err)
 	}
 	var record pending
-	if json.Unmarshal(data, &record) != nil || record.Kind != PendingKind || record.SchemaVersion != 1 {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&record) != nil || record.Kind != PendingKind || record.SchemaVersion != 1 {
 		return pending{}, false, refused("%s is not a relocation in progress", pendingPath(root))
 	}
 	return record, true, nil
@@ -396,12 +494,22 @@ func exists(path string) (bool, anchor.Identity, error) {
 	return true, identityOf(stat), nil
 }
 
+// fileSHA256 hashes a regular file, never through a symlink, without holding it.
 func fileSHA256(path string) (string, error) {
-	data, err := anchor.ReadFile(path, activity.MaxBytes+1)
+	file, err := anchor.OpenNoFollow(path)
 	if err != nil {
 		return "", err
 	}
-	return sha256Hex(data), nil
+	defer file.Close()
+	var stat syscall.Stat_t
+	if syscall.Fstat(int(file.Fd()), &stat) != nil || stat.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		return "", refused("%s is not a regular file", path)
+	}
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
 func setAttribute(path, name string, value []byte) error {
@@ -418,6 +526,23 @@ func setAttribute(path, name string, value []byte) error {
 
 func attribute(path, name string) ([]byte, bool, error) { return anchor.Xattr(path, name) }
 
+func newToken() (string, error) {
+	var random [16]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(random[:]), nil
+}
+
+// readToken answers the token in the relocation gate.
+func readToken(root string) (string, error) {
+	data, err := anchor.ReadFile(applyingPath(root), 128)
+	if err != nil || !regexp.MustCompile(`^[0-9a-f]{32}$`).Match(data) {
+		return "", refused("%s is not a relocation gate this relocate wrote", applyingPath(root))
+	}
+	return string(data), nil
+}
+
 // Relocate checks a moved root against its manifest and rewrites every anchor for the objects' new identities.
 func Relocate(opts Options) (Summary, error) {
 	root := opts.ServiceRoot
@@ -429,6 +554,12 @@ func Relocate(opts Options) (Summary, error) {
 		return Summary{}, err
 	}
 	manifestSHA := sha256Hex(manifestData)
+	if !digestPattern.MatchString(opts.ExpectManifestSHA256) {
+		return Summary{}, refused("--expect-manifest-sha256 must be the manifest's SHA-256 as relocate-manifest printed it")
+	}
+	if opts.ExpectManifestSHA256 != manifestSHA {
+		return Summary{}, refused("the manifest's SHA-256 is %s, not %s: it is not the manifest relocate-manifest wrote", manifestSHA, opts.ExpectManifestSHA256)
+	}
 	if manifest.ServiceRoot != root {
 		return Summary{}, refused("the manifest is for %s, not %s: a root is relocated at the same path", manifest.ServiceRoot, root)
 	}
@@ -438,52 +569,86 @@ func Relocate(opts Options) (Summary, error) {
 		return summary, err
 	}
 	defer func() { locks.release() }()
+	rootStat, err := lstat(root)
+	if err != nil {
+		return summary, refused("%v", err)
+	}
+	current := identityOf(rootStat)
+	summary.NewRoot = current
 	record, found, err := loadPending(root)
 	if err != nil {
 		return summary, err
 	}
-	if found {
-		if record.ManifestSHA256 != manifestSHA {
-			return summary, refused("a relocation of %s with another manifest (%s) is unfinished: run abcp relocate with that manifest", root, record.ManifestSHA256)
+	gated, _, err := exists(applyingPath(root))
+	if err != nil {
+		return summary, refused("%v", err)
+	}
+	if !found {
+		if gated {
+			return summary, refused("%s exists with no relocation in progress: it was not left by relocate", applyingPath(root))
 		}
-		switch record.State {
-		case stateStaging, statePrepared:
-			if marked, _, _ := exists(applyingPath(root)); marked && record.State == statePrepared {
-				summary.Recovered = "finished the swap an earlier relocate began"
-				if err := rollForward(root, record); err != nil {
-					return summary, err
-				}
-				return finish(root, record, manifestData, opts, locks, summary)
-			}
-			if err := discardStage(root, record); err != nil {
-				return summary, err
-			}
-			summary.Recovered = "discarded the stage of an earlier relocate that had not swapped anything"
-		case stateApplied:
-			summary.Recovered = "checked and recorded a swap an earlier relocate finished"
-			if err := rollForward(root, record); err != nil {
-				return summary, err
-			}
-			return finish(root, record, manifestData, opts, locks, summary)
-		case stateRollingBack:
-			if err := rollBack(root, record); err != nil {
-				return summary, err
-			}
-			return summary, fmt.Errorf("%w: an earlier relocate's check failed; its anchors are back as copied", ErrUndone)
-		default:
-			return summary, refused("%s is in an unknown state %q", pendingPath(root), record.State)
+		return relocate(root, manifest, manifestData, manifestSHA, opts, locks, summary)
+	}
+	if err := validatePending(root, manifest, manifestSHA, record, current); err != nil {
+		return summary, err
+	}
+	switch {
+	case record.State == stateStaging && !gated:
+		if err := discardStage(root, record); err != nil {
+			return summary, err
 		}
+		summary.Recovered = "discarded the stage of an earlier relocate that had not swapped anything"
+	case record.State == statePrepared && !gated:
+		if err := checkRecovery(root, manifest, record, false); err != nil {
+			return summary, err
+		}
+		if err := discardStage(root, record); err != nil {
+			return summary, err
+		}
+		summary.Recovered = "discarded the stage of an earlier relocate that had not swapped anything"
+	case (record.State == statePrepared || record.State == stateApplied) && gated:
+		if err := checkRecovery(root, manifest, record, true); err != nil {
+			return summary, err
+		}
+		token, err := readToken(root)
+		if err != nil {
+			return summary, err
+		}
+		summary.Recovered = "finished the swap an earlier relocate began"
+		if err := rollForward(root, record); err != nil {
+			return summary, err
+		}
+		return finish(root, record, manifestData, opts, locks, token, summary)
+	case record.State == stateApplied && !gated:
+		// The gate goes only after the move is recorded: what is left is the clean-up.
+		if err := checkRecovery(root, manifest, record, true); err != nil {
+			return summary, err
+		}
+		sequence, recorded, err := recordedSequence(root, record)
+		if err != nil {
+			return summary, err
+		}
+		if !recorded {
+			return summary, refused("%s is applied but neither gated nor recorded: it was not left by relocate", pendingPath(root))
+		}
+		summary.Recovered = "finished the clean-up of a recorded relocation"
+		return cleanUp(root, record, sequence, summary)
+	case record.State == stateRollingBack:
+		if err := checkRecovery(root, manifest, record, true); err != nil {
+			return summary, err
+		}
+		if err := rollBack(root, record); err != nil {
+			return summary, err
+		}
+		return summary, fmt.Errorf("%w: an earlier relocate's check failed; its anchors are back as copied", ErrUndone)
+	default:
+		return summary, refused("%s is in no state relocate leaves (%q, gated %t)", pendingPath(root), record.State, gated)
 	}
 	return relocate(root, manifest, manifestData, manifestSHA, opts, locks, summary)
 }
 
 func relocate(root string, manifest Manifest, manifestData []byte, manifestSHA string, opts Options, locks *lockSet, summary Summary) (Summary, error) {
-	rootStat, err := lstat(root)
-	if err != nil {
-		return summary, refused("%v", err)
-	}
-	newRoot := identityOf(rootStat)
-	summary.NewRoot = newRoot
+	newRoot := summary.NewRoot
 	if newRoot == manifest.Root {
 		for _, object := range manifest.Objects {
 			path := objectPath(manifest.Namespaces, object)
@@ -559,24 +724,33 @@ func relocate(root string, manifest Manifest, manifestData []byte, manifestSHA s
 			return summary, refused("the preview journal's head is not the manifest's: copy previews/ again")
 		}
 	}
-	var targets []anchor.Change
-	for _, change := range discovery.Changes {
-		if change.Xattr == "" {
-			targets = append(targets, change)
-		}
+	if err := sameAnchors(manifest, discovery); err != nil {
+		return summary, err
+	}
+	if _, err := checkStateDirectory(root, true); err != nil {
+		return summary, err
+	}
+	if left, err := readNames(workDirectory(root)); err != nil || len(left) != 0 {
+		return summary, refused("%s holds files no relocation in progress names", workDirectory(root))
 	}
 	record := pending{Kind: PendingKind, SchemaVersion: 1, State: stateStaging, ManifestSHA256: manifestSHA, StartedAt: now().Format(time.RFC3339Nano),
 		Command: opts.Command, OldRoot: manifest.Root, NewRoot: newRoot, Objects: len(scanned.objects)}
-	if err := ensureStateDirectory(root); err != nil {
-		return summary, err
-	}
-	for index, change := range targets {
-		stage, backup, err := workPaths(root, manifest.Namespaces, change.Path, index)
+	index := 0
+	for _, change := range discovery.Changes {
+		if change.Xattr != "" {
+			continue
+		}
+		stage, backup, err := workNames(root, manifest.Namespaces, change.Path, index)
 		if err != nil {
 			return summary, err
 		}
+		work, err := lstat(filepath.Dir(stage))
+		if err != nil || uint64(work.Dev) != translator.new[change.Path].Device {
+			return summary, refused("%s is not on the same filesystem as %s, where it would be staged", change.Path, filepath.Dir(stage))
+		}
 		record.Files = append(record.Files, pendingFile{Kind: change.Kind, Path: change.Path, Stage: stage, Backup: backup,
-			Original: translator.new[change.Path], OldSHA256: sha256Hex(change.Old)})
+			Original: translator.new[change.Path], OldSHA256: change.OldSHA256})
+		index++
 	}
 	if err := savePending(root, record); err != nil {
 		return summary, err
@@ -614,13 +788,17 @@ func relocate(root string, manifest Manifest, manifestData []byte, manifestSHA s
 	}
 	for index := range record.Files {
 		change, found := files[record.Files[index].Path]
-		if !found {
+		if !found || change.OldSHA256 != record.Files[index].OldSHA256 {
 			return summary, errors.Join(refused("the anchors to rewrite changed once staged"), discardStage(root, record))
 		}
-		if err := writeStaged(record.Files[index].Stage, record.Files[index].Staged, change.New); err != nil {
+		content, err := change.Content()
+		if err != nil {
+			return summary, errors.Join(refused("%v", err), discardStage(root, record))
+		}
+		if err := writeStaged(record.Files[index].Stage, record.Files[index].Staged, content); err != nil {
 			return summary, errors.Join(err, discardStage(root, record))
 		}
-		record.Files[index].NewSHA256 = sha256Hex(change.New)
+		record.Files[index].NewSHA256 = sha256Hex(content)
 	}
 	for _, directory := range stageDirectories(record) {
 		if err := syncDirectory(directory); err != nil {
@@ -642,14 +820,200 @@ func relocate(root string, manifest Manifest, manifestData []byte, manifestSHA s
 		return summary, errors.Join(err, discardStage(root, record))
 	}
 	boundaryHook("prepared")
-	if err := writeNewFile(applyingPath(root), nil); err != nil {
+	token, err := newToken()
+	if err != nil {
+		return summary, errors.Join(err, discardStage(root, record))
+	}
+	if err := writeNewFile(applyingPath(root), []byte(token)); err != nil {
 		return summary, errors.Join(err, discardStage(root, record))
 	}
 	boundaryHook("committed")
 	if err := rollForward(root, record); err != nil {
 		return summary, err
 	}
-	return finish(root, record, manifestData, opts, locks, summary)
+	return finish(root, record, manifestData, opts, locks, token, summary)
+}
+
+// sameAnchors checks that the plan rewrites exactly the anchors the manifest recorded, in its order: pending records
+// are checked against this order later.
+func sameAnchors(manifest Manifest, plan anchor.Plan) error {
+	if len(manifest.Anchors) != len(plan.Changes) {
+		return refused("the moved root holds %d anchors, the manifest %d", len(plan.Changes), len(manifest.Anchors))
+	}
+	for index, change := range plan.Changes {
+		recorded := manifest.Anchors[index]
+		if recorded.Kind != change.Kind || recorded.Path != change.Path || recorded.Xattr != change.Xattr || recorded.SHA256 != change.OldSHA256 {
+			return refused("anchor %s %s%s is not the manifest's", change.Kind, change.Path, xattrSuffix(change.Xattr))
+		}
+	}
+	return nil
+}
+
+// workNames answers where the index-th rewritten file is staged and where the copied file is kept until the move is
+// recorded: relocation/work in the service root, or, for a ledger's anchors, the run's ledger directory, which ABCP
+// never lists. Neither is a directory an anchor's owner lists, and each is on the target's filesystem.
+func workNames(root string, namespaces []Namespace, target string, index int) (string, string, error) {
+	if within(root, target) {
+		return filepath.Join(workDirectory(root), fmt.Sprintf("%d.new", index)), filepath.Join(workDirectory(root), fmt.Sprintf("%d.old", index)), nil
+	}
+	for _, namespace := range namespaces[1:] {
+		if within(namespace.Path, target) {
+			return filepath.Join(namespace.Path, fmt.Sprintf(".relocate-%d.new", index)), filepath.Join(namespace.Path, fmt.Sprintf(".relocate-%d.old", index)), nil
+		}
+	}
+	return "", "", refused("%s is in no namespace of the manifest", target)
+}
+
+func within(base, path string) bool {
+	relative, err := filepath.Rel(base, path)
+	return err == nil && relative != "." && relative != ".." && !strings.HasPrefix(relative, "../")
+}
+
+// validatePending checks a relocation in progress against the manifest, the root it was begun on and the staging names
+// the manifest's anchors give, before anything in it is acted on.
+func validatePending(root string, manifest Manifest, manifestSHA string, record pending, current anchor.Identity) error {
+	if record.ManifestSHA256 != manifestSHA {
+		return refused("a relocation of %s with another manifest (%s) is unfinished: run abcp relocate with that manifest", root, record.ManifestSHA256)
+	}
+	if record.OldRoot != manifest.Root || record.NewRoot != current {
+		return refused("the relocation in %s was begun for another root or on another disk (%s, here %s): it was not left here by relocate", pendingPath(root), record.NewRoot, current)
+	}
+	var fileAnchors, xattrAnchors []Anchor
+	for _, item := range manifest.Anchors {
+		if item.Xattr == "" {
+			fileAnchors = append(fileAnchors, item)
+		} else {
+			xattrAnchors = append(xattrAnchors, item)
+		}
+	}
+	if len(record.Files) != len(fileAnchors) {
+		return refused("%s names %d files, the manifest %d anchors", pendingPath(root), len(record.Files), len(fileAnchors))
+	}
+	staged := record.State != stateStaging
+	for index, file := range record.Files {
+		item := fileAnchors[index]
+		stage, backup, err := workNames(root, manifest.Namespaces, item.Path, index)
+		if err != nil {
+			return err
+		}
+		if file.Path != item.Path || file.Kind != item.Kind || file.OldSHA256 != item.SHA256 || file.Stage != stage || file.Backup != backup ||
+			file.Original.Inode == 0 || (staged && (file.Staged.Inode == 0 || !digestPattern.MatchString(file.NewSHA256))) {
+			return refused("%s names a file the manifest's anchors do not (%s): it was not left by relocate", pendingPath(root), file.Path)
+		}
+	}
+	if !staged {
+		return nil
+	}
+	if len(record.Xattrs) != len(xattrAnchors) {
+		return refused("%s names %d attributes, the manifest %d", pendingPath(root), len(record.Xattrs), len(xattrAnchors))
+	}
+	for index, change := range record.Xattrs {
+		item := xattrAnchors[index]
+		old, oldErr := base64.StdEncoding.DecodeString(change.Old)
+		next, newErr := base64.StdEncoding.DecodeString(change.New)
+		if change.Path != item.Path || change.Name != item.Xattr || change.Kind != item.Kind || oldErr != nil || newErr != nil ||
+			sha256Hex(old) != item.SHA256 || len(next) == 0 {
+			return refused("%s names an attribute the manifest's anchors do not (%s %s)", pendingPath(root), change.Path, change.Name)
+		}
+	}
+	if len(record.Identities) != len(manifest.Objects) {
+		return refused("%s names %d identities, the manifest %d objects", pendingPath(root), len(record.Identities), len(manifest.Objects))
+	}
+	recorded := make(map[string]anchor.Identity, len(manifest.Objects))
+	for _, object := range manifest.Objects {
+		recorded[objectPath(manifest.Namespaces, object)] = anchor.Identity{Device: object.Device, Inode: object.Inode}
+	}
+	for _, pair := range record.Identities {
+		if old, found := recorded[pair.Path]; !found || old != pair.Old || pair.New.Inode == 0 {
+			return refused("%s names an identity the manifest does not (%s)", pendingPath(root), pair.Path)
+		}
+		delete(recorded, pair.Path)
+	}
+	return nil
+}
+
+// checkRecovery checks a moved root a relocation was interrupted in against the manifest and the relocation's record:
+// every object the relocation does not rewrite is the manifest's, with the identity the relocation planned with; every
+// rewritten file is the copied one or, once swapped (swapped), the staged one; every rewritten attribute is the copied
+// value or the relocated one; nothing else is there but the relocation's own staged and kept files.
+func checkRecovery(root string, manifest Manifest, record pending, swapped bool) error {
+	scanned, err := scan(manifest.Namespaces)
+	if err != nil {
+		return err
+	}
+	files := map[string]pendingFile{}
+	work := map[string]bool{}
+	for _, file := range record.Files {
+		files[file.Path] = file
+		work[file.Stage], work[file.Backup] = true, true
+	}
+	attributes := map[string]pendingXattr{}
+	for _, change := range record.Xattrs {
+		attributes[change.Path+"\x00"+change.Name] = change
+	}
+	planned := map[string]anchor.Identity{}
+	for _, pair := range record.Identities {
+		planned[pair.Path] = pair.New
+	}
+	expected := map[string]Object{}
+	for _, object := range manifest.Objects {
+		expected[objectPath(manifest.Namespaces, object)] = object
+	}
+	for path := range scanned.byPath {
+		if _, found := expected[path]; !found && !work[path] {
+			return refused("%s is not in the manifest (an extra object)", path)
+		}
+	}
+	for path, want := range expected {
+		index, present := scanned.byPath[path]
+		if file, rewritten := files[path]; rewritten {
+			if !present {
+				backup, identity, err := exists(file.Backup)
+				if err != nil || !swapped || !backup || identity != file.Original {
+					return refused("%s is missing", path)
+				}
+				continue
+			}
+			got := scanned.objects[index]
+			identity := anchor.Identity{Device: got.Device, Inode: got.Inode}
+			copied := identity == file.Original && got.SHA256 == file.OldSHA256
+			relocated := swapped && identity == file.Staged && got.SHA256 == file.NewSHA256
+			if !copied && !relocated {
+				return refused("%s is neither the copied anchor nor the staged one", path)
+			}
+			continue
+		}
+		if !present {
+			return refused("%s is missing", path)
+		}
+		got := scanned.objects[index]
+		switch {
+		case got.Type != want.Type || got.Mode != want.Mode || got.Size != want.Size || got.SHA256 != want.SHA256:
+			return refused("%s is not the manifest's", path)
+		case planned[path] != (anchor.Identity{Device: got.Device, Inode: got.Inode}):
+			return refused("%s was replaced after the relocation began", path)
+		case len(got.Xattrs) != len(want.Xattrs):
+			return refused("%s's extended attributes are not the manifest's", path)
+		}
+		for name, value := range want.Xattrs {
+			if change, rewritten := attributes[path+"\x00"+name]; rewritten {
+				if got.Xattrs[name] != change.Old && !(swapped && got.Xattrs[name] == change.New) {
+					return refused("%s's %s is neither the copied value nor the relocated one", path, name)
+				}
+			} else if got.Xattrs[name] != value {
+				return refused("%s's %s is not the manifest's", path, name)
+			}
+		}
+	}
+	for _, file := range record.Files {
+		if present, identity, err := exists(file.Stage); err != nil || (present && (file.Staged.Inode == 0 || identity != file.Staged)) {
+			return refused("%s is not the file this relocation staged", file.Stage)
+		}
+		if present, identity, err := exists(file.Backup); err != nil || (present && (!swapped || identity != file.Original)) {
+			return refused("%s is not the copied file this relocation kept", file.Backup)
+		}
+	}
+	return nil
 }
 
 func checkHeads(manifest Manifest, plan anchor.Plan) error {
@@ -682,42 +1046,6 @@ func writeStaged(path string, identity anchor.Identity, data []byte) error {
 	return errors.Join(file.Sync(), file.Close())
 }
 
-// workPaths answers where a rewritten file is staged and where the copied file is kept until the move is recorded:
-// relocation/work in the service root, or, for a ledger's anchors, the run's ledger directory, which ABCP never lists.
-// Neither is a directory the anchors' owners list, and each is on the target's filesystem, so every swap is a rename.
-func workPaths(root string, namespaces []Namespace, target string, index int) (string, string, error) {
-	directory := filepath.Join(stateDirectory(root), "work")
-	stage, backup := filepath.Join(directory, fmt.Sprintf("%d.new", index)), filepath.Join(directory, fmt.Sprintf("%d.old", index))
-	if !within(root, target) {
-		directory = ""
-		for _, namespace := range namespaces[1:] {
-			if within(namespace.Path, target) {
-				directory = namespace.Path
-			}
-		}
-		if directory == "" {
-			return "", "", refused("%s is in no namespace of the manifest", target)
-		}
-		stage, backup = filepath.Join(directory, fmt.Sprintf(".relocate-%d.new", index)), filepath.Join(directory, fmt.Sprintf(".relocate-%d.old", index))
-	} else if err := os.Mkdir(directory, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-		return "", "", err
-	}
-	work, err := lstat(directory)
-	if err != nil {
-		return "", "", refused("%v", err)
-	}
-	file, err := lstat(target)
-	if err != nil || file.Dev != work.Dev {
-		return "", "", refused("%s is not on the same filesystem as %s, where it would be staged", target, directory)
-	}
-	return stage, backup, nil
-}
-
-func within(base, path string) bool {
-	relative, err := filepath.Rel(base, path)
-	return err == nil && relative != "." && relative != ".." && !strings.HasPrefix(relative, "../")
-}
-
 func stageDirectories(record pending) []string {
 	seen := map[string]bool{}
 	var directories []string
@@ -734,26 +1062,30 @@ func stageDirectories(record pending) []string {
 	return directories
 }
 
-// discardStage removes the staged files of a relocation that swapped nothing, and its record.
+// discardStage removes the staged files of a relocation that swapped nothing, and its record. Its names were checked
+// against the manifest's (validatePending); each is removed only if it is a regular file of the running user and, once
+// its identity is recorded, that file.
 func discardStage(root string, record pending) error {
-	if marked, _, _ := exists(applyingPath(root)); marked {
+	if gated, _, _ := exists(applyingPath(root)); gated {
 		return refused("a relocation is committed; it can only be finished")
 	}
 	for _, file := range record.Files {
-		present, identity, err := exists(file.Stage)
-		if err != nil {
-			return err
-		}
-		if present && record.State == statePrepared && identity != file.Staged {
-			return refused("%s is not the file this relocation staged", file.Stage)
-		}
-		if present {
-			if err := os.Remove(file.Stage); err != nil {
-				return err
+		stat, err := lstat(file.Stage)
+		if errors.Is(err, syscall.ENOENT) {
+			if backup, _, _ := exists(file.Backup); backup {
+				return refused("%s exists before anything was swapped", file.Backup)
 			}
+			continue
+		}
+		if err != nil || stat.Mode&syscall.S_IFMT != syscall.S_IFREG || int(stat.Uid) != os.Geteuid() || stat.Nlink != 1 ||
+			(record.State != stateStaging && identityOf(stat) != file.Staged) {
+			return refused("%s is not a file this relocation staged", file.Stage)
 		}
 		if backup, _, _ := exists(file.Backup); backup {
 			return refused("%s exists before anything was swapped", file.Backup)
+		}
+		if err := os.Remove(file.Stage); err != nil {
+			return err
 		}
 	}
 	for _, directory := range stageDirectories(record) {
@@ -788,23 +1120,18 @@ func rollForward(root string, record pending) error {
 		}
 		boundaryHook(fmt.Sprintf("xattr-%d-set", index))
 	}
-	record.State = stateApplied
-	if err := savePending(root, record); err != nil {
-		return err
+	if record.State != stateApplied {
+		record.State = stateApplied
+		if err := savePending(root, record); err != nil {
+			return err
+		}
 	}
 	boundaryHook("applied")
-	if err := os.Remove(applyingPath(root)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := syncDirectory(stateDirectory(root)); err != nil {
-		return err
-	}
-	boundaryHook("opened")
 	return nil
 }
 
 // swapFile keeps the copied file as the backup and puts the staged one in its place: two renames, each finished or
-// started again after a crash, whichever step it stopped at.
+// started again after a crash, whichever step it stopped at, each only on the exact file the relocation recorded.
 func swapFile(index int, file pendingFile) error {
 	stage, stagedIdentity, err := exists(file.Stage)
 	if err != nil {
@@ -814,14 +1141,20 @@ func swapFile(index int, file pendingFile) error {
 	if err != nil {
 		return err
 	}
-	backup, _, err := exists(file.Backup)
+	backup, backupIdentity, err := exists(file.Backup)
 	if err != nil {
 		return err
 	}
 	if stage && stagedIdentity != file.Staged {
 		return refused("%s is not the file this relocation staged", file.Stage)
 	}
+	if backup && backupIdentity != file.Original {
+		return refused("%s is not the copied file this relocation kept", file.Backup)
+	}
 	if stage && target && !backup {
+		if targetIdentity != file.Original {
+			return refused("%s is not the copied file this relocation checked", file.Path)
+		}
 		if sum, err := fileSHA256(file.Path); err != nil || sum != file.OldSHA256 {
 			return refused("%s changed after it was checked", file.Path)
 		}
@@ -850,51 +1183,84 @@ func swapFile(index int, file pendingFile) error {
 	return refused("%s is in no state a relocation leaves (staged %t, present %t, kept %t)", file.Path, stage, target, backup)
 }
 
-// rollBack puts every copied file and attribute back, from whatever step it stopped at.
+// rollBack puts every copied file and attribute back, from whatever step it stopped at, each only from the exact file
+// the relocation kept. The gate stays up until every anchor is back, then goes before the record.
 func rollBack(root string, record pending) error {
-	if err := writeNewFile(applyingPath(root), nil); err != nil && !errors.Is(err, os.ErrExist) {
-		return err
+	if gated, _, _ := exists(applyingPath(root)); !gated {
+		token, err := newToken()
+		if err != nil {
+			return err
+		}
+		if err := writeNewFile(applyingPath(root), []byte(token)); err != nil {
+			return err
+		}
 	}
-	for _, file := range record.Files {
-		stage, _, err := exists(file.Stage)
+	for index, file := range record.Files {
+		stage, stagedIdentity, err := exists(file.Stage)
 		if err != nil {
 			return err
 		}
-		backup, _, err := exists(file.Backup)
+		target, targetIdentity, err := exists(file.Path)
 		if err != nil {
 			return err
 		}
-		if backup {
+		backup, backupIdentity, err := exists(file.Backup)
+		if err != nil {
+			return err
+		}
+		switch {
+		case backup:
+			if backupIdentity != file.Original || (target && targetIdentity != file.Staged) {
+				return refused("%s cannot be put back: it is not the copied file this relocation kept", file.Path)
+			}
 			if err := os.Rename(file.Backup, file.Path); err != nil {
 				return err
 			}
+		case target && targetIdentity != file.Original:
+			return refused("%s cannot be put back: its copy is gone", file.Path)
+		case !target:
+			return refused("%s cannot be put back: it is missing and nothing kept it", file.Path)
 		}
 		if stage {
+			if stagedIdentity != file.Staged {
+				return refused("%s is not the file this relocation staged", file.Stage)
+			}
 			if err := os.Remove(file.Stage); err != nil {
 				return err
 			}
 		}
-		if err := syncDirectory(filepath.Dir(file.Path)); err != nil {
+		if err := errors.Join(syncDirectory(filepath.Dir(file.Path)), syncDirectory(filepath.Dir(file.Stage))); err != nil {
 			return err
 		}
+		boundaryHook(fmt.Sprintf("undo-file-%d", index))
 	}
 	for _, change := range record.Xattrs {
 		old, _ := base64.StdEncoding.DecodeString(change.Old)
+		next, _ := base64.StdEncoding.DecodeString(change.New)
+		current, found, err := attribute(change.Path, change.Name)
+		if err != nil || !found || (!bytes.Equal(current, old) && !bytes.Equal(current, next)) {
+			return refused("%s's %s is neither the copied value nor the relocated one", change.Path, change.Name)
+		}
 		if err := setAttribute(change.Path, change.Name, old); err != nil {
 			return err
 		}
 	}
-	if err := os.Remove(pendingPath(root)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(applyingPath(root)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := os.Remove(applyingPath(root)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := syncDirectory(stateDirectory(root)); err != nil {
+		return err
+	}
+	boundaryHook("rolled-back")
+	if err := os.Remove(pendingPath(root)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return syncDirectory(stateDirectory(root))
 }
 
-// finish opens the relocated root as ABCP does, then records the move, or, when it does not open, puts every anchor back.
-func finish(root string, record pending, manifestData []byte, opts Options, locks *lockSet, summary Summary) (Summary, error) {
+// finish checks that the relocated root opens as ABCP opens it, behind the gate, then records the move; when it does not
+// open, or anything takes one of ABCP's locks meanwhile, it puts every anchor back.
+func finish(root string, record pending, manifestData []byte, opts Options, locks *lockSet, token string, summary Summary) (Summary, error) {
 	summary.NewRoot, summary.Files, summary.Attributes = record.NewRoot, len(record.Files), len(record.Xattrs)
 	summary.Anchors, summary.Objects = len(record.Files)+len(record.Xattrs), record.Objects
 	if sequence, recorded, err := recordedSequence(root, record); err != nil {
@@ -903,12 +1269,12 @@ func finish(root string, record pending, manifestData []byte, opts Options, lock
 		// A crash after the record: the move was checked and recorded, so only the clean-up is left.
 		return cleanUp(root, record, sequence, summary)
 	}
-	locks.release()
+	locks.releaseForCheck()
+	allowed := anchor.AllowCheck(token)
 	checkErr := verify(root)
-	if relocked, err := acquireLocks(root); err != nil {
-		return summary, errors.Join(checkErr, err)
-	} else {
-		*locks = *relocked
+	allowed()
+	if relockErr := locks.reacquire(); relockErr != nil {
+		checkErr = errors.Join(checkErr, fmt.Errorf("while the moved root was checked, %w", relockErr))
 	}
 	if checkErr != nil {
 		record.State = stateRollingBack
@@ -916,10 +1282,11 @@ func finish(root string, record pending, manifestData []byte, opts Options, lock
 			return summary, errors.Join(checkErr, err)
 		}
 		if err := rollBack(root, record); err != nil {
-			return summary, errors.Join(checkErr, err)
+			return summary, errors.Join(checkErr, fmt.Errorf("putting the copied anchors back stopped (run abcp relocate again to finish it): %w", err))
 		}
 		return summary, fmt.Errorf("%w: %v", ErrUndone, checkErr)
 	}
+	boundaryHook("checked")
 	sequence, err := appendRecord(root, record, manifestData, opts)
 	if err != nil {
 		return summary, err
@@ -928,11 +1295,20 @@ func finish(root string, record pending, manifestData []byte, opts Options, lock
 	return cleanUp(root, record, sequence, summary)
 }
 
-// cleanUp removes the copied files a recorded move kept, then its pending record.
+// cleanUp removes the copied files a recorded move kept, then the gate, then its pending record.
 func cleanUp(root string, record pending, sequence int, summary Summary) (Summary, error) {
 	for index, file := range record.Files {
-		if err := os.Remove(file.Backup); err != nil && !errors.Is(err, os.ErrNotExist) {
+		present, identity, err := exists(file.Backup)
+		if err != nil {
 			return summary, err
+		}
+		if present {
+			if identity != file.Original {
+				return summary, refused("%s is not the copied file this relocation kept", file.Backup)
+			}
+			if err := os.Remove(file.Backup); err != nil {
+				return summary, err
+			}
 		}
 		boundaryHook(fmt.Sprintf("file-%d-cleaned", index))
 	}
@@ -941,6 +1317,13 @@ func cleanUp(root string, record pending, sequence int, summary Summary) (Summar
 			return summary, err
 		}
 	}
+	if err := os.Remove(applyingPath(root)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return summary, err
+	}
+	if err := syncDirectory(stateDirectory(root)); err != nil {
+		return summary, err
+	}
+	boundaryHook("ungated")
 	if err := os.Remove(pendingPath(root)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return summary, err
 	}
@@ -949,7 +1332,8 @@ func cleanUp(root string, record pending, sequence int, summary Summary) (Summar
 }
 
 // verify opens the root as ABCP opens it: the catalog and every run and attempt, the journal, the resource guard, the
-// activity store and every run's log, and each run's ledger by its registered generation and its run-transition locks.
+// activity store and every run's log, every sidecar's owner record, and each run's ledger by its registered generation
+// and its run-transition locks.
 func verify(root string) error {
 	if err := verifyHook(); err != nil {
 		return err
@@ -972,6 +1356,9 @@ func verify(root string) error {
 		if err := activity.VerifyRelocatedStore(root, runs); err != nil {
 			return err
 		}
+	}
+	if err := activity.VerifyRelocatedSidecars(root); err != nil {
+		return err
 	}
 	for _, run := range runs {
 		generation := ledger.PhysicalGeneration{ParentDevice: run.LedgerGeneration.ParentDevice, ParentInode: run.LedgerGeneration.ParentInode,
@@ -1013,20 +1400,30 @@ type identitiesV1 struct {
 	Identities []identityPair `json:"identities"`
 }
 
-func appendRecord(root string, record pending, manifestData []byte, opts Options) (int, error) {
-	historyPath := filepath.Join(stateDirectory(root), "history.jsonl")
-	history, err := anchor.ReadFile(historyPath, 64<<20)
+func readHistory(root string) ([]byte, error) {
+	if _, err := checkStateDirectory(root, false); err != nil {
+		return nil, err
+	}
+	history, err := anchor.ReadFile(filepath.Join(stateDirectory(root), "history.jsonl"), 64<<20)
 	if errors.Is(err, syscall.ENOENT) {
-		history, err = nil, nil
+		return nil, nil
 	}
 	if err != nil {
-		return 0, refused("%s cannot be read: %v", historyPath, err)
+		return nil, refused("the relocation ledger cannot be read: %v", err)
 	}
-	lines, prior, err := checkHistory(root, history)
+	return history, nil
+}
+
+func appendRecord(root string, record pending, manifestData []byte, opts Options) (int, error) {
+	history, err := readHistory(root)
 	if err != nil {
 		return 0, err
 	}
-	if last, found := lastRecord(history); found && entry(last).ManifestSHA256 == record.ManifestSHA256 && entry(last).StartedAt == record.StartedAt {
+	lines, prior, err := checkHistory(root, history, &record)
+	if err != nil {
+		return 0, err
+	}
+	if last, found := lastRecord(history); found && matches(entry(last), record) {
 		return entry(last).Sequence, nil // written once, by this relocation, before a crash
 	}
 	sequence := lines + 1
@@ -1056,9 +1453,10 @@ func appendRecord(root string, record pending, manifestData []byte, opts Options
 		return 0, err
 	}
 	next := append(append(append([]byte(nil), history...), line...), '\n')
-	if err := replaceFile(historyPath, next); err != nil {
+	if err := replaceFile(filepath.Join(stateDirectory(root), "history.jsonl"), next); err != nil {
 		return 0, err
 	}
+	boundaryHook("history-written")
 	if err := replaceFile(filepath.Join(stateDirectory(root), "head"), []byte(sha256Hex(line))); err != nil {
 		return 0, err
 	}
@@ -1079,70 +1477,77 @@ func entry(line []byte) RecordV1 {
 	return record
 }
 
+func matches(entry RecordV1, record pending) bool {
+	return entry.ManifestSHA256 == record.ManifestSHA256 && entry.StartedAt == record.StartedAt && entry.NewRoot == record.NewRoot
+}
+
 // recordedSequence answers whether the relocation ledger already records this relocation, and as which sequence.
 func recordedSequence(root string, record pending) (int, bool, error) {
-	history, err := anchor.ReadFile(filepath.Join(stateDirectory(root), "history.jsonl"), 64<<20)
-	if errors.Is(err, syscall.ENOENT) {
-		return 0, false, nil
-	}
+	history, err := readHistory(root)
 	if err != nil {
-		return 0, false, refused("the relocation ledger cannot be read: %v", err)
+		return 0, false, err
 	}
-	if _, _, err := checkHistory(root, history); err != nil {
+	if _, _, err := checkHistory(root, history, &record); err != nil {
 		return 0, false, err
 	}
 	last, found := lastRecord(history)
-	if !found || entry(last).ManifestSHA256 != record.ManifestSHA256 || entry(last).StartedAt != record.StartedAt {
+	if !found || !matches(entry(last), record) {
 		return 0, false, nil
 	}
 	return entry(last).Sequence, true, nil
 }
 
 // checkHistory checks the relocation ledger's chain and its head, and answers how many records it holds and the last
-// record's digest.
-func checkHistory(root string, history []byte) (int, string, error) {
-	prior := ""
+// record's digest. A head one record behind is a crash between the two writes of the record of expect, the relocation in
+// progress: it is put right.
+func checkHistory(root string, history []byte, expect *pending) (int, string, error) {
+	prior, beforeLast := "", ""
 	count := 0
+	var last []byte
 	for _, line := range bytes.Split(bytes.TrimSuffix(history, []byte("\n")), []byte("\n")) {
 		if len(line) == 0 {
 			continue
 		}
-		var entry RecordV1
-		if json.Unmarshal(line, &entry) != nil || entry.Kind != RecordKind || entry.Sequence != count+1 || entry.PriorRecordSHA256 != prior {
+		var record RecordV1
+		if json.Unmarshal(line, &record) != nil || record.Kind != RecordKind || record.Sequence != count+1 || record.PriorRecordSHA256 != prior {
 			return 0, "", refused("the relocation ledger's record %d does not check", count+1)
 		}
 		count++
-		prior = sha256Hex(line)
+		beforeLast, prior, last = prior, sha256Hex(line), line
 	}
-	head, err := anchor.ReadFile(filepath.Join(stateDirectory(root), "head"), 128)
-	if count == 0 && errors.Is(err, syscall.ENOENT) {
+	headPath := filepath.Join(stateDirectory(root), "head")
+	head, err := anchor.ReadFile(headPath, 128)
+	missing := errors.Is(err, syscall.ENOENT)
+	switch {
+	case count == 0 && missing:
 		return 0, "", nil
+	case err == nil && string(head) == prior:
+		return count, prior, nil
+	case expect != nil && count > 0 && matches(entry(last), *expect) && ((err == nil && string(head) == beforeLast) || (missing && count == 1)):
+		if err := replaceFile(headPath, []byte(prior)); err != nil {
+			return 0, "", err
+		}
+		return count, prior, nil
 	}
-	if err != nil || string(head) != prior {
-		return 0, "", refused("the relocation ledger's head is not its last record")
-	}
-	return count, prior, nil
+	return 0, "", refused("the relocation ledger's head is not its last record")
 }
 
 // History answers the relocation ledger's records, checked.
 func History(root string) ([]RecordV1, error) {
-	history, err := anchor.ReadFile(filepath.Join(stateDirectory(root), "history.jsonl"), 64<<20)
-	if errors.Is(err, syscall.ENOENT) {
-		return nil, nil
-	}
-	if err != nil {
+	history, err := readHistory(root)
+	if err != nil || history == nil {
 		return nil, err
 	}
-	if _, _, err := checkHistory(root, history); err != nil {
+	if _, _, err := checkHistory(root, history, nil); err != nil {
 		return nil, err
 	}
 	var records []RecordV1
 	for _, line := range bytes.Split(bytes.TrimSuffix(history, []byte("\n")), []byte("\n")) {
-		var entry RecordV1
-		if err := json.Unmarshal(line, &entry); err != nil {
+		var record RecordV1
+		if err := json.Unmarshal(line, &record); err != nil {
 			return nil, err
 		}
-		records = append(records, entry)
+		records = append(records, record)
 	}
 	return records, nil
 }

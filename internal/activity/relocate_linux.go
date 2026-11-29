@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -198,35 +199,70 @@ func storePlan(plan *anchor.Plan, store, witnessPath string, runs map[string]run
 }
 
 func logPlan(plan *anchor.Plan, path, run, generation string, relocated runtimecatalog.RelocatedRun, t anchor.Translator) error {
-	data, err := anchor.ReadFile(path, MaxBytes)
-	if err != nil {
-		return err
-	}
 	anchorPath := path + ".anchor.json"
 	anchorData, err := anchor.ReadFile(anchorPath, 1024)
 	if err != nil {
 		return err
 	}
 	var head logAnchor
-	if strictjson.Decode(anchorData, &head) != nil || head.Generation != generation || head.Bytes < 1 || head.Bytes > int64(len(data)) {
+	if strictjson.Decode(anchorData, &head) != nil || head.Generation != generation || head.Bytes < 1 {
 		return anchor.Unexpected("%s does not check", anchorPath)
 	}
 	if canonical, err := json.Marshal(head); err != nil || !bytes.Equal(canonical, anchorData) {
 		return anchor.Unexpected("%s is not canonical", anchorPath)
 	}
+	// The log is checked and re-chained here, then again when it is written (Produce): a plan keeps no log's bytes.
+	data, err := anchor.ReadFile(path, MaxBytes)
+	if err != nil {
+		return err
+	}
+	oldSHA := anchor.SHA256(data)
+	_, anchoredTail, err := rechainLog(path, data, run, generation, relocated, head)
+	data = nil
+	if err != nil {
+		return err
+	}
+	plan.LargeFile(AnchorLog, path, oldSHA, func() ([]byte, error) {
+		data, err := anchor.ReadFile(path, MaxBytes)
+		if err != nil {
+			return nil, err
+		}
+		if anchor.SHA256(data) != oldSHA {
+			return nil, anchor.Unexpected("%s changed after it was checked", path)
+		}
+		next, _, err := rechainLog(path, data, run, generation, relocated, head)
+		return next, err
+	})
+	physical, err := relocatedGeneration(t, path)
+	if err != nil {
+		return err
+	}
+	nextAnchor, _ := json.Marshal(logAnchor{Generation: head.Generation, Physical: physical, Bytes: head.Bytes, Tail: anchoredTail, Ordinal: head.Ordinal})
+	plan.File(AnchorLogHead, anchorPath, anchorData, nextAnchor)
+	return nil
+}
+
+// rechainLog checks one run's log against its anchor and its registration as the catalog held it, and answers the log
+// with the relocated registration in its header and its checksum chain computed again, and the new chain head at the
+// anchor's length.
+func rechainLog(path string, data []byte, run, generation string, relocated runtimecatalog.RelocatedRun, head logAnchor) ([]byte, string, error) {
+	if head.Bytes > int64(len(data)) {
+		return nil, "", anchor.Unexpected("%s is shorter than its anchor", path)
+	}
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	scanner.Buffer(make([]byte, 4096), 32<<10)
 	var next bytes.Buffer
+	next.Grow(len(data))
 	if !scanner.Scan() {
-		return anchor.Unexpected("%s has no header", path)
+		return nil, "", anchor.Unexpected("%s has no header", path)
 	}
 	var header logHeader
 	if strictjson.Decode(scanner.Bytes(), &header) != nil || header.Run != run || header.Generation != generation ||
 		header.Registration != jsonDigest(relocated.Old) {
-		return anchor.Unexpected("%s's header is not run %s's registration", path, run)
+		return nil, "", anchor.Unexpected("%s's header is not run %s's registration", path, run)
 	}
 	if canonical, _ := json.Marshal(header); !bytes.Equal(canonical, scanner.Bytes()) {
-		return anchor.Unexpected("%s's header is not canonical", path)
+		return nil, "", anchor.Unexpected("%s's header is not canonical", path)
 	}
 	header.Registration = jsonDigest(relocated.New)
 	nextHeader, _ := json.Marshal(header)
@@ -237,7 +273,7 @@ func logPlan(plan *anchor.Plan, path, run, generation string, relocated runtimec
 	anchoredTail := ""
 	if consumed == head.Bytes {
 		if tail != head.Tail || head.Ordinal != 0 {
-			return anchor.Unexpected("%s does not end where its anchor says", path)
+			return nil, "", anchor.Unexpected("%s does not end where its anchor says", path)
 		}
 		anchoredTail = nextTail
 	}
@@ -246,15 +282,15 @@ func logPlan(plan *anchor.Plan, path, run, generation string, relocated runtimec
 		consumed += int64(len(line) + 1)
 		var record logRecord
 		if strictjson.Decode(line, &record) != nil {
-			return anchor.Unexpected("%s holds a record that does not decode", path)
+			return nil, "", anchor.Unexpected("%s holds a record that does not decode", path)
 		}
 		if canonical, _ := json.Marshal(record); !bytes.Equal(canonical, line) {
-			return anchor.Unexpected("%s holds a record that is not canonical", path)
+			return nil, "", anchor.Unexpected("%s holds a record that is not canonical", path)
 		}
 		checksum := record.Checksum
 		record.Checksum = ""
 		if checksum != identity(tail, jsonDigest(record)) {
-			return anchor.Unexpected("%s's checksum chain does not check", path)
+			return nil, "", anchor.Unexpected("%s's checksum chain does not check", path)
 		}
 		record.Checksum = identity(nextTail, jsonDigest(record))
 		encoded, _ := json.Marshal(record)
@@ -263,22 +299,15 @@ func logPlan(plan *anchor.Plan, path, run, generation string, relocated runtimec
 		tail, nextTail = checksum, record.Checksum
 		if consumed == head.Bytes {
 			if tail != head.Tail {
-				return anchor.Unexpected("%s does not end where its anchor says", path)
+				return nil, "", anchor.Unexpected("%s does not end where its anchor says", path)
 			}
 			anchoredTail = nextTail
 		}
 	}
 	if scanner.Err() != nil || consumed != int64(len(data)) || anchoredTail == "" || next.Len() != len(data) {
-		return anchor.Unexpected("%s does not end where its anchor says", path)
+		return nil, "", anchor.Unexpected("%s does not end where its anchor says", path)
 	}
-	plan.File(AnchorLog, path, data, next.Bytes())
-	physical, err := relocatedGeneration(t, path)
-	if err != nil {
-		return err
-	}
-	nextAnchor, _ := json.Marshal(logAnchor{Generation: head.Generation, Physical: physical, Bytes: head.Bytes, Tail: anchoredTail, Ordinal: head.Ordinal})
-	plan.File(AnchorLogHead, anchorPath, anchorData, nextAnchor)
-	return nil
+	return next.Bytes(), anchoredTail, nil
 }
 
 func sidecarPlan(plan *anchor.Plan, directory string, t anchor.Translator) error {
@@ -326,6 +355,50 @@ func sidecarPlan(plan *anchor.Plan, directory string, t anchor.Translator) error
 		owner.Checksum = jsonDigest(owner)
 		encoded, _ := json.Marshal(owner)
 		plan.File(AnchorSidecar, path, data, encoded)
+	}
+	return nil
+}
+
+// VerifyRelocatedSidecars reads every provider sidecar folder's owner record again and checks it against its folder, as
+// ABCP's next start does before it removes the folder; it removes nothing.
+func VerifyRelocatedSidecars(root string) error {
+	path := filepath.Join(root, SidecarDirectory)
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	directory, err := privateDirectory(path, false)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", SidecarDirectory, err)
+	}
+	defer directory.Close()
+	namespace, err := runtimeNamespaceID(directory)
+	if err != nil {
+		return err
+	}
+	entries, err := directory.ReadDir(maxRuntimeEntries + 1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "sidecar-") {
+			continue
+		}
+		data, err := anchor.ReadFile(filepath.Join(path, entry.Name(), "owner.json"), 1024)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		var owner runtimeOwner
+		if strictjson.Decode(data, &owner) != nil {
+			return fmt.Errorf("%w: sidecar %s's owner record does not decode", ErrIntegrity, entry.Name())
+		}
+		checksum := owner.Checksum
+		owner.Checksum = ""
+		if owner.Kind != "ActivitySidecarRuntimeV1" || owner.Namespace != namespace || owner.Directory != entry.Name() || checksum != jsonDigest(owner) {
+			return fmt.Errorf("%w: sidecar %s's owner record does not name its folder", ErrIntegrity, entry.Name())
+		}
 	}
 	return nil
 }

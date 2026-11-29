@@ -41,14 +41,15 @@ func relocateCommand(args []string, stdout, stderr io.Writer) int {
 	flags.SetOutput(stderr)
 	root := flags.String("service-root", "", "canonical service root, copied here at the same path, with no ABCP running on it")
 	manifest := flags.String("manifest", "", "the manifest relocate-manifest wrote where the root's anchors were written")
+	expect := flags.String("expect-manifest-sha256", "", "the manifest's SHA-256 as relocate-manifest printed it, carried apart from the manifest")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
-	if flags.NArg() != 0 || *root == "" || *manifest == "" {
-		fmt.Fprintln(stderr, "usage: abcp relocate --service-root <root> --manifest <file>")
+	if flags.NArg() != 0 || *root == "" || *manifest == "" || *expect == "" {
+		fmt.Fprintln(stderr, "usage: abcp relocate --service-root <root> --manifest <file> --expect-manifest-sha256 <sha256>")
 		return 2
 	}
-	summary, err := relocation.Relocate(relocation.Options{ServiceRoot: *root, Manifest: *manifest,
+	summary, err := relocation.Relocate(relocation.Options{ServiceRoot: *root, Manifest: *manifest, ExpectManifestSHA256: *expect,
 		Command: append([]string{"abcp", "relocate"}, args...)})
 	if summary.Recovered != "" {
 		fmt.Fprintf(stderr, "abcp relocate: %s\n", summary.Recovered)

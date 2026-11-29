@@ -172,6 +172,12 @@ func writeFile(t *testing.T, path, content string) {
 	}
 }
 
+// options are relocate's options with the manifest's SHA-256 as relocate-manifest printed it.
+func (f *fixture) options() Options {
+	data, _ := os.ReadFile(f.manifest)
+	return Options{ServiceRoot: f.root, Manifest: f.manifest, ExpectManifestSHA256: sha256Hex(data), Command: []string{"abcp", "relocate"}}
+}
+
 func (f *fixture) writeManifest(t *testing.T) Summary {
 	t.Helper()
 	summary, err := WriteManifest(Options{ServiceRoot: f.root, Out: f.manifest, Command: []string{"abcp", "relocate-manifest"}})
