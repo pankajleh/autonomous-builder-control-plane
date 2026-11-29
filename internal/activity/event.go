@@ -240,6 +240,24 @@ const ProviderIntegrityTitle = "Implementation detail integrity failure"
 // marker, as unknown writes it.
 func ProviderIntegrityID(run string) string { return identity(run, "unknown", "provider-integrity") }
 
+// ProviderIntegritySource is the source digest of a run's provider-integrity
+// marker, as unknown writes it for its key.
+func ProviderIntegritySource(run string) string { return identity(run, "provider-integrity") }
+
+// ProviderIntegrityAfterTranslation is the key of the provider-integrity
+// marker a run whose provider proofs relocate-provider-proofs translated
+// records for a later failure (Service.SetTranslatedRuns), and the marker's
+// name in the collector's diagnostic line and in a marker review.
+const ProviderIntegrityAfterTranslation = "provider-integrity-after-translation"
+
+// ProviderIntegrityAfterTranslationID is the activity identity of that marker.
+// It is never the run's first marker, so a failure after the translation is
+// never folded into the one the move left, which the preview resolver may
+// accept (docs/plans/relocate-provider-proofs.md); it keeps the run ineligible.
+func ProviderIntegrityAfterTranslationID(run string) string {
+	return identity(run, "unknown", ProviderIntegrityAfterTranslation)
+}
+
 func unknown(run, key, title string, now time.Time) Event {
 	e := baseEvent(run, now)
 	e.Category, e.Status, e.Title = "WARNING", "UNKNOWN", title

@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/activity"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/activity/activitytest"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/anchor"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/runtimecatalog"
 )
@@ -325,7 +326,7 @@ func TestTheOneOffTranslatesAnAlreadyRelocatedRootAndASecondRunChangesNothing(t 
 		t.Fatalf("record %+v", record)
 	}
 	kept, err := readKeptTranslation(f.root, 2)
-	if err != nil || kept.Kind != TranslationKind || kept.SheetSHA256 != written.SheetSHA256 || len(kept.Anchors) != 2 {
+	if err != nil || kept.Kind != TranslationKind || kept.Translation == nil || kept.Translation.SheetSHA256 != written.SheetSHA256 || len(kept.Anchors) != 2 {
 		t.Fatal("the translation's manifest is not kept with its record:", err)
 	}
 	for _, leftover := range []string{pendingPath(f.root), applyingPath(f.root), translationPath(f.root)} {
@@ -595,4 +596,127 @@ func TestAnUnreadableRelocationFolderIsRefusedAsItself(t *testing.T) {
 	if err == nil || errors.Is(err, ErrUnfinished) || !strings.Contains(err.Error(), "cannot be read") || !strings.Contains(err.Error(), "not a directory") {
 		t.Fatal("an unreadable relocation folder:", err)
 	}
+}
+
+// appendMarker records on run, in the moved root, a provider-integrity marker as the collector records it, with id.
+func appendMarker(t *testing.T, f *fixture, run, id string) activity.Event {
+	t.Helper()
+	catalog, err := runtimecatalog.Open(f.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registration, err := catalog.ReadRun(run)
+	catalog.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := activity.OpenStore(f.root + "/activity")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	at := "2026-11-29T12:00:00Z"
+	event, err := store.Append(run, registrationDigest(registration), activity.Event{SchemaVersion: "ActivityEventV1", ActivityID: id, RunID: run,
+		OccurredAt: at, ObservedAt: at, AuthorityLevel: "PROVIDER_DETAIL", Category: "WARNING", Status: "UNKNOWN",
+		Title: activity.ProviderIntegrityTitle, SourceKind: "RALPHEX_PROGRESS", SourceDigest: activity.ProviderIntegritySource(run)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return event
+}
+
+// secondProof gives the second run a progress file and a proof of it, on the old root.
+func secondProof(t *testing.T, f *fixture) string {
+	t.Helper()
+	path := filepath.Join(filepath.Dir(f.progress), "progress-plan-b.txt")
+	writeFile(t, path, "# Ralphex progress\n--- task 1 ---\nstarted b\n")
+	if err := activitytest.SaveProviderProof(f.root, f.runs[1], path); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// The one-off's record names the runs whose proofs it rewrote and the activity ordinals between the move and itself, read
+// back with the ledger's chain checked: a marker the move left falls between them, a later one does not. A run whose
+// file was gone (not_here), or whose proof had failed where it was recorded, is not named.
+func TestTheOneOffsRecordNamesTheRunsItTranslatedAndTheOrdinalsSinceTheMove(t *testing.T) {
+	t.Run("a marker between the move and the translation", func(t *testing.T) {
+		f, sheet, written := relocatedWithoutProofs(t)
+		left := appendMarker(t, f, f.runs[0], activity.ProviderIntegrityID(f.runs[0]))
+		if _, err := RelocateProviderProofs(f.proofOptions(sheet, written.SheetSHA256)); err != nil {
+			t.Fatal(err)
+		}
+		later := appendMarker(t, f, f.runs[0], activity.ProviderIntegrityAfterTranslationID(f.runs[0]))
+		translations, err := ProviderProofTranslations(f.root)
+		if err != nil || len(translations) != 1 {
+			t.Fatal(translations, err)
+		}
+		translation := translations[0]
+		if translation.Sequence != 2 || translation.MoveSequence != 1 || translation.SheetSHA256 != written.SheetSHA256 ||
+			len(translation.Runs) != 1 || translation.Runs[0] != f.runs[0] {
+			t.Fatalf("translation %+v", translation)
+		}
+		if !(translation.ActivityAfter < left.Ordinal && left.Ordinal <= translation.ActivityThrough && translation.ActivityThrough < later.Ordinal) {
+			t.Fatalf("ordinals: after %d, the move's marker %d, through %d, the later marker %d", translation.ActivityAfter, left.Ordinal,
+				translation.ActivityThrough, later.Ordinal)
+		}
+		records, _ := History(f.root)
+		if records[0].Translation != nil || records[1].Translation == nil || records[1].Translation.ActivityThrough != translation.ActivityThrough {
+			t.Fatal("the translation is not on its record only")
+		}
+		translated, err := TranslatedRuns(f.root)
+		if err != nil || !translated(f.runs[0]) || translated(f.runs[1]) {
+			t.Fatal("translated runs:", err)
+		}
+	})
+	t.Run("a run whose progress file is gone since the move", func(t *testing.T) {
+		var second string
+		f, sheet, written := relocatedWithoutProofsAfter(t, func(f *fixture) { second = secondProof(t, f) })
+		if err := os.Remove(second); err != nil {
+			t.Fatal(err)
+		}
+		summary, err := RelocateProviderProofs(f.proofOptions(sheet, written.SheetSHA256))
+		if err != nil || summary.ProviderProofs != 2 || summary.NotHere != 1 || summary.Translated != 1 {
+			t.Fatal(summary, err)
+		}
+		translations, err := ProviderProofTranslations(f.root)
+		if err != nil || len(translations) != 1 || len(translations[0].Runs) != 1 || translations[0].Runs[0] != f.runs[0] {
+			t.Fatal("a not_here run is named:", translations, err)
+		}
+	})
+	t.Run("a run whose proof came across as it was", func(t *testing.T) {
+		f, sheet, written := relocatedWithoutProofsAfter(t, func(f *fixture) {
+			writeFile(t, secondProof(t, f), "# Ralphex progress\n--- task 1 ---\nrewritten\n")
+		})
+		summary, err := RelocateProviderProofs(f.proofOptions(sheet, written.SheetSHA256))
+		if err != nil || summary.ProviderProofs != 2 || summary.Held != 1 || summary.Translated != 1 || summary.NotHere != 0 {
+			t.Fatal(summary, err)
+		}
+		translations, err := ProviderProofTranslations(f.root)
+		if err != nil || len(translations) != 1 || len(translations[0].Runs) != 1 || translations[0].Runs[0] != f.runs[0] {
+			t.Fatal("a run carried over as it was is named:", translations, err)
+		}
+	})
+	t.Run("a ledger that does not check", func(t *testing.T) {
+		f, sheet, written := relocatedWithoutProofs(t)
+		if _, err := RelocateProviderProofs(f.proofOptions(sheet, written.SheetSHA256)); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(stateDirectory(f.root), "head"), strings.Repeat("0", 64))
+		if translations, err := ProviderProofTranslations(f.root); err == nil {
+			t.Fatal("a ledger whose head is not its last record:", translations)
+		}
+		translated, err := TranslatedRuns(f.root)
+		if err == nil || !translated(f.runs[1]) || !translated("admission-never-seen") {
+			t.Fatal("an unreadable ledger must count every run as translated:", err)
+		}
+	})
+	t.Run("a root never relocated", func(t *testing.T) {
+		f := buildFixture(t)
+		translations, err := ProviderProofTranslations(f.root)
+		translated, translatedErr := TranslatedRuns(f.root)
+		if err != nil || len(translations) != 0 || translatedErr != nil || translated(f.runs[0]) {
+			t.Fatal("a root never relocated:", translations, err, translatedErr)
+		}
+	})
 }

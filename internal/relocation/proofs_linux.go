@@ -8,11 +8,15 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/activity"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/anchor"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/runtimecatalog"
 )
 
 // translationName is, in relocation/, the manifest relocate-provider-proofs writes of the root as it stands before it
@@ -92,8 +96,11 @@ func readTranslation(root string, record pending, sheetSHA string, current ancho
 		len(manifest.Namespaces) == 0 || manifest.Namespaces[0].Path != root || checkProofEntries(manifest.ProviderProofs) != nil {
 		return Manifest{}, nil, refused("%s is not the translation %s records: it was not left by relocate-provider-proofs", translationPath(root), pendingPath(root))
 	}
-	if manifest.SheetSHA256 != sheetSHA {
-		return Manifest{}, nil, refused("a translation of %s's provider proofs with another sheet (%s) is unfinished: run abcp relocate-provider-proofs with that sheet", root, manifest.SheetSHA256)
+	if manifest.Translation == nil {
+		return Manifest{}, nil, refused("%s records no translation: it was not left by relocate-provider-proofs", translationPath(root))
+	}
+	if manifest.Translation.SheetSHA256 != sheetSHA {
+		return Manifest{}, nil, refused("a translation of %s's provider proofs with another sheet (%s) is unfinished: run abcp relocate-provider-proofs with that sheet", root, manifest.Translation.SheetSHA256)
 	}
 	return manifest, data, nil
 }
@@ -207,6 +214,7 @@ func translate(root string, sheet Sheet, sheetSHA string, current anchor.Identit
 			move = &records[index]
 		}
 	}
+	after, moved := activityHead(move, false)
 	if move == nil || move.ServiceRoot != root || move.OldRoot != sheet.Root || move.NewRoot != current {
 		return summary, refused("the relocation ledger of %s records no move from the sheet's root (%s) to this disk (%s): the sheet is not of the root this one was moved from", root, sheet.Root, current)
 	}
@@ -300,9 +308,27 @@ func translate(root string, sheet Sheet, sheetSHA string, current anchor.Identit
 			return summary, refused("%s would change without its anchor", change.Path)
 		}
 	}
+	// What the record says it translated: the runs whose logs change, and the activity ordinals between the move and now.
+	if !moved {
+		return summary, refused("the relocation ledger's move of %s records no activity sequence", root)
+	}
+	through, planned := activityHead(&RecordV1{Heads: discovery.Heads}, true)
+	if !planned || through < after {
+		return summary, refused("the activity store's sequence (%d) is not after the move's (%d)", through, after)
+	}
+	translation := &TranslationV1{MoveSequence: move.Sequence, SheetSHA256: sheetSHA, ActivityAfter: after, ActivityThrough: through, Runs: []string{}}
+	for _, entry := range proofs {
+		if keep[activity.LogPath(root, entry.RunID)] {
+			translation.Runs = append(translation.Runs, entry.RunID)
+		}
+	}
+	sort.Strings(translation.Runs)
+	if len(translation.Runs) != summary.Translated {
+		return summary, refused("%d activity logs would change, but %d of them are the logs of runs the sheet lists", summary.Translated, len(translation.Runs))
+	}
 	manifest := Manifest{Kind: TranslationKind, SchemaVersion: ManifestSchemaVersion, CreatedAt: now().Format(time.RFC3339Nano), ServiceRoot: root,
 		Root: current, UID: os.Geteuid(), BootID: bootID(), Command: opts.Command, Namespaces: namespaces, TopLevel: entries,
-		Objects: scanned.objects, ProviderProofs: proofs, SheetSHA256: sheetSHA}
+		Objects: scanned.objects, ProviderProofs: proofs, Translation: translation}
 	if err := recordIdentities(&manifest, live, scanned); err != nil {
 		return summary, err
 	}
@@ -327,6 +353,100 @@ func translate(root string, sheet Sheet, sheetSHA string, current anchor.Identit
 		plan, _, err := planAll(root, t, proofs)
 		return restrict(plan, keep), err
 	})
+}
+
+// activityHead answers the activity store's sequence a record's activity-sequence head holds: its old value (before,
+// as a translation, which changes no sequence, plans it) or its new one (as a move leaves it).
+func activityHead(record *RecordV1, old bool) (uint64, bool) {
+	if record == nil {
+		return 0, false
+	}
+	for _, head := range record.Heads {
+		if head.Name != activity.AnchorSequence {
+			continue
+		}
+		value := head.New
+		if old {
+			value = head.Old
+		}
+		number, _, found := strings.Cut(value, ":")
+		sequence, err := strconv.ParseUint(number, 10, 64)
+		if !found || err != nil || strconv.FormatUint(sequence, 10) != number {
+			return 0, false
+		}
+		return sequence, true
+	}
+	return 0, false
+}
+
+// ProofTranslation is one relocate-provider-proofs record of a service root's relocation ledger, checked.
+type ProofTranslation struct {
+	Sequence int
+	TranslationV1
+}
+
+// ProviderProofTranslations answers every translation of provider proofs a service root's relocation ledger records,
+// read as relocate reads the ledger (History: every record's chain and the head checked). Each is checked against the
+// ledger itself: a record of this root that moved nothing, naming as its move an earlier record that did, with no move
+// in between, the two records' activity-sequence heads its activity ordinals, and one log and one log anchor rewritten
+// for each run it names. A root never relocated answers none. Any read or check error is answered as such, and a
+// reader then accepts nothing by a translation.
+func ProviderProofTranslations(root string) ([]ProofTranslation, error) {
+	records, err := History(root)
+	if err != nil {
+		return nil, err
+	}
+	var result []ProofTranslation
+	for index, record := range records {
+		if record.Translation == nil {
+			continue
+		}
+		t := *record.Translation
+		if record.ServiceRoot != root || record.OldRoot != record.NewRoot || t.MoveSequence < 1 || t.MoveSequence > index {
+			return nil, refused("the relocation ledger's record %d is not a translation of a move before it", record.Sequence)
+		}
+		move := records[t.MoveSequence-1]
+		if move.Translation != nil || move.OldRoot == move.NewRoot || move.NewRoot != record.OldRoot || move.ServiceRoot != record.ServiceRoot {
+			return nil, refused("the relocation ledger's record %d names as its move record %d, which is not the move of this root", record.Sequence, t.MoveSequence)
+		}
+		for _, between := range records[t.MoveSequence:index] {
+			if between.OldRoot != between.NewRoot {
+				return nil, refused("the relocation ledger's record %d follows another move than its own", record.Sequence)
+			}
+		}
+		after, movedOK := activityHead(&move, false)
+		through, plannedOK := activityHead(&record, true)
+		if !movedOK || !plannedOK || after != t.ActivityAfter || through != t.ActivityThrough || through < after || !digestPattern.MatchString(t.SheetSHA256) {
+			return nil, refused("the relocation ledger's record %d does not hold the activity sequences of its move and its own", record.Sequence)
+		}
+		if len(t.Runs) == 0 || 2*len(t.Runs) != record.Files || record.Xattrs != 0 {
+			return nil, refused("the relocation ledger's record %d names %d runs for %d files", record.Sequence, len(t.Runs), record.Files)
+		}
+		for position, run := range t.Runs {
+			if runtimecatalog.ValidateIdentifier(run) != nil || position > 0 && t.Runs[position-1] >= run {
+				return nil, refused("the relocation ledger's record %d names runs that are not sorted run identifiers", record.Sequence)
+			}
+		}
+		result = append(result, ProofTranslation{Sequence: record.Sequence, TranslationV1: t})
+	}
+	return result, nil
+}
+
+// TranslatedRuns answers whether a run's provider proofs were translated, from the root's relocation ledger, for the
+// collector (activity.Service.SetTranslatedRuns). When the ledger does not read or check, every run counts as
+// translated, so every provider-integrity failure is recorded as a marker of its own, which nothing accepts.
+func TranslatedRuns(root string) (func(run string) bool, error) {
+	translations, err := ProviderProofTranslations(root)
+	if err != nil {
+		return func(string) bool { return true }, err
+	}
+	runs := map[string]bool{}
+	for _, translation := range translations {
+		for _, run := range translation.Runs {
+			runs[run] = true
+		}
+	}
+	return func(run string) bool { return runs[run] }, nil
 }
 
 // restrict answers the changes of plan to the files keep names, in plan's order, and all its heads.

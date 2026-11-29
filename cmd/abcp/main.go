@@ -34,6 +34,7 @@ import (
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/preview"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/readmodel"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/recovery"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/relocation"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/remotetarget"
 	runctl "github.com/pankajleh/autonomous-builder-control-plane/internal/run"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/runadmission"
@@ -1043,6 +1044,14 @@ func serveCommand(args []string, stderr io.Writer) int {
 		return 1
 	}
 	activityService.SetEvictions(evictions.Fact)
+	// A run whose provider proofs relocate-provider-proofs translated records a later provider-integrity failure as a
+	// marker of its own (docs/plans/relocate-provider-proofs.md); a relocation ledger that does not check counts every run
+	// so. No ABCP runs while the ledger changes, so it is read once here.
+	translated, err := relocation.TranslatedRuns(*serviceRoot)
+	if err != nil {
+		fmt.Fprintln(stderr, "abcp relocation ledger does not check: every provider-integrity failure is recorded as after a translation")
+	}
+	activityService.SetTranslatedRuns(translated)
 	forgets, err := eviction.OpenForgetStore(*serviceRoot)
 	if err != nil {
 		fmt.Fprintln(stderr, "open run forget store safely")
