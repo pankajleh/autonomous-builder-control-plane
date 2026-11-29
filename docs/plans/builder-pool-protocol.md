@@ -347,7 +347,12 @@ behaviour and a `resume` of a dispatch after a reconnect.
 ### 3.8 Limits
 
 - Header 64 KiB, body 1 MiB, chunk 256 KiB, window 1 MiB per stream.
-- At most `max_builders` + 4 handshakes at once, 10 s each.
+- At most `max_builders` + 4 connections before hello at once, each holding its slot from its handshake (10 s) until its
+  hello is answered (10 s); at most 2 connections per peer address, counted before TLS (Stream B's code review).
+- A connection's first frame (hello; `reserve` on the socket) has a header of at most 16 KiB and no body, both refused
+  from their lengths before anything is allocated. A live builder's hello is about 5 KiB.
+- serve holds each run to its credit: a run's stream past its 1 MiB window loses that run's relay only. A run that
+  stops reading overflows its own connection's queue (32 MiB), never the builder's.
 - A dispatch's files at most 64 (each at most 16 MiB), its read paths at most `MaxReadPaths` (16). Each read path
   holds at most 20,000 entries. A dispatch carries at most 2 GiB in all, the bundle included. Stream B's measurements
   (§10) put a dispatch well under 1 GB, so these stand. No secret travels in a dispatch.
@@ -686,16 +691,25 @@ In PR 2 each of these ends the run. `builder_lost` fails it, and the builder's f
 
 ```json
 {"schema_version": 1,
- "listen": "10.40.0.23:18890",
+ "listen": "10.40.0.X:18890",
  "allowed_peers": ["10.40.0.0/24", "10.40.1.0/24"],
- "tls_key_file": "/home/devagent/local-integration/repo-c-abcp/runtime/abcp-config/builder-pool/server.key",
- "credential_files": ["/home/devagent/local-integration/repo-c-abcp/runtime/abcp-config/builder-pool/pool.credential"],
+ "tls_key_file": "$R/abcp-config/builder-pool/server.key",
+ "credential_files": ["$R/abcp-config/builder-pool/pool.credential"],
  "sync_manifest_file": "/var/lib/df-builder-sync/manifest.json",
  "max_builders": 20,
  "slots_per_builder": 2,
  "lanes": ["claude-api", "codex-api"],
  "dispatch": false}
 ```
+
+- `$R` is the runtime root written out (`/home/devagent/local-integration/repo-c-abcp/runtime`): every path is absolute
+  and clean. `10.40.0.X` is `df-live-1`'s private address. The file itself is 0600, devagent's.
+- `server.key`: Ed25519, PKCS#8 PEM, devagent 0600. `pool.credential`: 64 hex characters, no newline (one trailing
+  newline is also accepted), devagent 0600; a second file may follow during a rotation.
+- `sync_manifest_file` may be left out: that path is its default.
+- **serve logs `key_sha256=<64 hex>` at start**, in `abcp builder pool ready=true listen=… key_sha256=… max_builders=…
+  dispatch=false generation=…`. It is the SHA-256 of the key's SubjectPublicKeyInfo DER, the same as
+  `openssl pkey -in server.key -pubout -outform DER | sha256sum`, and is the launch template's `--server-key-sha256`.
 
 - `listen` must be a private (RFC 1918) or loopback address and a port. Never a wildcard or a public address. The tests
   use loopback.
@@ -750,12 +764,23 @@ In PR 2 each of these ends the run. `builder_lost` fails it, and the builder's f
 - **`cmd/abcp`:** `serve --builder-pool-file`, `run --builder-dispatch-socket`, and `builder`:
 
 ```text
-abcp builder --controller 10.40.0.23:18890 --server-key-sha256 <hex> [--server-key-sha256 <hex>] --ralphex <path>...
-  [--credential-file /run/abcp-builder/pool.credential] [--instance-file /run/abcp-builder/instance.json]
-  [--wall-file /var/lib/abcp-builder/build-wall.json] [--sync-manifest-file /var/lib/df-builder-sync/manifest.json]
-  [--slots 2] [--runtime-dir /run/abcp-builder] [--state-dir /var/lib/abcp-builder]
-  [--state-file <runtime-dir>/state.json] [--notice-file <runtime-dir>/notice.json]
+/usr/local/bin/abcp builder --controller 10.40.0.X:18890 --server-key-sha256 <hex> [--server-key-sha256 <hex>]
+  --ralphex /home/devagent/ralphex-behavior-lab/tools/ralphex/.bin/ralphex-v1.7.0-abcp2
 ```
+
+  Every other flag defaults to what Stream B's boot sync writes:
+
+  | Flag | Default | What |
+  |---|---|---|
+  | `--credential-file` | `/run/abcp-builder/pool.credential` | 0400, the builder's user (devagent) |
+  | `--instance-file` | `/run/abcp-builder/instance.json` | `{instance_id, private_ip, market}` (`schema_version` optional) |
+  | `--wall-file` | `/var/lib/abcp-builder/build-wall.json` | `df-live-1`'s bytes, 0600 |
+  | `--sync-manifest-file` | `<state-dir>/manifest.json` = `/var/lib/abcp-builder/manifest.json` | the manifest it extracted by |
+  | `--slots` | 2 | 1 to 8, at most `slots_per_builder` |
+  | `--runtime-dir` | `/run/abcp-builder` | tmpfs (checked), 0700 |
+  | `--state-dir` | `/var/lib/abcp-builder` | 0700: staging under `runs/` |
+  | `--state-file` | `<runtime-dir>/state.json` = `/run/abcp-builder/state.json` | for root's helper |
+  | `--notice-file` | `<runtime-dir>/notice.json` = `/run/abcp-builder/notice.json` | from root's helper |
 
   Exit codes (§3.3): 0 stopped by a signal, 1 refused at start, 2 usage, 3 refused for what a re-sync from `df-live-1`
   fixes (`abcp_mismatch` above all), 4 refused for what only a new image fixes.
@@ -910,3 +935,18 @@ Decisions the code took where the plan was silent or wrong (recorded above):
 - `"dispatch": true` makes the pool file not load (`ready=false`), as any other file that does not check, rather than a
   usage error.
 - Exit code 4 is new: refused for what only a new image fixes; 3 is what a re-sync fixes.
+
+Stream B's code review at `cce5364` (one serious finding, two moderate, five minor), each fixed in its own commit with
+a test that reproduced it first:
+1. Connections before hello were unlimited and cost memory before authentication: a connection now holds its pending
+   slot until its hello is answered, a peer holds at most 2 connections, and the first frame is read with a 16 KiB cap
+   and no body, refused before allocation (4 KiB, as proposed, would refuse a live hello of about 5 KiB).
+2. A dispatch the builder refused or dropped kept its slot: serve frees a current lease on a stale from its own builder,
+   and the builder answers `released` to a release of a dispatch it does not hold.
+3. A release during prepare left an unmarked folder and the builder then would not start: `remove` waits for prepare,
+   no folder is made after the dispatch's context ended, and the marker goes only with the folder.
+4. A temporary accept error ended the listener with no log: retried with backoff, logged once a minute.
+5. The runtime folder is checked to be tmpfs.
+6. serve's own addresses are read again every 30 s.
+7. The relay holds each run to its credit; a run past it loses only its own relay.
+8. A notice's kind is checked and logged quoted.

@@ -113,7 +113,8 @@ func newWorld(t *testing.T, bwrap string, script string) *world {
 		w.uid = 1000
 		os.Chown(w.home, w.uid, w.uid)
 	}
-	writeSmall(t, filepath.Join(root, "instance.json"), `{"schema_version":1,"instance_id":"i-0123456789abcdef0","private_ip":"127.0.0.1","market":"spot"}`, 0o644)
+	// Stream B's boot sync writes the instance file without a schema version.
+	writeSmall(t, filepath.Join(root, "instance.json"), `{"instance_id":"i-0123456789abcdef0","private_ip":"127.0.0.1","market":"spot"}`, 0o644)
 	writeSmall(t, filepath.Join(root, "pool.credential"), testCredential+"\n", 0o400)
 	writeSmall(t, filepath.Join(root, "sync-manifest.json"), `{"schema_version":1,"packed_at":"2026-11-29T10:00:00Z","wall_file_sha256":"`+strings.Repeat("e", 64)+
 		`","folders":[{"path":"/x","role":"library","fingerprint":"fp-x","entries":1,"size":2,"object":"o","bytes":3,"sha256":"`+strings.Repeat("e", 64)+`"}],"files":[]}`, 0o644)

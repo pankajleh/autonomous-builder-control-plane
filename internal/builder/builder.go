@@ -87,9 +87,10 @@ type Timing struct {
 // DefaultTiming is §3.3 and §3.5's.
 var DefaultTiming = Timing{ControllerGone: 60 * time.Second, BackoffMin: time.Second, BackoffMax: 30 * time.Second, NoticeEvery: time.Second}
 
-// InstanceV1 is root's instance file.
+// InstanceV1 is root's instance file, /run/abcp-builder/instance.json: {instance_id, private_ip, market}, with
+// schema_version 1 or none.
 type InstanceV1 struct {
-	SchemaVersion int    `json:"schema_version"`
+	SchemaVersion int    `json:"schema_version,omitempty"`
 	InstanceID    string `json:"instance_id"`
 	PrivateIP     string `json:"private_ip"`
 	Market        string `json:"market"`
@@ -138,7 +139,8 @@ func (c *Config) defaults() {
 		c.NoticeFile = filepath.Join(c.RuntimeDir, "notice.json")
 	}
 	if c.SyncManifestFile == "" {
-		c.SyncManifestFile = builderproto.DefaultSyncManifestFile
+		// The boot sync leaves the manifest it extracted by in the state folder.
+		c.SyncManifestFile = filepath.Join(c.StateDir, "manifest.json")
 	}
 	if c.Getuid == nil {
 		c.Getuid = os.Geteuid
@@ -358,8 +360,8 @@ func readInstance(path string) (InstanceV1, error) {
 	if err := readSmall(path, &instance); err != nil {
 		return instance, fmt.Errorf("instance file: %w", err)
 	}
-	if instance.SchemaVersion != 1 || net.ParseIP(instance.PrivateIP) == nil || instance.InstanceID == "" || instance.Market != "spot" && instance.Market != "on-demand" {
-		return instance, errors.New("instance file: schema_version 1, instance_id, private_ip and market (spot or on-demand) are required")
+	if instance.SchemaVersion > 1 || net.ParseIP(instance.PrivateIP) == nil || instance.InstanceID == "" || instance.Market != "spot" && instance.Market != "on-demand" {
+		return instance, errors.New("instance file: instance_id, private_ip and market (spot or on-demand) are required")
 	}
 	return instance, nil
 }
