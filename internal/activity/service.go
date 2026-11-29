@@ -59,6 +59,9 @@ type Service struct {
 	lastAccess map[string]time.Time
 	// evictions reports a controller-sealed worktree eviction (see SetEvictions).
 	evictions func(run string) (reason string, at time.Time, ok bool)
+	// translated reports a run whose provider proofs relocate-provider-proofs
+	// translated (see SetTranslatedRuns).
+	translated func(run string) bool
 	// evictionRecorded marks runs whose eviction event is already appended.
 	evictionRecorded map[string]bool
 	// gaps holds, per run, a provider replay gap seen once and not yet re-read.
@@ -579,6 +582,32 @@ func (s *Service) SetEvictions(evictions func(run string) (reason string, at tim
 	s.evictions = evictions
 }
 
+// SetTranslatedRuns installs the reader of the runs whose provider proofs
+// relocate-provider-proofs translated, from the service root's relocation
+// ledger (docs/plans/relocate-provider-proofs.md). It is set once before
+// serving. Markers are kept once per identity, so the run's first
+// provider-integrity marker would also stand for every later failure; the
+// preview resolver may accept that first one as the move's. A provider-integrity
+// failure of such a run is therefore recorded as a marker of its own
+// (ProviderIntegrityAfterTranslationID), which keeps the run ineligible.
+func (s *Service) SetTranslatedRuns(translated func(run string) bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.translated = translated
+}
+
+// providerIntegrityKey is the key of the marker a provider-integrity failure of
+// run records: its own after a translation of its proofs, else the run's one.
+func (s *Service) providerIntegrityKey(run string) string {
+	s.mu.Lock()
+	translated := s.translated
+	s.mu.Unlock()
+	if translated != nil && translated(run) {
+		return providerIntegrityAfterTranslation
+	}
+	return "provider-integrity"
+}
+
 func (s *Service) eviction(run string) (string, time.Time, bool) {
 	s.mu.Lock()
 	evictions := s.evictions
@@ -818,7 +847,7 @@ func (s *Service) collect(run, registration string, w *worker) {
 				} else if errors.Is(err, ErrIntegrity) {
 					providerFailed = true
 					s.diagnose(run, "provider-integrity", err)
-					if s.appendUnknown(run, registration, "provider-integrity", ProviderIntegrityTitle) != nil {
+					if s.appendUnknown(run, registration, s.providerIntegrityKey(run), ProviderIntegrityTitle) != nil {
 						return
 					}
 				} else if err != nil {

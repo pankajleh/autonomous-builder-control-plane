@@ -14,6 +14,7 @@ import (
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/authority"
 	capsule "github.com/pankajleh/autonomous-builder-control-plane/internal/context"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/eviction"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/relocation"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/runadmission"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/runtimecatalog"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/serviceapi"
@@ -170,6 +171,10 @@ func (r Resolver) Resolve(ctx context.Context, run, checkpoint string) (Source, 
 				case r.reviewedMarker(run, event):
 					// An operator found it was a run record the catalog could not
 					// give for a moment: it says nothing about any checkpoint.
+				case r.relocatedMarker(run, event):
+					// The move of the service root left the run's provider proof
+					// naming the old disk's progress file until relocate-provider-proofs
+					// translated it: it says nothing about any checkpoint either.
 				default:
 					return fail()
 				}
@@ -272,13 +277,56 @@ const (
 	maxMarkerReviewBytes = 4 << 10
 )
 
+// providerIntegrityMarker reports whether e is the run's provider-integrity marker: its exact identity, title, kind and
+// no source IDs.
+func providerIntegrityMarker(run string, e activity.Event) bool {
+	return e.SchemaVersion == "ActivityEventV1" && e.AuthorityLevel == "PROVIDER_DETAIL" && e.SourceKind == "RALPHEX_PROGRESS" &&
+		e.Category == "WARNING" && e.Status == "UNKNOWN" && e.Title == activity.ProviderIntegrityTitle &&
+		e.ActivityID == activity.ProviderIntegrityID(run) && e.SourceSessionID == "" && e.SourceEventID == "" && e.Ordinal != 0
+}
+
+// relocatedMarker reports whether e is the provider-integrity marker the move of the service root left on a run, which
+// relocate-provider-proofs put right (Repo B docs/plans/relocate-provider-proofs.md). All three must hold, each read
+// from the relocation ledger with its chain checked (relocation.ProviderProofTranslations); any read or check error
+// leaves the marker making the run ineligible:
+//
+//   - e is the run's provider-integrity marker exactly as a collector batch's failed check records it (its identity,
+//     title, kind, its key's source digest, no source IDs). The step is not in a marker, only in the collector's
+//     diagnostic line, so it is taken from the translation: until then the run's proof named a progress file the
+//     collector could not find here, which fails a batch's progress-before check;
+//   - a translation record names the run as one whose provider proofs it rewrote (not a run whose file was gone, nor a
+//     proof that came across as it was);
+//   - e was recorded after the move that translation puts right and before the translation: its ordinal is above the
+//     activity sequence the move recorded and at most the one the translation recorded, with ABCP stopped.
+//
+// A failure of the run after the translation is recorded as a marker of its own
+// (activity.ProviderIntegrityAfterTranslationID), which this never accepts, nor any other marker.
+func (r Resolver) relocatedMarker(run string, e activity.Event) bool {
+	if !providerIntegrityMarker(run, e) || e.SourceDigest != activity.ProviderIntegritySource(run) {
+		return false
+	}
+	translations, err := relocation.ProviderProofTranslations(r.Root)
+	if err != nil {
+		return false
+	}
+	for _, translation := range translations {
+		if e.Ordinal <= translation.ActivityAfter || e.Ordinal > translation.ActivityThrough {
+			continue
+		}
+		for _, translated := range translation.Runs {
+			if translated == run {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // reviewedMarker reports whether e is the run's provider-integrity marker (its exact identity, title, kind and no source
 // IDs) and an operator's MarkerReviewV1 names exactly it: the run, the marker, its ordinal and the one step a review may
 // name. Anything else, a missing or unreadable review included, leaves the marker making the run ineligible.
 func (r Resolver) reviewedMarker(run string, e activity.Event) bool {
-	if e.SchemaVersion != "ActivityEventV1" || e.AuthorityLevel != "PROVIDER_DETAIL" || e.SourceKind != "RALPHEX_PROGRESS" ||
-		e.Category != "WARNING" || e.Status != "UNKNOWN" || e.Title != activity.ProviderIntegrityTitle ||
-		e.ActivityID != activity.ProviderIntegrityID(run) || e.SourceSessionID != "" || e.SourceEventID != "" || e.Ordinal == 0 {
+	if !providerIntegrityMarker(run, e) {
 		return false
 	}
 	folder := filepath.Join(r.Root, "marker-reviews")

@@ -67,8 +67,26 @@ type Manifest struct {
 	// ProviderProofs are the activity collector's provider proofs and the progress files they name, outside every
 	// namespace (activity.ProviderProofFiles); relocate translates each that held for the copied file.
 	ProviderProofs []activity.ProviderProofFile `json:"provider_proofs"`
-	// SheetSHA256 is, in relocate-provider-proofs' manifest only, the SHA-256 of the sheet it translates with.
-	SheetSHA256 string `json:"sheet_sha256,omitempty"`
+	// Translation is, in relocate-provider-proofs' manifest only, what it translates; its record in the relocation
+	// ledger carries the same.
+	Translation *TranslationV1 `json:"translation,omitempty"`
+}
+
+// TranslationV1 is what relocate-provider-proofs translated, in its manifest and in its record of the relocation ledger
+// (docs/plans/relocate-provider-proofs.md).
+type TranslationV1 struct {
+	// MoveSequence is the record of the move it puts right, the last move before it.
+	MoveSequence int `json:"move_sequence"`
+	// SheetSHA256 is the sheet it translated with.
+	SheetSHA256 string `json:"sheet_sha256"`
+	// ActivityAfter is the activity store's sequence when the move was recorded, ActivityThrough when this translation
+	// was planned, with ABCP stopped: an activity event whose ordinal is above the first and at most the second was
+	// recorded between the move and the translation. Both are the activity-sequence heads of the two records.
+	ActivityAfter   uint64 `json:"activity_after"`
+	ActivityThrough uint64 `json:"activity_through"`
+	// Runs are the runs whose provider proofs it rewrote, sorted: not a run whose proof's file is no longer here
+	// (not_here), nor one whose proof had failed where it was recorded and came across as it was.
+	Runs []string `json:"runs"`
 }
 
 // Sheet is provider-proof-sheet's record of a root's provider proofs where they were written, with its ABCP stopped:

@@ -1,6 +1,7 @@
 # Moving a root moves its provider proofs too: `relocate-manifest` lists them, `relocate` translates them, and a one-off for a root already moved
 
-Status: **built**, 2026-11-29, not deployed. Exact base: `f21f552` (#213). Follows `docs/plans/relocate-service-root.md`
+Status: **built**, 2026-11-29, not deployed. Exact base: `f21f552` (#213); §4 (the markers the move left) stacks on
+#214. Follows `docs/plans/relocate-service-root.md`
 (#212), whose "What a move still changes" named this gap for a build interrupted by a move.
 
 ## Why
@@ -118,16 +119,43 @@ a crash at `prepared`, one activity event, then every run refused). A root with 
 translations all finished (no `pending.json`), starts as before. **If `relocate-provider-proofs` (or `relocate`) exits
 abnormally, killed or with no `abcp …` summary line, run it again with the same arguments before starting ABCP.**
 
-## What this does not change
+## 4. The markers the move left: accepted only between the move and the translation
 
-- **The markers already recorded stay.** Each of the 7 runs has one provider-integrity marker in its activity
-  (`activity.ProviderIntegrityID`, recorded once), and the preview and hosted resolvers keep refusing those runs. A
-  marker review (`marker-reviews/<run>.json`) accepts only step `revalidate-binding/registration`, not
-  `progress-before`. After the one-off, no new marker is recorded, and a resumed run's progress is proved and collected.
-  Making the 7 runs previewable again is a separate decision. For example, the resolver could accept a
-  provider-integrity marker recorded between a run's move and its translation, both in the relocation ledger, or a
-  review could name `progress-before`.
-- Projection revisions and cursors change once at a move, as #212 says.
+Each of the 7 runs has one provider-integrity marker (`activity.ProviderIntegrityID`), recorded after the move. The
+preview and hosted resolvers refused the run for it, and a marker review (`marker-reviews/<run>.json`) accepts only step
+`revalidate-binding/registration`. Stream B's decision (option 1, bounded): the resolver (`relocatedMarker`, beside
+`reviewedMarker` in `internal/preview/resolver.go`) accepts that marker only when all three hold. Each is read from the
+relocation ledger as relocate reads it (`relocation.ProviderProofTranslations`: `History`, every record's chain and the
+head checked), and any read or check error refuses:
+
+1. **The marker is the collector's failed check, exactly:** the run's provider-integrity identity, title, kind,
+   category and status, the provider-integrity key's source digest, and no source IDs. A marker does not hold the step
+   (only the collector's diagnostic line does: `abcp activity marker … step=progress-before class=integrity`). The step
+   is taken from the translation instead: until it, the run's proof named the old disk's file, which no batch's
+   progress-before check can pass here.
+2. **The run's proofs were rewritten** by a `relocate-provider-proofs` record, which now carries `translation`:
+   `move_sequence`, `sheet_sha256`, `activity_after`, `activity_through` and `runs`. `runs` lists the runs whose logs it
+   rewrote, and so no run that was `not_here` and no proof that came across as it was. The reader checks the record
+   against the ledger: it is of this root and moved nothing; its move is an earlier record that did, with no other
+   move between; its ordinals are the two records' `activity-sequence` heads; and it rewrote one log and one anchor per
+   run.
+3. **The marker was recorded between the move and the translation:** its ordinal is above `activity_after` (the
+   activity sequence the move recorded) and at most `activity_through` (the sequence when the translation was planned,
+   with ABCP stopped). Ordinals come from the activity store's own sequence, so no clock is compared.
+
+**A later failure is a marker of its own.** Markers are kept once per identity, so without a change a failure after the
+translation would be folded into the accepted marker and never seen. Two pieces stop that:
+
+- `abcp serve` reads the ledger once at its start (`relocation.TranslatedRuns`; no ABCP runs while the ledger changes)
+  and gives it to the collector (`activity.Service.SetTranslatedRuns`).
+- A provider-integrity failure of a translated run is then recorded as `ProviderIntegrityAfterTranslationID`, which the
+  resolver never accepts. A ledger that does not read or check counts every run as translated, so every such failure
+  is a marker nothing accepts.
+
+Everything else stays refused as before: any other marker, a marker before the move or after the translation, a run no
+translation names. A marker review is accepted as before.
+
+Not covered: projection revisions and cursors still change once at a move, as #212 says.
 
 ## Other identities pinned outside the anchors
 
@@ -181,6 +209,16 @@ No other stored pin is outside what `relocate` translates.
   - A relocation folder that cannot be read is refused by both with the read error itself, not as an unfinished move.
   - Serve opens the root's catalog as before on a root never relocated and on one relocated and translated to the end;
     run goes on to its manifest as before.
+- §4, `internal/preview`: the marker is accepted between the move and the translation, at the translation's last
+  ordinal, and as reviewed (as before). It is refused after the translation, before the move, for a run the translation
+  does not name, as a later failure's marker of its own, with another source or title, unreviewed on a root never
+  relocated, and with a ledger whose head or chain is broken, that has no history, whose folder others can read, whose
+  ordinals are not its records' heads, that names no move, that is of another root, or whose files are not its runs'.
+  `internal/relocation`, with a real one-off: its record names the translated run, and a marker recorded after the move
+  falls inside its ordinals while one recorded after it does not. A run whose file is gone since the move, or whose
+  proof came across as it was, is not named. A ledger that does not check makes every run translated, and a root never
+  relocated has none. `internal/activity`: a translated run's later failure is a second marker, and another run's is
+  folded into its one marker as before.
 - The relocation fixture writes its provider proofs with `internal/activity/activitytest`, which only tests import: the
   `abcp` binary holds no provider-proof writer but the collector's. Activity exports only what reads: a log's path, a
   progress file's session digest and its identity.

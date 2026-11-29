@@ -347,6 +347,9 @@ func readManifest(path string) (Manifest, []byte, error) {
 	if err := checkProofEntries(manifest.ProviderProofs); err != nil {
 		return Manifest{}, nil, err
 	}
+	if manifest.Translation != nil {
+		return Manifest{}, nil, refused("the manifest records a translation, which only relocate-provider-proofs' own manifest holds")
+	}
 	return manifest, data, nil
 }
 
@@ -1539,6 +1542,8 @@ type RecordV1 struct {
 	Xattrs            int             `json:"xattrs"`
 	Heads             []anchor.Head   `json:"heads"`
 	IdentitiesSHA256  string          `json:"identities_sha256"`
+	// Translation is, on relocate-provider-proofs' record only, what it translated (its manifest's).
+	Translation *TranslationV1 `json:"translation,omitempty"`
 }
 
 // identitiesV1 is relocation/<sequence>.identities.json: every object's old and new identity.
@@ -1596,7 +1601,7 @@ func appendRecord(root string, record pending, manifestData []byte, opts Options
 		RelocatedAt: now().Format(time.RFC3339Nano), StartedAt: record.StartedAt, Command: opts.Command, ServiceRoot: root,
 		ManifestSHA256: record.ManifestSHA256, ManifestCreatedAt: manifest.CreatedAt, ManifestBootID: manifest.BootID, BootID: bootID(),
 		OldRoot: record.OldRoot, NewRoot: record.NewRoot, Objects: record.Objects, Files: len(record.Files), Xattrs: len(record.Xattrs),
-		Heads: record.Heads, IdentitiesSHA256: sha256Hex(identities)})
+		Heads: record.Heads, IdentitiesSHA256: sha256Hex(identities), Translation: manifest.Translation})
 	if err != nil {
 		return 0, err
 	}
