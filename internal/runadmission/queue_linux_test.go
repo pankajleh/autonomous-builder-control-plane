@@ -216,7 +216,8 @@ func mustBinding(t *testing.T, f *queueFixture) AdmissionBindingV1 {
 }
 
 // GET /v1/capacity (docs/plans/capacity-read.md): QueuedAdmissions lists the admissions still queued for a cause, since
-// when, leaves out an expired one and a write in progress, and counts an entry it cannot read; it writes nothing.
+// when and in which repository, leaves out an expired one and a write in progress, and counts an entry it cannot read;
+// it writes nothing. Repositories names the profiles' repository once, with the digest its runs register.
 func TestQueuedAdmissionsListsTheQueuedAndCountsTheUnreadable(t *testing.T) {
 	f := newQueueFixture(t, true)
 	if queued, unreadable, err := f.controller.QueuedAdmissions(); err != nil || len(queued) != 0 || unreadable != 0 {
@@ -243,8 +244,13 @@ func TestQueuedAdmissionsListsTheQueuedAndCountsTheUnreadable(t *testing.T) {
 		t.Fatal(err)
 	}
 	queued, unreadable, err := f.controller.QueuedAdmissions()
-	if err != nil || len(queued) != 1 || queued[0].RunID != f.runID || !queued[0].QueuedSince.Equal(f.now) || unreadable != 1 {
+	if err != nil || len(queued) != 1 || queued[0].RunID != f.runID || !queued[0].QueuedSince.Equal(f.now) || unreadable != 1 ||
+		queued[0].RepositoryIdentityDigest != mustBinding(t, f).RepositoryIdentityDigest || len(queued[0].RepositoryIdentityDigest) != 64 {
 		t.Fatalf("queued = %+v, unreadable %d, %v", queued, unreadable, err)
+	}
+	if repositories := f.controller.Repositories(); len(repositories) != 1 || repositories[0].Path != f.repository ||
+		repositories[0].IdentityDigest != queued[0].RepositoryIdentityDigest {
+		t.Fatalf("repositories = %+v", repositories)
 	}
 	after, err := os.ReadDir(queuedDirectory)
 	if err != nil || len(after) != len(before) {

@@ -22,11 +22,11 @@ const (
 	maxHolderDescriptors = 4096
 )
 
-// HeldSlots answers how many of the run slot files at paths are held now, each by an exclusive flock as a run holds
-// its slot, and by which processes (GET /v1/capacity, docs/plans/capacity-read.md). It reads the kernel's lock table,
+// HeldSlots answers, for each run slot file at paths, whether it is held now by an exclusive flock, as a run holds its
+// slot, and by which process (GET /v1/capacity, docs/plans/capacity-read.md). It reads the kernel's lock table,
 // /proc/locks, and stats the slot files: it takes no lock, opens no slot file and creates nothing. A slot file not made
 // yet is free.
-func HeldSlots(paths []string) (int, map[int]bool, error) {
+func HeldSlots(paths []string) ([]Slot, error) {
 	return heldSlots(paths, "/proc/locks", "/proc")
 }
 
@@ -37,23 +37,23 @@ type flockHeld struct {
 	inode        uint64
 }
 
-func heldSlots(paths []string, lockTable, procRoot string) (int, map[int]bool, error) {
+func heldSlots(paths []string, lockTable, procRoot string) ([]Slot, error) {
 	locks, err := readFlocks(lockTable)
 	if err != nil {
-		return 0, nil, err
+		return nil, err
 	}
-	held, holders := 0, map[int]bool{}
-	for _, path := range paths {
+	slots := make([]Slot, len(paths))
+	for index, path := range paths {
 		info, err := os.Lstat(path)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return 0, nil, fmt.Errorf("read a run slot: %w", err)
+			return nil, fmt.Errorf("read a run slot: %w", err)
 		}
 		stat, ok := info.Sys().(*syscall.Stat_t)
 		if !info.Mode().IsRegular() || !ok {
-			return 0, nil, errors.New("a run slot is not a regular file")
+			return nil, errors.New("a run slot is not a regular file")
 		}
 		device := uint64(stat.Dev)
 		for _, lock := range locks {
@@ -63,13 +63,12 @@ func heldSlots(paths []string, lockTable, procRoot string) (int, map[int]bool, e
 			// The table names a file by its filesystem's device; most filesystems give stat the same device. One that
 			// does not (btrfs, some overlays) is confirmed by the holder's own descriptor of the slot file.
 			if (lock.major == deviceMajor(device) && lock.minor == deviceMinor(device)) || holdsFlockOn(procRoot, lock.pid, stat) {
-				held++
-				holders[lock.pid] = true
+				slots[index] = Slot{Held: true, PID: lock.pid}
 				break
 			}
 		}
 	}
-	return held, holders, nil
+	return slots, nil
 }
 
 // readFlocks reads the granted exclusive flocks of the lock table. A request still waiting ("->") is not a lock held.

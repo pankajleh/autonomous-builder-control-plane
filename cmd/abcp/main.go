@@ -1270,8 +1270,8 @@ func serveCommand(args []string, stderr io.Writer) int {
 		engines, buildIsolation = admissions, admissions
 	}
 	// GET /v1/capacity (docs/plans/capacity-read.md): run slots taken and builds waiting, for a gauge. Only a controller
-	// that launches builds answers it; without one, or when a repository's slots cannot be found, the route says it is
-	// unsupported and the rest of the service runs.
+	// that launches builds answers it; without one the route says it is unsupported. Nothing here runs Git: a
+	// repository's slots are found at the first count, and until they are the route answers 503.
 	var capacityReader serviceapi.CapacityReader
 	if admissions != nil {
 		if reader, err := newCapacity(*parallelRuns, admissions.Repositories(), catalog, cursors, admissions); err != nil {

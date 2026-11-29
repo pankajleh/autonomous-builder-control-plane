@@ -5,6 +5,8 @@ package main
 import (
 	"bufio"
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/actioncontrol"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/capacity"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/recovery"
 	runctl "github.com/pankajleh/autonomous-builder-control-plane/internal/run"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/runadmission"
@@ -64,7 +67,7 @@ func capacityTestReader(t *testing.T, f resumeServiceFixture) (*runtimecatalog.C
 		t.Fatal(err)
 	}
 	return catalog, func() (serviceapi.CapacityV1, error) {
-		reader, err := newCapacity(3, []string{f.governed.Repository().Path}, catalog, cursors, nil)
+		reader, err := newCapacity(3, productRepositories(f), catalog, cursors, nil)
 		if err != nil {
 			return serviceapi.CapacityV1{}, err
 		}
@@ -72,6 +75,13 @@ func capacityTestReader(t *testing.T, f resumeServiceFixture) (*runtimecatalog.C
 		defer cancel()
 		return reader.Capacity(ctx)
 	}
+}
+
+// productRepositories is the fixture's repository as the admission profiles name it.
+func productRepositories(f resumeServiceFixture) []runadmission.ProductRepository {
+	return []runadmission.ProductRepository{{
+		Path: f.governed.Repository().Path, IdentityDigest: runtimecatalog.RepositoryIdentityDigest(f.governed.Repository().Identity),
+	}}
 }
 
 // slotPaths answers the fixture repository's run slot files as abcp serve finds them.
@@ -124,7 +134,9 @@ func TestTheCapacityReadTakesNoLockARunNeeds(t *testing.T) {
 		started := time.Now()
 		answer, err := count()
 		if err != nil || answer.Running != 3 || answer.WaitingForSlot != 0 || answer.QueuedForCause != 0 || answer.Unknown != 0 ||
-			answer.Slots != (serviceapi.CapacitySlotsV1{Local: 3}) || time.Since(started) > 500*time.Millisecond {
+			answer.Slots != (serviceapi.CapacitySlotsV1{Local: 3}) || len(answer.Repositories) != 1 ||
+			answer.Repositories[0] != (serviceapi.CapacityRepositoryV1{Key: productRepositories(f)[0].IdentityDigest, Slots: 3, Running: 3}) ||
+			time.Since(started) > 500*time.Millisecond {
 			t.Fatalf("capacity while every lock is held = %+v, %v after %s", answer, err, time.Since(started))
 		}
 		if serviceapi.ValidateCapacityV1(answer) != nil {
@@ -205,4 +217,63 @@ func TestARunHoldingItsSlotIsRunningUntilItsOwnerIsGone(t *testing.T) {
 	if answer, err := count(); err != nil || answer.Running != 0 || answer.WaitingForSlot != 0 || answer.Unknown != 0 {
 		t.Fatalf("capacity once the run's process is gone = %+v, %v", answer, err)
 	}
+}
+
+// abcp serve's start runs no Git for the capacity read: with a git that hangs, setting the read up answers at once.
+// The first count then answers no capacity (the route's 503) within capacity.ResolveTimeout, and once Git answers
+// again, the same reader counts.
+func TestAHungGitNeverDelaysServesStartAndTheReadCountsOnceItAnswers(t *testing.T) {
+	f := newResumeServiceFixture(t)
+	catalog, err := runtimecatalog.Open(f.serviceRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer catalog.Close()
+	cursors, err := serviceapi.NewCursorSigner("capacity-test", []byte(strings.Repeat("k", 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hung := t.TempDir()
+	writeCLIFile(t, filepath.Join(hung, "git"), []byte("#!/bin/sh\nexec sleep 60\n"), 0o700)
+	path := os.Getenv("PATH")
+	t.Setenv("PATH", hung+string(os.PathListSeparator)+path)
+
+	started := time.Now()
+	reader, err := newCapacity(3, productRepositories(f), catalog, cursors, nil)
+	if err != nil || time.Since(started) > 100*time.Millisecond {
+		t.Fatalf("setting the read up with a hung git = %v after %s", err, time.Since(started))
+	}
+	grants := filepath.Join(t.TempDir(), "grants")
+	writeCLIFile(t, grants, []byte(`{"principals":[]}`), 0o600)
+	authority, err := serviceapi.LoadAuthorityMatcher(grants)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := serviceapi.NewServer(serviceapi.ServerConfig{
+		Authenticator: capacityTestAuthenticator{}, Authority: authority, Catalog: catalog, CursorSigner: cursors, Capacity: reader,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	started = time.Now()
+	response := httptest.NewRecorder()
+	server.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/v1/capacity", nil))
+	if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), `"code":"capacity_unavailable"`) ||
+		!strings.Contains(response.Body.String(), `"retryable":true`) || time.Since(started) > capacity.ResolveTimeout+time.Second {
+		t.Fatalf("capacity while git hangs = %d %s after %s", response.Code, response.Body.String(), time.Since(started))
+	}
+
+	// Git answers again; the failure is kept for capacity.CacheFor, then the same reader finds the slots and counts.
+	t.Setenv("PATH", path)
+	time.Sleep(capacity.CacheFor)
+	answer, err := reader.Capacity(context.Background())
+	if err != nil || answer.Slots.Local != 3 || len(answer.Repositories) != 1 {
+		t.Fatalf("capacity once git answers = %+v, %v", answer, err)
+	}
+}
+
+type capacityTestAuthenticator struct{}
+
+func (capacityTestAuthenticator) Authenticate(*http.Request) (serviceapi.Principal, error) {
+	return serviceapi.Principal{PrincipalID: "capacity-test", PrincipalType: serviceapi.PrincipalService, AuthnMethod: "test-v1"}, nil
 }

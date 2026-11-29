@@ -1,16 +1,19 @@
 // Package capacity answers GET /v1/capacity (docs/plans/capacity-read.md): how many run slots are taken, how many
-// builds wait for one, how many admissions are queued for a passing cause, and how many slots there are.
+// builds wait for one, how many admissions are queued for a passing cause, and how many slots there are, in all and for
+// each product repository.
 //
 // The slots taken come from the kernel's lock table: a run holds its slot as an exclusive flock on a slot file, so the
 // slots held are the slots in use, read without taking any lock (HeldSlots). The waiting builds come from the runs that
 // have not ended: the runtime catalog's owner records name every run whose abcp run registered and has not retired its
 // lease, and of those only the ones whose process lives and holds no slot are read, each from its ledger's whole lines
-// without the ledger's lock. Ended runs, most of the catalog, are never opened. An answer is kept for CacheFor.
+// without the ledger's lock. Ended runs, most of the catalog, are never opened. An answer, or a failure, is kept for
+// CacheFor.
 package capacity
 
 import (
 	"context"
 	"errors"
+	"sort"
 	"time"
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/domain"
@@ -21,19 +24,27 @@ import (
 )
 
 const (
-	// CacheFor is the longest an answer is kept before the runs are counted again.
+	// CacheFor is the longest an answer, or a failed count, is kept before the runs are counted again.
 	CacheFor = 5 * time.Second
 	// CountTimeout bounds one count. A count runs apart from the request that started it, so a request that ends
-	// cannot cut it short; a count that does not finish in time gives no answer, and none is kept.
+	// cannot cut it short; a count that does not finish in time gives no answer. A catalog read in it may still wait up
+	// to the catalog's lock timeout past it (runtimecatalog.LockTimeout), as that wait takes no context.
 	CountTimeout = 10 * time.Second
+	// ResolveTimeout bounds how long a count waits for a repository's slot folder to be found.
+	ResolveTimeout = 3 * time.Second
 	// stoppingSource is the ledger source of a run's own move to RECOVERY_REQUIRED when abcp run is stopped
 	// (internal/run, Runner.Run): such a run is about to exit, not waiting.
 	stoppingSource = "ralphex-adapter"
 )
 
-// Owners lists the owners of the runs that have not ended (runtimecatalog.Catalog.OwnerLeases).
+// ErrSlotsUnresolved says a product repository's run slot folder has not been found yet: there is no answer until it is.
+var ErrSlotsUnresolved = errors.New("a product repository's run slots are not found yet")
+
+// Owners lists the owners of the runs that have not ended, and reads one run's registration
+// (runtimecatalog.Catalog).
 type Owners interface {
 	OwnerLeases() ([]runtimecatalog.OwnerRecord, error)
+	ReadRun(string) (runtimecatalog.RunRegistrationV1, error)
 }
 
 // States reads one run's state from its ledger (NewStates).
@@ -41,26 +52,43 @@ type States interface {
 	Snapshot(context.Context, string) (readmodel.Snapshot, error)
 }
 
-// Queued is an admission queued for a passing cause: its run and since when.
+// Queued is an admission queued for a passing cause: its run, since when, and its repository's key ("" when unknown).
 type Queued struct {
 	RunID string
 	Since time.Time
+	Key   string
 }
 
 // Queue lists the admissions queued for a passing cause, and how many entries could not be read
 // (runadmission.Controller.QueuedAdmissions).
 type Queue func() ([]Queued, int, error)
 
-// Held answers how many local run slots are held now and by which processes (HeldSlots).
-type Held func() (int, map[int]bool, error)
+// Slot is one run slot file as the lock table shows it: held or free, and by which process.
+type Slot struct {
+	Held bool
+	PID  int
+}
+
+// Repository is a product repository the profiles build in: its key, the digest of its identity
+// (runtimecatalog.RepositoryIdentityDigest, as a run's registration and GET /v1/runs name it), and its checkout.
+type Repository struct {
+	Key  string
+	Path string
+}
 
 // Config is what a Reader counts from.
 type Config struct {
-	// LocalSlots is every run slot of this host: abcp serve's --parallel-runs for each product repository.
-	LocalSlots int
-	Held       Held
-	Owners     Owners
-	States     States
+	// SlotsPerRepository is abcp serve's --parallel-runs: each repository checkout has that many run slots.
+	SlotsPerRepository int
+	Repositories       []Repository
+	// SlotFolder finds a checkout's run slot folder (run.RunSlotDirectory); it must end when its context does.
+	SlotFolder func(context.Context, string) (string, error)
+	// SlotPaths names a slot folder's first n slot files (run.RunSlotPaths).
+	SlotPaths func(string, int) []string
+	// Held reads the slot files (HeldSlots); nil is HeldSlots.
+	Held   func([]string) ([]Slot, error)
+	Owners Owners
+	States States
 	// Queue, when set, lists the admission queue (R7); without it nothing is queued.
 	Queue Queue
 	// Live reports whether an owner's process still runs; nil is runtimecatalog.VerifyLiveOwner.
@@ -68,46 +96,84 @@ type Config struct {
 	Clock func() time.Time
 }
 
+// checkout is a repository checkout and, once found, its slot files.
+type checkout struct {
+	Repository
+	paths     []string
+	resolving *resolution
+}
+
+// resolution is a search for a checkout's slot folder that may outlive the count that started it: a later count waits
+// for what is left of its time, and never starts a second one while it runs.
+type resolution struct {
+	done     chan resolved
+	deadline time.Time
+}
+
+type resolved struct {
+	folder string
+	err    error
+}
+
 // Reader answers serviceapi.CapacityReader.
 type Reader struct {
-	slots        int
-	held         Held
-	owners       Owners
-	states       States
-	queue        Queue
-	live         func(runtimecatalog.ActiveOwnerLeaseV1) bool
-	clock        func() time.Time
-	countTimeout time.Duration
+	perRepository  int
+	checkouts      []*checkout
+	slotFolder     func(context.Context, string) (string, error)
+	slotPaths      func(string, int) []string
+	held           func([]string) ([]Slot, error)
+	owners         Owners
+	states         States
+	queue          Queue
+	live           func(runtimecatalog.ActiveOwnerLeaseV1) bool
+	clock          func() time.Time
+	countTimeout   time.Duration
+	resolveTimeout time.Duration
 	// gate serialises counts, so concurrent requests share one count instead of each reading the runs.
 	gate      chan struct{}
 	answer    serviceapi.CapacityV1
+	failure   error
 	countedAt time.Time
 	counted   bool
 }
 
 var _ serviceapi.CapacityReader = (*Reader)(nil)
 
-// New answers a Reader over config.
+// New answers a Reader over config. It reads nothing: a repository's slot folder is found at the first count, so abcp
+// serve's start never waits for Git.
 func New(config Config) (*Reader, error) {
-	if config.LocalSlots < 1 || config.LocalSlots > serviceapi.MaxCapacityLocalSlots || config.Held == nil || config.Owners == nil || config.States == nil {
-		return nil, errors.New("capacity needs the local slots, who holds them, the run owners and their states")
+	if config.SlotsPerRepository < 1 || config.SlotsPerRepository > serviceapi.MaxCapacityRepositorySlots ||
+		len(config.Repositories) == 0 || len(config.Repositories) > serviceapi.MaxCapacityRepositories ||
+		config.SlotFolder == nil || config.SlotPaths == nil || config.Owners == nil || config.States == nil {
+		return nil, errors.New("capacity needs the slots of each repository, the repositories, their slot folders, the run owners and their states")
 	}
-	if config.Live == nil {
-		config.Live = func(lease runtimecatalog.ActiveOwnerLeaseV1) bool {
+	reader := &Reader{
+		perRepository: config.SlotsPerRepository, slotFolder: config.SlotFolder, slotPaths: config.SlotPaths,
+		held: config.Held, owners: config.Owners, states: config.States, queue: config.Queue, live: config.Live,
+		clock: config.Clock, countTimeout: CountTimeout, resolveTimeout: ResolveTimeout, gate: make(chan struct{}, 1),
+	}
+	for _, repository := range config.Repositories {
+		if !serviceapi.ValidCapacityRepositoryKey(repository.Key) || repository.Path == "" {
+			return nil, errors.New("a repository needs its identity digest and its checkout")
+		}
+		reader.checkouts = append(reader.checkouts, &checkout{Repository: repository})
+	}
+	if reader.held == nil {
+		reader.held = HeldSlots
+	}
+	if reader.live == nil {
+		reader.live = func(lease runtimecatalog.ActiveOwnerLeaseV1) bool {
 			return runtimecatalog.VerifyLiveOwner(lease) == nil
 		}
 	}
-	if config.Clock == nil {
-		config.Clock = time.Now
+	if reader.clock == nil {
+		reader.clock = time.Now
 	}
-	return &Reader{
-		slots: config.LocalSlots, held: config.Held, owners: config.Owners, states: config.States, queue: config.Queue,
-		live: config.Live, clock: config.Clock, countTimeout: CountTimeout, gate: make(chan struct{}, 1),
-	}, nil
+	return reader, nil
 }
 
-// Capacity answers the counts, taken at most CacheFor ago. A count that fails, or does not finish in CountTimeout, is
-// not kept: the next request counts again.
+// Capacity answers the counts, taken at most CacheFor ago. A count that fails, or does not finish in CountTimeout,
+// gives no answer, and the next requests get the same failure until CacheFor has passed.
 func (r *Reader) Capacity(ctx context.Context) (serviceapi.CapacityV1, error) {
 	if r == nil || ctx == nil {
 		return serviceapi.CapacityV1{}, errors.New("capacity reader is required")
@@ -120,7 +186,7 @@ func (r *Reader) Capacity(ctx context.Context) (serviceapi.CapacityV1, error) {
 	defer func() { <-r.gate }()
 	now := r.clock()
 	if r.counted && !now.Before(r.countedAt) && now.Sub(r.countedAt) < CacheFor {
-		return r.answer, nil
+		return r.answer, r.failure
 	}
 	countCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.countTimeout)
 	defer cancel()
@@ -130,36 +196,134 @@ func (r *Reader) Capacity(ctx context.Context) (serviceapi.CapacityV1, error) {
 		err = countCtx.Err()
 	}
 	if err != nil {
-		return serviceapi.CapacityV1{}, err
+		answer = serviceapi.CapacityV1{}
 	}
-	r.answer, r.countedAt, r.counted = answer, now, true
-	return answer, nil
+	r.answer, r.failure, r.countedAt, r.counted = answer, err, now, true
+	return answer, err
 }
 
-// count takes the counts at now. The owner records, the lock table and the queue's folder must be readable, or there
-// is no answer; a live run without a slot, or a queue entry, that cannot be read is counted as unknown.
+// resolveSlots finds the slot files of every checkout not found yet, waiting at most ResolveTimeout for a search that
+// runs: a hung or failing Git leaves no answer (ErrSlotsUnresolved), and the next count tries again.
+func (r *Reader) resolveSlots() error {
+	for _, checkout := range r.checkouts {
+		// A search an earlier count left running may have ended since.
+		if checkout.paths == nil && checkout.resolving != nil {
+			select {
+			case result := <-checkout.resolving.done:
+				checkout.resolving = nil
+				if result.err == nil && result.folder != "" {
+					checkout.paths = r.slotPaths(result.folder, r.perRepository)
+				}
+			default:
+			}
+		}
+		if checkout.paths == nil && checkout.resolving == nil {
+			// The search's time is the host's, whatever clock the counts are dated by.
+			search := &resolution{done: make(chan resolved, 1), deadline: time.Now().Add(r.resolveTimeout)}
+			checkout.resolving = search
+			go func(slotFolder func(context.Context, string) (string, error), path string, timeout time.Duration) {
+				ctx, cancel := context.WithTimeout(context.Background(), timeout)
+				defer cancel()
+				folder, err := slotFolder(ctx, path)
+				search.done <- resolved{folder: folder, err: err}
+			}(r.slotFolder, checkout.Path, r.resolveTimeout)
+		}
+	}
+	unresolved := false
+	for _, checkout := range r.checkouts {
+		if checkout.paths != nil {
+			continue
+		}
+		wait := time.NewTimer(max(time.Until(checkout.resolving.deadline), 0))
+		select {
+		case result := <-checkout.resolving.done:
+			checkout.resolving = nil
+			if result.err == nil && result.folder != "" {
+				checkout.paths = r.slotPaths(result.folder, r.perRepository)
+			}
+		case <-wait.C:
+		}
+		wait.Stop()
+		if checkout.paths == nil {
+			unresolved = true
+		}
+	}
+	if unresolved {
+		return ErrSlotsUnresolved
+	}
+	return nil
+}
+
+// tally is one repository's counts, or all of them.
+type tally struct {
+	slots, running, waiting, queued, unknown int
+	oldest                                   time.Time
+}
+
+func (t *tally) waitedSince(since time.Time) {
+	if !since.IsZero() && (t.oldest.IsZero() || since.Before(t.oldest)) {
+		t.oldest = since
+	}
+}
+
+// count takes the counts at now. The slot folders, the owner records, the lock table and the queue's folder must be
+// readable, or there is no answer; a live run without a slot, or a queue entry, that cannot be read is counted as
+// unknown.
 func (r *Reader) count(ctx context.Context, now time.Time) (serviceapi.CapacityV1, error) {
+	if err := r.resolveSlots(); err != nil {
+		return serviceapi.CapacityV1{}, err
+	}
+	total := &tally{}
+	repositories := map[string]*tally{}
+	// each answers the tallies a fact counts in: all of them, and its repository's when it is one of the profiles'.
+	each := func(key string) []*tally {
+		if repository, ok := repositories[key]; ok {
+			return []*tally{total, repository}
+		}
+		return []*tally{total}
+	}
+	var paths []string
+	var keys []string
+	folders := map[string]string{}
+	for _, checkout := range r.checkouts {
+		if repositories[checkout.Key] == nil {
+			repositories[checkout.Key] = &tally{}
+		}
+		// Two checkouts with the same slot folder share their slots.
+		if key, seen := folders[checkout.paths[0]]; seen {
+			if key != checkout.Key {
+				return serviceapi.CapacityV1{}, errors.New("two repositories share run slots")
+			}
+			continue
+		}
+		folders[checkout.paths[0]] = checkout.Key
+		for _, tally := range each(checkout.Key) {
+			tally.slots += len(checkout.paths)
+		}
+		paths = append(paths, checkout.paths...)
+		for range checkout.paths {
+			keys = append(keys, checkout.Key)
+		}
+	}
 	owners, err := r.owners.OwnerLeases()
 	if err != nil {
 		return serviceapi.CapacityV1{}, err
 	}
-	held, holders, err := r.held()
+	slots, err := r.held(paths)
 	if err != nil {
 		return serviceapi.CapacityV1{}, err
 	}
-	if held < 0 || held > r.slots {
-		return serviceapi.CapacityV1{}, errors.New("more run slots held than there are")
+	if len(slots) != len(paths) {
+		return serviceapi.CapacityV1{}, errors.New("the lock table answered another number of slots")
 	}
-	answer := serviceapi.CapacityV1{
-		SchemaVersion: serviceapi.CapacitySchemaV1, At: now.UTC().Format(time.RFC3339),
-		Slots: serviceapi.CapacitySlotsV1{Local: r.slots, Builders: 0},
-		// Every slot held runs a build or sets one up: running and the free slots make up slots.local.
-		Running: held,
-	}
-	var oldest time.Time
-	waitedSince := func(since time.Time) {
-		if !since.IsZero() && (oldest.IsZero() || since.Before(oldest)) {
-			oldest = since
+	holders := map[int]bool{}
+	for index, slot := range slots {
+		if slot.Held {
+			// Every slot held runs a build or sets one up: running and the free slots make up the slots.
+			for _, tally := range each(keys[index]) {
+				tally.running++
+			}
+			holders[slot.PID] = true
 		}
 	}
 	live := make(map[string]bool, len(owners))
@@ -183,16 +347,25 @@ func (r *Reader) count(ctx context.Context, now time.Time) (serviceapi.CapacityV
 				return serviceapi.CapacityV1{}, ctxErr
 			}
 			// Unreadable (a ledger with no event yet, for the moment after its run registers, reads so too): counted as
-			// unknown, never as waiting.
-			answer.Unknown++
+			// unknown, never as waiting, in its repository when its registration says which.
+			key := ""
+			if registration, err := r.owners.ReadRun(owner.RunID); err == nil {
+				key = registration.RepositoryIdentityDigest
+			}
+			for _, tally := range each(key) {
+				tally.unknown++
+			}
 			continue
 		}
-		switch phase, since := phaseOf(snapshot, owner.WrittenAt); phase {
-		case phaseWaiting:
-			answer.WaitingForSlot++
-			waitedSince(since)
-		case phaseUnknown:
-			answer.Unknown++
+		phase, since := phaseOf(snapshot, owner.WrittenAt)
+		for _, tally := range each(snapshot.Projection.RepositoryIdentityDigest) {
+			switch phase {
+			case phaseWaiting:
+				tally.waiting++
+				tally.waitedSince(since)
+			case phaseUnknown:
+				tally.unknown++
+			}
 		}
 	}
 	if r.queue != nil {
@@ -201,20 +374,40 @@ func (r *Reader) count(ctx context.Context, now time.Time) (serviceapi.CapacityV
 			return serviceapi.CapacityV1{}, err
 		}
 		// A queue entry that cannot be read may be a queued admission: it is counted as unknown, not as queued.
-		answer.Unknown += unreadable
+		total.unknown += unreadable
 		for _, entry := range queued {
 			// The entry of a run that registered stays until the queue's next pass; the run is counted above.
 			if live[entry.RunID] {
 				continue
 			}
-			answer.QueuedForCause++
-			waitedSince(entry.Since)
+			for _, tally := range each(entry.Key) {
+				tally.queued++
+				tally.waitedSince(entry.Since)
+			}
 		}
 	}
-	if !oldest.IsZero() && now.After(oldest) {
-		answer.OldestWaitSeconds = int64(now.Sub(oldest) / time.Second)
+	answer := serviceapi.CapacityV1{
+		SchemaVersion: serviceapi.CapacitySchemaV1, At: now.UTC().Format(time.RFC3339),
+		Slots:   serviceapi.CapacitySlotsV1{Local: total.slots, Builders: 0},
+		Running: total.running, WaitingForSlot: total.waiting, QueuedForCause: total.queued,
+		OldestWaitSeconds: waitSeconds(now, total.oldest), Unknown: total.unknown,
+		Repositories: make([]serviceapi.CapacityRepositoryV1, 0, len(repositories)),
 	}
+	for key, tally := range repositories {
+		answer.Repositories = append(answer.Repositories, serviceapi.CapacityRepositoryV1{
+			Key: key, Slots: tally.slots, Running: tally.running, WaitingForSlot: tally.waiting, QueuedForCause: tally.queued,
+			OldestWaitSeconds: waitSeconds(now, tally.oldest), Unknown: tally.unknown,
+		})
+	}
+	sort.Slice(answer.Repositories, func(i, j int) bool { return answer.Repositories[i].Key < answer.Repositories[j].Key })
 	return answer, nil
+}
+
+func waitSeconds(now, oldest time.Time) int64 {
+	if oldest.IsZero() || !now.After(oldest) {
+		return 0
+	}
+	return int64(now.Sub(oldest) / time.Second)
 }
 
 type phase int

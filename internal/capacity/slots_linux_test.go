@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 )
@@ -55,9 +56,10 @@ func TestHeldSlotsReadsTheKernelsLockTable(t *testing.T) {
 	openSlot(t, paths[0], true)
 	openSlot(t, paths[1], false)
 	openSlot(t, paths[2], true)
-	held, holders, err := HeldSlots(paths)
-	if err != nil || held != 2 || len(holders) != 1 || !holders[os.Getpid()] {
-		t.Fatalf("held = %d by %v, %v", held, holders, err)
+	slots, err := HeldSlots(paths)
+	pid := os.Getpid()
+	if want := []Slot{{true, pid}, {}, {true, pid}, {}}; err != nil || !slices.Equal(slots, want) {
+		t.Fatalf("slots = %+v, %v", slots, err)
 	}
 	if _, err := os.Stat(paths[3]); !os.IsNotExist(err) {
 		t.Fatalf("a slot not made yet was made: %v", err)
@@ -67,8 +69,8 @@ func TestHeldSlotsReadsTheKernelsLockTable(t *testing.T) {
 	if err := syscall.Flock(int(free.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		t.Fatalf("the free slot after the read: %v", err)
 	}
-	if held, _, err := HeldSlots(paths); err != nil || held != 3 {
-		t.Fatalf("held once the free slot is taken = %d, %v", held, err)
+	if slots, err := HeldSlots(paths); err != nil || !slots[1].Held {
+		t.Fatalf("slots once the free one is taken = %+v, %v", slots, err)
 	}
 }
 
@@ -93,24 +95,24 @@ func TestHeldSlotsLinesAndADeviceTheTableNamesOtherwise(t *testing.T) {
 	if err := os.WriteFile(table, []byte(lines), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	held, holders, err := heldSlots(paths, table, "/proc")
-	if err != nil || held != 1 || !holders[pid] {
-		t.Fatalf("held = %d by %v, %v", held, holders, err)
+	slots, err := heldSlots(paths, table, "/proc")
+	if want := []Slot{{}, {}, {true, pid}, {}}; err != nil || !slices.Equal(slots, want) {
+		t.Fatalf("slots = %+v, %v", slots, err)
 	}
 	if err := os.WriteFile(table, []byte("1: FLOCK  ADVISORY  WRITE 12 fe-00-34 0 EOF\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := heldSlots(paths, table, "/proc"); err == nil {
+	if _, err := heldSlots(paths, table, "/proc"); err == nil {
 		t.Fatal("a flock line that does not parse was answered")
 	}
-	if _, _, err := heldSlots(paths, filepath.Join(t.TempDir(), "none"), "/proc"); err == nil {
+	if _, err := heldSlots(paths, filepath.Join(t.TempDir(), "none"), "/proc"); err == nil {
 		t.Fatal("a missing lock table was answered")
 	}
 	link := slotFiles(t, 1)
 	if err := os.Symlink(paths[2], link[0]); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := HeldSlots(link); err == nil {
+	if _, err := HeldSlots(link); err == nil {
 		t.Fatal("a slot that is a symbolic link was answered")
 	}
 }

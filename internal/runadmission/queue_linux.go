@@ -172,9 +172,10 @@ func (c *Controller) QueuedRun(runID string) (serviceapi.QueuedRunV1, bool) {
 	return serviceapi.QueuedRunV1{Expired: entry.State == QueueStateExpired, QueuedSince: entry.QueuedSince, Cause: entry.Cause}, true
 }
 
-// QueuedAdmissions answers the admissions still queued for a passing cause (state QUEUED, not expired), and how many
-// entries could not be read (GET /v1/capacity, docs/plans/capacity-read.md). It only reads the queue's folder, as
-// QueuePass does: no lock is taken and nothing is written.
+// QueuedAdmissions answers the admissions still queued for a passing cause (state QUEUED, not expired), with their
+// repository from their frozen binding, and how many entries could not be read (GET /v1/capacity,
+// docs/plans/capacity-read.md). It only reads the queue's folder and the admissions' records, as QueuePass does: no
+// lock is taken and nothing is written.
 func (c *Controller) QueuedAdmissions() ([]QueuedAdmission, int, error) {
 	if c == nil || c.queuedFD <= 0 {
 		return nil, 0, nil
@@ -198,7 +199,11 @@ func (c *Controller) QueuedAdmissions() ([]QueuedAdmission, int, error) {
 			continue
 		}
 		since, _ := time.Parse(time.RFC3339Nano, entry.QueuedSince)
-		queued = append(queued, QueuedAdmission{RunID: entry.RunID, QueuedSince: since})
+		admission := QueuedAdmission{RunID: entry.RunID, QueuedSince: since}
+		if _, binding, err := c.queuedBinding(entry); err == nil {
+			admission.RepositoryIdentityDigest = binding.RepositoryIdentityDigest
+		}
+		queued = append(queued, admission)
 	}
 	return queued, unreadable, nil
 }

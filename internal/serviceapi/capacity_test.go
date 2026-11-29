@@ -22,10 +22,20 @@ func (c *testCapacity) Capacity(context.Context) (CapacityV1, error) {
 	return c.answer, c.err
 }
 
+var (
+	productKey     = strings.Repeat("a", 64)
+	developmentKey = strings.Repeat("b", 64)
+)
+
+// testCapacityAnswer is the live host's shape: four slots for the product repository and four for a development one.
 func testCapacityAnswer() CapacityV1 {
 	return CapacityV1{
-		SchemaVersion: 1, At: "2026-11-29T10:00:00Z", Slots: CapacitySlotsV1{Local: 3, Builders: 0},
-		Running: 2, WaitingForSlot: 1, QueuedForCause: 1, OldestWaitSeconds: 1500, Unknown: 0,
+		SchemaVersion: 1, At: "2026-11-29T10:00:00Z", Slots: CapacitySlotsV1{Local: 8, Builders: 0},
+		Running: 4, WaitingForSlot: 2, QueuedForCause: 1, OldestWaitSeconds: 1500, Unknown: 1,
+		Repositories: []CapacityRepositoryV1{
+			{Key: productKey, Slots: 4, Running: 4, WaitingForSlot: 1, QueuedForCause: 1, OldestWaitSeconds: 1500},
+			{Key: developmentKey, Slots: 4, WaitingForSlot: 1, OldestWaitSeconds: 60},
+		},
 	}
 }
 
@@ -51,8 +61,10 @@ func TestCapacityAnswersAnAuthenticatedGetWithItsShape(t *testing.T) {
 	server.reserved.Capacity = reader
 	ok := httptest.NewRecorder()
 	server.Handler().ServeHTTP(ok, authenticatedRequest(http.MethodGet, "/v1/capacity", nil))
-	want := `{"schema_version":1,"at":"2026-11-29T10:00:00Z","slots":{"local":3,"builders":0},` +
-		`"running":2,"waiting_for_slot":1,"queued_for_cause":1,"oldest_wait_seconds":1500,"unknown":0}` + "\n"
+	want := `{"schema_version":1,"at":"2026-11-29T10:00:00Z","slots":{"local":8,"builders":0},` +
+		`"running":4,"waiting_for_slot":2,"queued_for_cause":1,"oldest_wait_seconds":1500,"unknown":1,"repositories":[` +
+		`{"key":"` + productKey + `","slots":4,"running":4,"waiting_for_slot":1,"queued_for_cause":1,"oldest_wait_seconds":1500,"unknown":0},` +
+		`{"key":"` + developmentKey + `","slots":4,"running":0,"waiting_for_slot":1,"queued_for_cause":0,"oldest_wait_seconds":60,"unknown":0}]}` + "\n"
 	if ok.Code != http.StatusOK || ok.Body.String() != want || ok.Header().Get("Content-Type") != "application/json" || ok.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("capacity = %d %q %v", ok.Code, ok.Body.String(), ok.Header())
 	}
@@ -111,22 +123,36 @@ func TestCapacityAnswersAnAuthenticatedGetWithItsShape(t *testing.T) {
 func TestCapacityRefusesAnAnswerThatDoesNotCheck(t *testing.T) {
 	server := newTestServer(t, &testCatalog{}, time.Now().UTC())
 	for name, edit := range map[string]func(*CapacityV1){
-		"schema":      func(a *CapacityV1) { a.SchemaVersion = 2 },
-		"not utc":     func(a *CapacityV1) { a.At = "2026-11-29T15:30:00+05:30" },
-		"nanoseconds": func(a *CapacityV1) { a.At = "2026-11-29T10:00:00.5Z" },
-		"no slots":    func(a *CapacityV1) { a.Slots.Local = 0 },
-		"too many":    func(a *CapacityV1) { a.Slots.Local = MaxCapacityLocalSlots + 1 },
-		"over slots":  func(a *CapacityV1) { a.Running = a.Slots.Local + 1 },
-		"builders":    func(a *CapacityV1) { a.Slots.Builders = 1 },
-		"running":     func(a *CapacityV1) { a.Running = -1 },
-		"waiting":     func(a *CapacityV1) { a.WaitingForSlot = -1 },
-		"queued":      func(a *CapacityV1) { a.QueuedForCause = -1 },
-		"oldest":      func(a *CapacityV1) { a.OldestWaitSeconds = -1 },
-		"unknown":     func(a *CapacityV1) { a.Unknown = -1 },
-		"no time":     func(a *CapacityV1) { a.At = "" },
-		"not a time":  func(a *CapacityV1) { a.At = "now" },
-		"date only":   func(a *CapacityV1) { a.At = "2026-11-29" },
-		"zero answer": func(a *CapacityV1) { *a = CapacityV1{} },
+		"schema":          func(a *CapacityV1) { a.SchemaVersion = 2 },
+		"not utc":         func(a *CapacityV1) { a.At = "2026-11-29T15:30:00+05:30" },
+		"nanoseconds":     func(a *CapacityV1) { a.At = "2026-11-29T10:00:00.5Z" },
+		"no slots":        func(a *CapacityV1) { a.Slots.Local = 0 },
+		"too many":        func(a *CapacityV1) { a.Slots.Local = MaxCapacityLocalSlots + 1 },
+		"over slots":      func(a *CapacityV1) { a.Running = a.Slots.Local + 1 },
+		"builders":        func(a *CapacityV1) { a.Slots.Builders = 1 },
+		"running":         func(a *CapacityV1) { a.Running = -1 },
+		"waiting":         func(a *CapacityV1) { a.WaitingForSlot = -1 },
+		"queued":          func(a *CapacityV1) { a.QueuedForCause = -1 },
+		"oldest":          func(a *CapacityV1) { a.OldestWaitSeconds = -1 },
+		"unknown":         func(a *CapacityV1) { a.Unknown = -1 },
+		"no time":         func(a *CapacityV1) { a.At = "" },
+		"not a time":      func(a *CapacityV1) { a.At = "now" },
+		"date only":       func(a *CapacityV1) { a.At = "2026-11-29" },
+		"zero answer":     func(a *CapacityV1) { *a = CapacityV1{} },
+		"no repositories": func(a *CapacityV1) { a.Repositories = nil },
+		"a path as key":   func(a *CapacityV1) { a.Repositories[0].Key = "/srv/product-repo" },
+		"unsorted":        func(a *CapacityV1) { a.Repositories[0], a.Repositories[1] = a.Repositories[1], a.Repositories[0] },
+		"twice":           func(a *CapacityV1) { a.Repositories[1].Key = productKey },
+		"slots apart":     func(a *CapacityV1) { a.Repositories[1].Slots = 3 },
+		"running apart":   func(a *CapacityV1) { a.Repositories[1].Running = 1 },
+		"over its slots": func(a *CapacityV1) {
+			a.Repositories[0].Running, a.Repositories[0].Slots, a.Repositories[1].Slots = 4, 3, 5
+		},
+		"more waiting": func(a *CapacityV1) { a.Repositories[1].WaitingForSlot = 2 },
+		"more queued":  func(a *CapacityV1) { a.Repositories[1].QueuedForCause = 1 },
+		"more unknown": func(a *CapacityV1) { a.Repositories[1].Unknown = 2 },
+		"older":        func(a *CapacityV1) { a.Repositories[1].OldestWaitSeconds = 1501 },
+		"no slot":      func(a *CapacityV1) { a.Repositories[1].Slots, a.Slots.Local = 0, 4 },
 	} {
 		answer := testCapacityAnswer()
 		edit(&answer)

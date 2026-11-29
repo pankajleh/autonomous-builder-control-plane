@@ -33,7 +33,7 @@ Operational role: current checkpoint and authority projection for Repo B / ABCP.
   - a preview's sample setup token: a preview profile may name `BOOTSTRAP_TOKEN` with a sample value, a hosted one never (#81, live since 2026-10-11 03:30 UTC);
   - a provider replay gap no longer makes a run impossible to preview (#82).
   - stack jobs: a customer's code installed, built and tested in the preview runtime's sandbox, reaching only its package registries (#155; `docs/plans/stack-jobs.md`; not yet live).
-  - the capacity read: `GET /v1/capacity` answers the run slots held (from the kernel's lock table), the builds waiting for a slot, the admissions queued for a cause, the oldest wait and the slots, reading only the live runs' owners and ledgers, kept 5 seconds (#216; `docs/plans/capacity-read.md`; not yet live).
+  - the capacity read: `GET /v1/capacity` answers the run slots held (from the kernel's lock table), the builds waiting for a slot, the admissions queued for a cause, the oldest wait and the slots, in all and for each product repository, reading only the live runs' owners and ledgers, kept 5 seconds (#216; `docs/plans/capacity-read.md`; not yet live).
 - The post-EP-006 A/B/C assurance expansion remains discarded and is not part of current runtime authority.
 - Repo C is the product/UX authority. ABCP owns execution admission, the authoritative run lifecycle, projections, evidence and actions, provider coordination after admission, activity normalization and preview runtime.
 - Repo A / Dev-Agent and Ralphex remain execution/provider mechanisms beneath ABCP; Repo C does not call them directly.
