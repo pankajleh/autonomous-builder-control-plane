@@ -5,10 +5,10 @@ package builder
 import (
 	"bytes"
 	"context"
-	"errors"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -962,7 +962,9 @@ func TestTheRuntimeFolderMustBeTmpfs(t *testing.T) {
 // stuckWorkspace cannot remove a run's folder (a build left something it may not remove).
 type stuckWorkspace struct{ stubWorkspace }
 
-func (stuckWorkspace) Remove(builderproto.Dispatch) error { return errors.New("the folder cannot be removed") }
+func (stuckWorkspace) Remove(builderproto.Dispatch) error {
+	return errors.New("the folder cannot be removed")
+}
 
 // Stream B's re-check, item 2: a release of a dispatch the builder dropped answered removed=true even when the run's
 // marked folder was kept.
