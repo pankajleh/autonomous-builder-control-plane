@@ -464,6 +464,8 @@ func (d *dispatch) remove(answer bool) {
 		}
 		if answer {
 			_ = d.s.conn.Send(&builderproto.Released{Ref: d.ref, Removed: err == nil}, nil)
+		} else {
+			d.s.forget(d.spec)
 		}
 		close(d.removed)
 	})

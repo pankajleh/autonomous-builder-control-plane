@@ -5,6 +5,7 @@ package builder
 import (
 	"bytes"
 	"context"
+	"errors"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -955,5 +956,36 @@ func TestTheRuntimeFolderMustBeTmpfs(t *testing.T) {
 	config.RuntimeDir, config.StateFile, config.NoticeFile = onDisk, "", ""
 	if _, err := Start(context.Background(), config); err == nil || !strings.Contains(err.Error(), "tmpfs") {
 		t.Fatalf("a runtime folder on disk: %v", err)
+	}
+}
+
+// stuckWorkspace cannot remove a run's folder (a build left something it may not remove).
+type stuckWorkspace struct{ stubWorkspace }
+
+func (stuckWorkspace) Remove(builderproto.Dispatch) error { return errors.New("the folder cannot be removed") }
+
+// Stream B's re-check, item 2: a release of a dispatch the builder dropped answered removed=true even when the run's
+// marked folder was kept.
+func TestAReleaseOfADroppedDispatchSaysWhetherItsFolderIsGone(t *testing.T) {
+	w := newWorld(t, "", "#!/bin/sh\nexit 0\n")
+	config := w.config(&syncBuffer{})
+	config.Workspace = stuckWorkspace{}
+	s := serveBuilder(t, config, nil)
+	f := s.next(t)
+	j := newJob(t, w, "run-1")
+	f.send(j)
+	expect[*builderproto.Prepared](f)
+	// A bad frame: data after its stream ended. The builder drops the dispatch, and cannot remove its folder.
+	_ = f.conn.Send(&builderproto.Data{Ref: j.spec.Ref, Stream: builderproto.StreamBundle, Offset: 0}, []byte("x"))
+	expect[*builderproto.Failed](f)
+	time.Sleep(200 * time.Millisecond)
+	_ = f.conn.Send(&builderproto.Release{Ref: j.spec.Ref}, nil)
+	if released := expect[*builderproto.Released](f); released.Removed {
+		t.Fatal("a release said removed while the run's folder is still there")
+	}
+	// A release of a dispatch the builder never held has nothing left: removed.
+	_ = f.conn.Send(&builderproto.Release{Ref: builderproto.Ref{DispatchID: strings.Repeat("9", 32), Epoch: 1}}, nil)
+	if released := expect[*builderproto.Released](f); !released.Removed {
+		t.Fatal("a release of a dispatch never held said not removed")
 	}
 }

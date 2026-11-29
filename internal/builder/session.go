@@ -25,11 +25,45 @@ type session struct {
 	seq        uint64
 	draining   bool
 	dispatches map[string]*dispatch
-	wg         sync.WaitGroup
+	// gone are the last dispatches removed without a release (dropped after a bad frame, or stale), so a later release
+	// can say whether the run's folder is gone.
+	gone      map[string]builderproto.Dispatch
+	goneOrder []string
+	wg        sync.WaitGroup
+}
+
+const maxGone = 64
+
+// forget records a dispatch removed without a release.
+func (s *session) forget(spec builderproto.Dispatch) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, known := s.gone[spec.DispatchID]; !known {
+		s.goneOrder = append(s.goneOrder, spec.DispatchID)
+	}
+	s.gone[spec.DispatchID] = spec
+	for len(s.goneOrder) > maxGone {
+		delete(s.gone, s.goneOrder[0])
+		s.goneOrder = s.goneOrder[1:]
+	}
+}
+
+// releasedGone answers whether nothing of a dispatch this builder does not hold is left: one it refused never had a
+// folder; one it dropped is removed only once its run's folder is gone.
+func (s *session) releasedGone(id string) bool {
+	s.mu.Lock()
+	spec, dropped := s.gone[id]
+	s.mu.Unlock()
+	if !dropped {
+		return true
+	}
+	_, err := os.Lstat(s.b.workspace.Folder(spec))
+	return os.IsNotExist(err)
 }
 
 func newSession(b *Builder, conn *builderproto.Conn, welcome builderproto.Welcome) *session {
-	return &session{b: b, conn: conn, welcome: welcome, window: builderproto.NewWindow(builderproto.WindowBytes), lastAck: time.Now(), dispatches: map[string]*dispatch{}}
+	return &session{b: b, conn: conn, welcome: welcome, window: builderproto.NewWindow(builderproto.WindowBytes), lastAck: time.Now(),
+		dispatches: map[string]*dispatch{}, gone: map[string]builderproto.Dispatch{}}
 }
 
 func (s *session) logf(format string, args ...any) { fmt.Fprintf(s.b.cfg.Log, format+"\n", args...) }
@@ -98,8 +132,8 @@ func (s *session) run(ctx context.Context) {
 			s.mu.Unlock()
 			if d == nil && isRelease(message) {
 				// A release of a dispatch this builder does not hold (it refused it, or dropped it after a bad frame):
-				// nothing of it is here, so it is released.
-				_ = s.conn.Send(&builderproto.Released{Ref: ref, Removed: true}, nil)
+				// released, removed when nothing of it is left here.
+				_ = s.conn.Send(&builderproto.Released{Ref: ref, Removed: s.releasedGone(ref.DispatchID)}, nil)
 				continue
 			}
 			if d == nil || d.ref != ref {
