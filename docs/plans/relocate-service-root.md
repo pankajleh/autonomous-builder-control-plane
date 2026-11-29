@@ -92,7 +92,9 @@ ABCP's records name absolute paths (ledgers, evidence, the product repository), 
 so an edited manifest with a matching edit to the copy cannot pass.
 
 1. **It refuses while an ABCP runs on that root**, as above, and holds the same locks from start to end, but for the
-   check of step 4.4 (below).
+   check of step 4.4 (below). One relocate runs at a time: it first takes `relocation/.lock` (created `0600` if missing)
+   and holds it for its whole run, the check included; a second relocate, or a `relocate-manifest`, is refused at once
+   while it is held.
 2. **It refuses a root still on its own disk.** When the root's device and inode, and every anchored object's, are the
    ones the manifest recorded, the anchors already match: it says so and exits 3, without reporting success.
 3. **It checks the moved root against the manifest before trusting anything in it:**
@@ -111,9 +113,9 @@ so an edited manifest with a matching edit to the copy cannot pass.
       and backup names and identities, old and new SHA-256, each attribute's old and new bytes) and is synced before
       the first staged file exists.
    2. *Commit.* `relocation/applying` is created and synced, holding a random token. From here until the move is
-      recorded or undone, every open of the catalog, the journal and the resource guard refuses ("a relocation of this
-      service root is in progress"), so no ABCP sees a mix: only the relocating process, which registers that token for
-      its own check (`anchor.AllowCheck`), opens the root.
+      recorded or undone, every open of the catalog, the journal, the resource guard and the activity store refuses
+      ("a relocation of this service root is in progress"), so no ABCP sees a mix: only the relocating process, which
+      registers that token for its own check (`anchor.AllowCheck`), opens the root.
    3. *Swap.* Each anchor file is renamed to its backup name (`…old`) and its staged file renamed into its place, each
       rename synced; each attribute is set. A crash before the commit leaves every anchor as copied (the next
       `relocate` discards the stage and starts again); a crash after it is finished by the next `relocate`, which moves
@@ -136,7 +138,8 @@ so an edited manifest with a matching edit to the copy cannot pass.
       identities the manifest's. A recovery then checks the root as the first run did: every object the relocation does
       not rewrite is the manifest's with the identity it was planned with, every rewritten file or attribute is the
       copied one or the staged one, and nothing else is there. Every rename and removal first checks the exact identity
-      the record holds. A gate with no record is refused.
+      the record holds, and a staged file's content its recorded digest before it goes in. A gate with no record is
+      refused.
 5. **The record.** `relocation/history.jsonl` (a hash chain, with `relocation/head`) gets one
    `ServiceRootRelocationV1` line: the sequence and prior record's SHA-256, when, the command and its arguments, the
    manifest's SHA-256 and creation time, the root's old and new device and inode, how many objects and anchors, each
@@ -200,7 +203,8 @@ endpoint or a path, nor a command's output.
   ledger's `events.jsonl` as a staging or backup name, another disk's root, another manifest), a gate with no record and
   a symlinked `relocation/` are refused and delete nothing. An edited manifest with the printed digest, and no digest,
   are refused. `--out` through a symlink into the root or a ledger, and a root with a stray staged file, are refused.
-  Only the process holding the gate's token passes it.
+  Only the process holding the gate's token passes it, the activity store's open included. A second relocate and a
+  manifest started during the first's check are refused at once; the first completes, or undoes its move, untouched.
 - `internal/runtimecatalog`: a history mixing a legacy V1 line with V2 lines re-encodes byte for byte and relocates,
   the legacy line kept legacy; an unfinished issuance is refused.
 - `internal/activity`: a log with a provider proof, a registration that changes with the move and a sidecar folder

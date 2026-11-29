@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/anchor"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/runtimecatalog"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/strictjson"
 )
@@ -87,6 +88,14 @@ type runLog struct {
 }
 
 func OpenStore(root string) (*Store, error) {
+	// A relocation swapping the service root's anchors (docs/plans/relocate-service-root.md) keeps this store out too.
+	if parent, err := os.Open(filepath.Dir(root)); err == nil {
+		gateErr := anchor.InProgress(int(parent.Fd()))
+		parent.Close()
+		if gateErr != nil {
+			return nil, gateErr
+		}
+	}
 	dir, namespace, fresh, err := openStoreNamespace(root)
 	if err != nil {
 		return nil, err

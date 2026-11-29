@@ -61,6 +61,12 @@ func WriteManifest(opts Options) (Summary, error) {
 	if within(root, out) {
 		return Summary{}, refused("--out %s is inside the service root, which the manifest covers", out)
 	}
+	// A relocate holds relocation/.lock for its whole run, its check included: a manifest is never made beside one.
+	relocationLock, err := lockRelocation(root, false)
+	if err != nil {
+		return Summary{}, err
+	}
+	defer relocationLock.Close()
 	locks, err := acquireLocks(root)
 	if err != nil {
 		return Summary{}, err
@@ -169,7 +175,7 @@ func checkStateForManifest(root string) error {
 	}
 	for _, name := range names {
 		switch {
-		case name == "history.jsonl" || name == "head" || recordName.MatchString(name):
+		case name == "history.jsonl" || name == "head" || name == ".lock" || recordName.MatchString(name):
 		case name == "work":
 			if left, err := readNames(workDirectory(root)); err != nil || len(left) != 0 {
 				return refused("%s holds files of an unfinished relocation: run abcp relocate there first", workDirectory(root))
@@ -526,6 +532,41 @@ func setAttribute(path, name string, value []byte) error {
 
 func attribute(path, name string) ([]byte, bool, error) { return anchor.Xattr(path, name) }
 
+// lockRelocation takes relocation/.lock, without waiting, creating it (and relocation/) when create is set; without
+// create, a root with no relocation/ answers no lock. A busy lock refuses: another relocate is running on the root.
+func lockRelocation(root string, create bool) (*os.File, error) {
+	present, err := checkStateDirectory(root, create)
+	if err != nil {
+		return nil, err
+	}
+	if !present {
+		return nil, nil
+	}
+	path := filepath.Join(stateDirectory(root), ".lock")
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, refused("%s cannot be opened: %v", path, err)
+	}
+	var stat syscall.Stat_t
+	if syscall.Fstat(int(file.Fd()), &stat) != nil || stat.Mode&syscall.S_IFMT != syscall.S_IFREG || stat.Mode&0o7777 != 0o600 ||
+		int(stat.Uid) != os.Geteuid() || stat.Nlink != 1 {
+		file.Close()
+		return nil, refused("%s is not a 0600 file of the running user", path)
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		file.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, refused("another abcp relocate is running on %s", root)
+		}
+		return nil, refused("%s cannot be locked: %v", path, err)
+	}
+	if err := syncDirectory(stateDirectory(root)); err != nil {
+		file.Close()
+		return nil, err
+	}
+	return file, nil
+}
+
 func newToken() (string, error) {
 	var random [16]byte
 	if _, err := rand.Read(random[:]); err != nil {
@@ -564,17 +605,33 @@ func Relocate(opts Options) (Summary, error) {
 		return Summary{}, refused("the manifest is for %s, not %s: a root is relocated at the same path", manifest.ServiceRoot, root)
 	}
 	summary := Summary{ServiceRoot: root, ManifestSHA256: manifestSHA, OldRoot: manifest.Root, Namespaces: len(manifest.Namespaces)}
-	locks, err := acquireLocks(root)
-	if err != nil {
-		return summary, err
-	}
-	defer func() { locks.release() }()
 	rootStat, err := lstat(root)
 	if err != nil {
 		return summary, refused("%v", err)
 	}
 	current := identityOf(rootStat)
 	summary.NewRoot = current
+	if current == manifest.Root {
+		// Still where the anchors were written: no relocation can be in progress here, and nothing is written.
+		locks, err := acquireLocks(root)
+		if err != nil {
+			return summary, err
+		}
+		defer locks.release()
+		return relocate(root, manifest, manifestData, manifestSHA, opts, locks, summary)
+	}
+	// One relocate at a time: relocation/.lock is held from here to the end, the check of the moved root included, when
+	// ABCP's own locks are let go.
+	relocationLock, err := lockRelocation(root, true)
+	if err != nil {
+		return summary, err
+	}
+	defer relocationLock.Close()
+	locks, err := acquireLocks(root)
+	if err != nil {
+		return summary, err
+	}
+	defer func() { locks.release() }()
 	record, found, err := loadPending(root)
 	if err != nil {
 		return summary, err
@@ -1168,6 +1225,9 @@ func swapFile(index int, file pendingFile) error {
 		target, backup = false, true
 	}
 	if stage && !target && backup {
+		if sum, err := fileSHA256(file.Stage); err != nil || sum != file.NewSHA256 {
+			return refused("%s is not the content this relocation staged", file.Stage)
+		}
 		if err := os.Rename(file.Stage, file.Path); err != nil {
 			return err
 		}

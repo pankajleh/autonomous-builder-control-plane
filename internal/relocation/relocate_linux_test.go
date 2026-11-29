@@ -632,3 +632,80 @@ func TestOnlyTheCheckingProcessPassesTheGate(t *testing.T) {
 		t.Fatal("the gate stayed open after the check:", err)
 	}
 }
+
+// Stream B, re-check: a second relocate (or a manifest) started while the first checks the moved root, when ABCP's own
+// locks are let go, is refused at once by relocation/.lock; the first then completes, or undoes its move, untouched.
+func TestASecondRelocateDuringTheFirstsCheckIsRefused(t *testing.T) {
+	for _, failCheck := range []bool{false, true} {
+		name := "check passes"
+		if failCheck {
+			name = "check fails"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := buildFixture(t)
+			f.writeManifest(t)
+			f.move(t)
+			before := snapshot(t, f.runtime)
+			var second, manifest error
+			verifyHook = func() error {
+				_, second = Relocate(f.options())
+				_, manifest = WriteManifest(Options{ServiceRoot: f.root, Out: filepath.Join(f.base, "during.json")})
+				if failCheck {
+					return errors.New("injected check failure")
+				}
+				return nil
+			}
+			_, first := Relocate(f.options())
+			verifyHook = func() error { return nil }
+			if !errors.Is(second, ErrRefused) || !strings.Contains(second.Error(), "another abcp relocate is running") {
+				t.Fatal("a second relocate during the first's check:", second)
+			}
+			if !errors.Is(manifest, ErrRefused) || !strings.Contains(manifest.Error(), "another abcp relocate is running") {
+				t.Fatal("a manifest during a relocate's check:", manifest)
+			}
+			if failCheck {
+				if !errors.Is(first, ErrUndone) {
+					t.Fatal("the first relocate:", first)
+				}
+				sameSnapshot(t, before, snapshot(t, f.runtime))
+				if _, err := Relocate(f.options()); err != nil {
+					t.Fatal(err)
+				}
+			} else if first != nil {
+				t.Fatal("the first relocate:", first)
+			}
+			if err := opens(f.root); err != nil {
+				t.Fatal(err)
+			}
+			for _, leftover := range []string{pendingPath(f.root), applyingPath(f.root)} {
+				if present, _, _ := exists(leftover); present {
+					t.Fatal("left", leftover)
+				}
+			}
+			records, err := History(f.root)
+			if err != nil || len(records) != 1 {
+				t.Fatal("the move is recorded once:", len(records), err)
+			}
+		})
+	}
+}
+
+func TestTheActivityStoreStaysOutBehindTheGate(t *testing.T) {
+	f := buildFixture(t)
+	mkdir(t, stateDirectory(f.root))
+	token := strings.Repeat("aa", 16)
+	writeFile(t, applyingPath(f.root), token)
+	if store, err := activity.OpenStore(f.root + "/activity"); !errors.Is(err, anchor.ErrInProgress) {
+		if store != nil {
+			store.Close()
+		}
+		t.Fatal("the activity store opened behind the gate:", err)
+	}
+	allowed := anchor.AllowCheck(token)
+	store, err := activity.OpenStore(f.root + "/activity")
+	allowed()
+	if err != nil {
+		t.Fatal("the checking process was kept out of the activity store:", err)
+	}
+	store.Close()
+}
