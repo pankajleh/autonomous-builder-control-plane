@@ -88,16 +88,20 @@ func (r *Runner) SetBuilderDispatch(dispatcher builderproto.Dispatcher) error {
 	return nil
 }
 
-// errNotDispatchable says why a run takes a local slot only.
-type errNotDispatchable struct{ why string }
+// errNotDispatchable says why a run takes a local slot only. unread says a file it needed did not read this time (its
+// lane file, its auth.json, its plan): not a final answer, which serve's capacity read never keeps.
+type errNotDispatchable struct {
+	why    string
+	unread bool
+}
 
 func (e *errNotDispatchable) Error() string { return "not dispatchable: " + e.why }
 
-// NotDispatchable reports whether err says a run may not go to a builder (BuilderCandidateOf's answer), rather than
-// that its files could not be read.
+// NotDispatchable reports whether err says, for good, that a run may not go to a builder (BuilderCandidateOf's
+// answer), rather than that a file it needed could not be read this time.
 func NotDispatchable(err error) bool {
 	var not *errNotDispatchable
-	return errors.As(err, &not)
+	return errors.As(err, &not) && !not.unread
 }
 
 // dispatchable answers whether the run may go to a builder (§4.1): a fresh walled run on a runner with a builder
@@ -114,7 +118,7 @@ func (r *Runner) dispatchable() (BuilderCandidate, error) {
 	}
 	plan, err := readPlanHeader(r.governed.Plan().Path)
 	if err != nil {
-		return not("its plan does not read")
+		return BuilderCandidate{}, &errNotDispatchable{why: "its plan does not read", unread: true}
 	}
 	return BuilderCandidateOf(r.governed.Manifest(), r.parsedCapsule.PolicyVersion, plan)
 }
@@ -155,7 +159,7 @@ func BuilderCandidateOf(manifest authority.Manifest, capsulePolicy string, plan 
 	}
 	lane, err := enginelane.Load(policy.Lane, policy.LaneFile, policy.Executor)
 	if err != nil {
-		return not("its lane does not load")
+		return BuilderCandidate{}, &errNotDispatchable{why: "its lane does not load", unread: true}
 	}
 	if _, oauth := lane.Settings["CLAUDE_CODE_OAUTH_TOKEN"]; oauth {
 		return not("an account lane")
@@ -210,8 +214,11 @@ func codexAPIKeySignIn(path, key string) (*builderproto.SignInSpec, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
-	if err != nil || len(data) > maxCodexSignInFileBytes {
-		return nil, &errNotDispatchable{why: "its lane's auth.json does not read"}
+	if err != nil {
+		return nil, &errNotDispatchable{why: "its lane's auth.json does not read", unread: true}
+	}
+	if len(data) > maxCodexSignInFileBytes {
+		return nil, &errNotDispatchable{why: "its lane's auth.json is larger than a key's"}
 	}
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(data, &fields) != nil {

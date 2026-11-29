@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/authority"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
 	runctl "github.com/pankajleh/autonomous-builder-control-plane/internal/run"
 )
@@ -324,5 +325,56 @@ func TestAbcpRunPrefersABuilderOnlyWithThePoolsSocket(t *testing.T) {
 		"--evidence-root", dir, "--builder-prefer"}, &bytes.Buffer{}, &stderr)
 	if code != 2 || !strings.Contains(stderr.String(), "--builder-dispatch-socket is required") {
 		t.Fatalf("--builder-prefer alone = %d %s", code, stderr.String())
+	}
+}
+
+// Stream B's review of PR 3: serve started the admission queue (R7) and the resumer (R6) long before the builder pool,
+// so a run launched at a restart was never given the dispatch socket. What launches runs starts after the pool: the
+// serve command's own order, read from its source (a run launched by either can only be watched in a live serve).
+func TestServeStartsWhatLaunchesRunsOnlyAfterTheBuilderPool(t *testing.T) {
+	data, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(data)
+	pool := strings.Index(source, "startBuilderPool(ctx")
+	launchers := strings.Index(source, "startLaunchers(ctx, admissions.RunQueue, admissions.Resumer(")
+	if pool < 0 || launchers < pool {
+		t.Fatalf("the pool at %d, what launches runs at %d", pool, launchers)
+	}
+	for _, early := range []string{"go admissions.RunQueue(", ".Resumer(interruptedRuns{catalog: catalog, states: readService}, stderr).Run(ctx)"} {
+		if at := strings.Index(source, early); at >= 0 && at < pool {
+			t.Fatalf("%q starts before the builder pool", early)
+		}
+	}
+}
+
+// Stream B's review of PR 3: a run whose lane file or auth.json did not read for a moment was kept as one a builder
+// could never take. Only a final answer is kept; a read that failed is asked again at the next count.
+func TestAReadThatFailedIsNotKeptAsARunsEligibility(t *testing.T) {
+	reads := 0
+	facts := func(string) (runctl.BuilderCandidate, error) {
+		reads++
+		if reads == 1 {
+			// A lane file missing for a moment, as BuilderCandidateOf answers it.
+			_, err := runctl.BuilderCandidateOf(authority.Manifest{Worktree: authority.WorktreePolicy{Enabled: true}, Isolation: &authority.IsolationManifest{RunFolder: "/b/run-1"},
+				Executor: authority.ExecutorPolicy{Executor: "codex", Lane: "codex-api", LaneFile: filepath.Join(t.TempDir(), "missing.env")}}, "", nil)
+			return runctl.BuilderCandidate{}, err
+		}
+		return runctl.BuilderCandidate{Lane: "codex-api"}, nil
+	}
+	eligible := builderEligible(facts, func(lane, _, _ string) bool { return lane == "codex-api" })
+	if eligible("run-1") || !eligible("run-1") || !eligible("run-1") || reads != 2 {
+		t.Fatalf("eligibility after a failed read: %d reads", reads)
+	}
+	// A final answer is kept: an exact edit is never one a builder takes.
+	finals := 0
+	final := builderEligible(func(string) (runctl.BuilderCandidate, error) {
+		finals++
+		_, err := runctl.BuilderCandidateOf(authority.Manifest{Worktree: authority.WorktreePolicy{Enabled: true}, ExactEdit: &authority.ExactEditManifest{}}, "", nil)
+		return runctl.BuilderCandidate{}, err
+	}, func(string, string, string) bool { return true })
+	if final("run-2") || final("run-2") || finals != 1 {
+		t.Fatalf("a final answer read %d times", finals)
 	}
 }

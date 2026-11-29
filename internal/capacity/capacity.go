@@ -105,6 +105,9 @@ type Config struct {
 type Builders struct {
 	Registered, Draining, Slots, Running, Free, Open int
 	Leased                                           map[string]bool
+	// Asking are the runs that asked serve for a builder slot in the last seconds and were told none is free: only
+	// they count as waiting for a builder, so a run that took a slot or was refused for good never does.
+	Asking map[string]bool
 }
 
 // checkout is a repository checkout and, once found, its slot files.
@@ -386,7 +389,7 @@ func (r *Reader) count(ctx context.Context, now time.Time) (serviceapi.CapacityV
 		// Only a new build's first slot may be a builder's (internal/run, acquireLease): a resumed run, or a fresh
 		// attempt of a local run, waits for a local slot.
 		forBuilder := phase == phaseWaiting && r.eligible != nil && domain.State(snapshot.Projection.CurrentState) == domain.StateRunCreated &&
-			r.eligible(owner.RunID)
+			pool.Asking[owner.RunID] && r.eligible(owner.RunID)
 		for _, tally := range each(snapshot.Projection.RepositoryIdentityDigest) {
 			switch phase {
 			case phaseWaiting:

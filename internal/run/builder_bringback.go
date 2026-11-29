@@ -229,7 +229,10 @@ func builderWorktreeReportChecks(report builderproto.WorktreeReport, repository,
 // the limits; a progress file's first append under a new name must not start as another mirrored session does.
 func (b *remoteBringBack) Append(message builderproto.Append, body []byte) error {
 	if !builderproto.ValidAppendName(message.Kind, message.Name) {
-		return b.refuse(message, "its name")
+		// A name refused is counted, never kept: a builder cannot make df-live-1 hold names without end.
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.counted(fmt.Errorf("%s %q refused: its name", message.Kind, message.Name))
 	}
 	key := message.Kind + "/" + message.Name
 	b.mu.Lock()
@@ -252,6 +255,8 @@ func (b *remoteBringBack) Append(message builderproto.Append, body []byte) error
 			return b.refuseLocked(key, message, "a file that does not start at its beginning, or one more than the mirror takes")
 		}
 		state = &mirroredFile{digest: sha256.New()}
+		// Kept now, refused or not: it counts against the limits on files.
+		b.files[key] = state
 	}
 	limit := int64(builderproto.MaxSessionFileBytes)
 	if message.Kind == builderproto.AppendProgress {
@@ -293,22 +298,42 @@ func (b *remoteBringBack) Append(message builderproto.Append, body []byte) error
 	return nil
 }
 
-func (b *remoteBringBack) refuse(message builderproto.Append, why string) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.refuseLocked(message.Kind+"/"+message.Name, message, why)
-}
-
-// refuseLocked refuses an append and every later one of its file: the mirror keeps what it had.
+// refuseLocked refuses an append and every later one of its file: the mirror keeps what it had. A file the mirror does
+// not hold yet is not kept for it (the limits on files hold for refused names too); every refusal is counted.
 func (b *remoteBringBack) refuseLocked(key string, message builderproto.Append, why string) error {
 	if state := b.files[key]; state != nil {
 		state.refused = true
-	} else {
-		b.files[key] = &mirroredFile{digest: sha256.New(), refused: true}
 	}
-	b.refused++
 	b.refusals[message.Kind] = true
-	return fmt.Errorf("%s %s refused: %s", message.Kind, message.Name, why)
+	return b.counted(fmt.Errorf("%s %s refused: %s", message.Kind, message.Name, why))
+}
+
+// counted counts a refusal: past MaxMirrorRefusals the lease ends.
+func (b *remoteBringBack) counted(err error) error {
+	b.refused++
+	if b.refused > builderproto.MaxMirrorRefusals {
+		return fmt.Errorf("%w (%d): %v", builderproto.ErrMirrorRefusedOften, b.refused, err)
+	}
+	return err
+}
+
+// BundleDir answers a new private folder for the lease's bundles in the product repository's Git folder,
+// abcp-fetch-back/fetch-<run>-*, so a bundle is fetched on its own filesystem; a folder this run left before goes.
+func (b *remoteBringBack) BundleDir() (string, error) {
+	common, err := gitCommonDirectory(context.Background(), b.w.product)
+	if err != nil {
+		return "", err
+	}
+	root := filepath.Join(common, "abcp-fetch-back")
+	if err := ensureProtectedRunDirectory(root); err != nil {
+		return "", err
+	}
+	if left, err := filepath.Glob(filepath.Join(root, "fetch-"+b.w.runID+"-*")); err == nil {
+		for _, dir := range left {
+			os.RemoveAll(dir)
+		}
+	}
+	return os.MkdirTemp(root, "fetch-"+b.w.runID+"-")
 }
 
 // target answers where an append goes: a progress file in the run's repository's .ralphex/progress, a session log

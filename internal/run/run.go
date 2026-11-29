@@ -543,6 +543,18 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 		releaseBuilder()
 		runErr = errors.Join(runErr, builderReleaseErr)
 	}()
+	// slotAgain waits for a slot once more, local or another builder, as the first lease waited: a builder that refused
+	// the dispatch as draining or busy (Stream B's review of PR 3).
+	var dispatchParallel int
+	var dispatchCandidate BuilderCandidate
+	slotAgain := func() error {
+		acquired, lease, err := r.acquireSlotOrBuilder(ctx, dispatchParallel, dispatchCandidate)
+		if err != nil {
+			return fmt.Errorf("acquire run slot: %w", err)
+		}
+		slots, builderLease = acquired, lease
+		return nil
+	}
 	acquireLease := func() error {
 		var err error
 		if openModel, openModelUnavailable, err = r.beginOpenModel(ctx); err != nil {
@@ -565,6 +577,7 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 		}
 		var acquired *executionSlots
 		if dispatch {
+			dispatchParallel, dispatchCandidate = parallel, candidate
 			acquired, builderLease, err = r.acquireSlotOrBuilder(ctx, parallel, candidate)
 		} else {
 			acquired, err = acquireExecutionSlots(ctx, r.governed.Repository().Path, parallel, !r.governed.Worktree().Enabled)
@@ -887,20 +900,35 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 			environment = lane.Environment(environment)
 			startEvidence["engine_lane"], startEvidence["engine_lane_sha256"], startEvidence["engine_lane_keys"] = lane.Name, lane.SHA256, lane.Keys()
 		}
-		commandArgv, commandCwd := argv, r.governed.Repository().Path
-		if walled != nil && builderLease != nil {
-			// The builder makes the run's folder from the dispatch and builds and checks its own wall; the run's branch starts
-			// in the product repository as for a local build. Only the engine's command runs there.
-			environment = walled.environment(environment)
+		// The first dispatch: the builder makes the run's folder from it and builds and checks its own wall. A builder that
+		// refuses it as draining or busy gives its slot back, and the run waits for another, local or another builder.
+		var prepared builderproto.Prepared
+		dispatched := false
+		for walled != nil && builderLease != nil && remote == nil {
 			spec, streams, err := walled.dispatchSpec(ctx, r.governed, configDir, engine, builderSignIn)
 			if err != nil {
 				return r.fail(ctx, result, startFrom, "build-wall", err, nil)
 			}
-			var prepared builderproto.Prepared
-			if remote == nil {
-				if prepared, err = builderLease.Prepare(ctx, spec, streams); err != nil {
-					return r.failOnBuilder(ctx, result, startFrom, err, nil)
+			if prepared, err = builderLease.Prepare(ctx, spec, streams); err == nil {
+				dispatched = true
+				break
+			}
+			if !errors.Is(err, builderproto.ErrBuilderBusy) || ctx.Err() != nil {
+				return r.failOnBuilder(ctx, result, startFrom, err, nil)
+			}
+			releaseBuilder()
+			if err := slotAgain(); err != nil {
+				if ctx.Err() != nil {
+					return r.cancel(ctx, result, startFrom, "ralphex-adapter", err, nil)
 				}
+				return r.fail(ctx, result, startFrom, "ralphex-adapter", err, nil)
+			}
+		}
+		commandArgv, commandCwd := argv, r.governed.Repository().Path
+		if walled != nil && builderLease != nil {
+			// Only the engine's command runs there; the run's branch starts in the product repository as for a local build.
+			environment = walled.environment(environment)
+			if dispatched {
 				if err := walled.startBranch(ctx); err != nil {
 					return r.fail(ctx, result, startFrom, "build-wall", err, nil)
 				}
@@ -913,6 +941,10 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 			} else {
 				// R3's fresh attempt on the builder: the worktree's removal and the attempt's own files through the same
 				// dispatch, then a second start.
+				spec, streams, err := walled.dispatchSpec(ctx, r.governed, configDir, engine, builderSignIn)
+				if err != nil {
+					return r.fail(ctx, result, startFrom, "build-wall", err, nil)
+				}
 				attemptSpec, attemptStreams := attemptOf(spec, streams, attempt)
 				if prepared, err = builderLease.Attempt(ctx, attemptSpec, attemptStreams); err != nil {
 					return r.failOnBuilder(ctx, result, startFrom, err, nil)

@@ -171,10 +171,12 @@ type fakeServe struct {
 	window *builderproto.Window
 	frames chan builderproto.Frame
 	silent atomic.Bool
-	// draining is the last heartbeat's. holdAfterBundle stops answering fetches once a bundle's fetch was answered.
+	// draining is the last heartbeat's. holdAfterBundle stops answering fetches once a bundle's fetch was answered;
+	// answerDelay (nanoseconds) answers each fetch that much later.
 	draining        atomic.Bool
 	holdAfterBundle atomic.Bool
 	holding         atomic.Bool
+	answerDelay     atomic.Int64
 
 	mu      sync.Mutex
 	brought []builderproto.Frame
@@ -285,7 +287,12 @@ func (f *fakeServe) read() {
 			f.mu.Unlock()
 			switch message := message.(type) {
 			case *builderproto.Fetch:
-				if !f.holding.Load() {
+				if delay := time.Duration(f.answerDelay.Load()); delay > 0 {
+					go func(message *builderproto.Fetch) {
+						time.Sleep(delay)
+						_ = f.conn.Send(&builderproto.Fetched{Ref: message.Ref, Seq: message.Seq, Head: message.Head}, nil)
+					}(message)
+				} else if !f.holding.Load() {
 					_ = f.conn.Send(&builderproto.Fetched{Ref: message.Ref, Seq: message.Seq, Head: message.Head}, nil)
 					if message.Bundle && f.holdAfterBundle.Load() {
 						f.holding.Store(true)
@@ -1335,9 +1342,9 @@ func TestAProgressFileChangedBeforeItsEndIsNoticedWithoutEndingTheDispatch(t *te
 	}
 }
 
-// committingThenDirtyRalphex commits, makes its worktree dirty (a report alone is sent), then commits again and exits
-// at once.
-const committingThenDirtyRalphex = `#!/bin/sh
+// committingThenMovingRalphex commits, then commits again, then puts a link where its repository's Git folder was, so
+// the branch can no longer be read at exit.
+const committingThenMovingRalphex = `#!/bin/sh
 branch=
 while [ "$#" -gt 0 ]; do case "$1" in --branch) branch=$2; shift 2 ;; *) shift ;; esac; done
 root=$(git rev-parse --show-toplevel) || exit 24
@@ -1345,34 +1352,123 @@ git worktree add -q -b "$branch" "$root/.ralphex/worktrees/$branch" HEAD || exit
 cd "$root/.ralphex/worktrees/$branch" || exit 27
 echo one > one.txt && git add one.txt && git -c user.name=E -c user.email=e@example.test commit -qm one || exit 28
 sleep 1
-echo dirty > dirty.txt
-sleep 1
-git add dirty.txt && git -c user.name=E -c user.email=e@example.test commit -qm two || exit 29
+echo two > two.txt && git add two.txt && git -c user.name=E -c user.email=e@example.test commit -qm two && mv "$root/.git" "$root/.git-moved" && ln -s .git-moved "$root/.git"
 `
 
-// From PR 3's review: an exit named the head of the last look, so a final pass that ended early (its fetch never
-// answered) named the head df-live-1 had applied, and the build's last commit was lost silently. The head is read
-// afresh at exit, whatever the last fetch did.
+// From PR 3's review: an exit named the head of the last look, so a final pass that ended early named the head
+// df-live-1 had applied, and the build's last commit was lost silently. The head is read afresh at exit: here it can
+// no longer be read, and the exit says so (UnreadHead), which stops the run rather than accept it without its commit.
 func TestAnExitNamesTheBranchAsItIsAtExit(t *testing.T) {
-	w := newWorld(t, "", committingThenDirtyRalphex)
+	w := newWorld(t, "", committingThenMovingRalphex)
 	s := serveBuilder(t, bringBackConfig(w), nil)
 	f := s.next(t)
-	f.holdAfterBundle.Store(true)
 	j := newJob(t, w, "run-late")
 	f.send(j)
 	expect[*builderproto.Prepared](f)
 	_ = f.conn.Send(w.start(j.spec, "--branch", j.spec.Repository.RunBranch), nil)
 	_, exit := f.output()
-	repository := filepath.Join(j.spec.RunFolder, "repo")
-	head := git(t, repository, "rev-parse", "refs/heads/"+j.spec.Repository.RunBranch)
-	first := git(t, repository, "rev-parse", "refs/heads/"+j.spec.Repository.RunBranch+"~1")
-	applied := ""
+	if exit.Head != builderproto.UnreadHead {
+		t.Fatalf("the exit names %s for a branch it could not read", exit.Head)
+	}
+}
+
+// committingTwiceRalphex commits, then commits again and exits.
+const committingTwiceRalphex = `#!/bin/sh
+branch=
+while [ "$#" -gt 0 ]; do case "$1" in --branch) branch=$2; shift 2 ;; *) shift ;; esac; done
+root=$(git rev-parse --show-toplevel) || exit 24
+git worktree add -q -b "$branch" "$root/.ralphex/worktrees/$branch" HEAD || exit 26
+cd "$root/.ralphex/worktrees/$branch" || exit 27
+echo one > one.txt && git add one.txt && git -c user.name=E -c user.email=e@example.test commit -qm one || exit 28
+sleep 1
+echo two > two.txt && git add two.txt && git -c user.name=E -c user.email=e@example.test commit -qm two || exit 29
+`
+
+// Stream B's review of PR 3: a fetch whose answer took longer than FinalWait (abcp run waiting for the setup lease)
+// ended the final pass without the last bundle, and a finished build stopped BUILDER_BRING_BACK_UNAVAILABLE. The final
+// pass waits for as long as the dispatch lasts, then sends the last bundle.
+func TestTheFinalPassWaitsForASlowAnswerAndSendsTheLastBundle(t *testing.T) {
+	w := newWorld(t, "", committingTwiceRalphex)
+	s := serveBuilder(t, bringBackConfig(w), nil)
+	f := s.next(t)
+	f.answerDelay.Store(int64(1500 * time.Millisecond))
+	j := newJob(t, w, "run-slow")
+	f.send(j)
+	expect[*builderproto.Prepared](f)
+	_ = f.conn.Send(w.start(j.spec, "--branch", j.spec.Repository.RunBranch), nil)
+	_, exit := f.output()
+	head := git(t, filepath.Join(j.spec.RunFolder, "repo"), "rev-parse", "refs/heads/"+j.spec.Repository.RunBranch)
+	last := ""
 	for _, fetch := range fetchesOf(t, f) {
-		if fetch.Bundle && applied == "" {
-			applied = fetch.Head
+		if fetch.Bundle {
+			last = fetch.Head
 		}
 	}
-	if applied != first || exit.Head != head {
-		t.Fatalf("applied %s (the first commit %s); the exit names %s, the branch is at %s", applied, first, exit.Head, head)
+	if last != head || exit.Head != head {
+		t.Fatalf("the last bundle at %s, the exit names %s, the branch at %s", last, exit.Head, head)
+	}
+}
+
+// Stream B's review of PR 3: the state file counts the slots serve holds leases on, so a slot reserved before its
+// dispatch arrives keeps scale-in protection on; once a dispatch runs it counts whichever is more.
+func TestTheStateFileCountsTheSlotsServeLeases(t *testing.T) {
+	w := newWorld(t, "", "#!/bin/sh\nexit 0\n")
+	config := w.config(&syncBuffer{})
+	config.Workspace = stubWorkspace{}
+	s := serveBuilder(t, config, nil)
+	f := s.next(t)
+	_ = f.conn.Send(&builderproto.Leases{Count: 1}, nil)
+	waitFor(t, func() bool { return readState(t, w).Dispatches == 1 })
+	j := newJob(t, w, "run-1")
+	f.send(j)
+	expect[*builderproto.Prepared](f)
+	_ = f.conn.Send(&builderproto.Leases{Count: 2}, nil)
+	waitFor(t, func() bool { return readState(t, w).Dispatches == 2 })
+	_ = f.conn.Send(&builderproto.Leases{Count: 0}, nil)
+	// The dispatch still runs here: it counts.
+	waitFor(t, func() bool { return readState(t, w).Dispatches == 1 })
+	_ = f.conn.Send(&builderproto.Release{Ref: j.spec.Ref}, nil)
+	expect[*builderproto.Released](f)
+	waitFor(t, func() bool { return readState(t, w).Dispatches == 0 })
+}
+
+// Stream B's review of PR 3: after a restart (an exit 3 among others) the builder wrote draining false and read its
+// notice file only once its session was up. It reads it before anything else: its first state file and its hello say
+// it drains.
+func TestABuilderStartedAfterANoticeDrainsFromItsFirstStateFileAndHello(t *testing.T) {
+	w := newWorld(t, "", "")
+	if err := os.MkdirAll(w.runtime, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeSmall(t, filepath.Join(w.runtime, "notice.json"), `{"kind":"spot_interruption","action_at":"2026-11-29T20:02:00Z"}`, 0o644)
+	if _, err := Start(context.Background(), w.config(&syncBuffer{})); err != nil {
+		t.Fatal(err)
+	}
+	if state := readState(t, w); !state.Draining {
+		t.Fatalf("the first state file = %+v", state)
+	}
+	s := serveBuilder(t, w.config(&syncBuffer{}), nil)
+	if f := s.next(t); !f.hello.Draining {
+		t.Fatalf("hello = %+v", f.hello)
+	}
+}
+
+// Stream B's review of PR 3: the notice file was read strictly, so a field root's helper adds dropped every notice
+// without a word. Unknown fields are accepted (a notice only ever drains the builder); a file that does not read, or
+// names another kind, is said once per change of the file.
+func TestANoticeWithAnExtraFieldIsSentAndARefusedOneSaidOnce(t *testing.T) {
+	w := newWorld(t, "", "")
+	log := &syncBuffer{}
+	s := serveBuilder(t, w.config(log), nil)
+	f := s.next(t)
+	writeSmall(t, filepath.Join(w.runtime, "notice.json"), `{"kind":"shutting-down","action_at":"x"}`, 0o644)
+	waitFor(t, func() bool { return strings.Contains(log.String(), "abcp builder notice refused") })
+	time.Sleep(150 * time.Millisecond)
+	if strings.Count(log.String(), "abcp builder notice refused") != 1 {
+		t.Fatalf("log:\n%s", log)
+	}
+	writeSmall(t, filepath.Join(w.runtime, "notice.json"), `{"kind":"terminating","action_at":"2026-11-29T20:02:00Z","source":"asg-lifecycle-hook"}`, 0o644)
+	if notice := expect[*builderproto.Notice](f); notice.Kind != "terminating" {
+		t.Fatalf("notice = %#v", notice)
 	}
 }

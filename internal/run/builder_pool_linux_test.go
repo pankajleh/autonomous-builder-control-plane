@@ -110,13 +110,15 @@ func (d doubleWorkspace) Remove(spec builderproto.Dispatch) error {
 }
 
 type pool struct {
-	server   *builderpool.Server
-	serveLog *syncBuffer
-	builder  context.CancelFunc
-	exited   chan int
-	builds   string
-	reserves *counting
-	socket   string
+	server     *builderpool.Server
+	serveLog   *syncBuffer
+	builderLog *syncBuffer
+	runtime    string
+	builder    context.CancelFunc
+	exited     chan int
+	builds     string
+	reserves   *counting
+	socket     string
 }
 
 // counting counts the reservations a run makes.
@@ -242,7 +244,8 @@ func startPoolWith(t *testing.T, f *runctl.DispatchFixture, edit func(*builderpo
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	p := &pool{server: server, serveLog: log, builder: cancel, exited: make(chan int, 1), builds: filepath.Join(b, "builds"), socket: builderpool.SocketPath(root)}
+	p := &pool{server: server, serveLog: log, builder: cancel, exited: make(chan int, 1), builds: filepath.Join(b, "builds"), socket: builderpool.SocketPath(root),
+		builderLog: builderLog, runtime: runtimeDir}
 	go func() { p.exited <- started.Serve(ctx) }()
 	t.Cleanup(func() {
 		cancel()
@@ -761,5 +764,58 @@ func TestARunPreferringABuilderWithNoneFreeTakesTheLocalSlotAtOnce(t *testing.T)
 	}
 	if strings.Count(p.serveLog.String(), "builder preferred: none free, local run="+f.RunID()+" reason=all_busy") != 1 {
 		t.Fatalf("serve's log:\n%s", p.serveLog)
+	}
+}
+
+// beforePrepare runs before its lease's first Prepare: what happens between a reservation and its dispatch.
+type beforePrepare struct {
+	inner  builderproto.Dispatcher
+	before func()
+}
+
+func (b *beforePrepare) Reserve(ctx context.Context, reserve builderproto.Reserve) (builderproto.Lease, error) {
+	lease, err := b.inner.Reserve(ctx, reserve)
+	if err != nil {
+		return nil, err
+	}
+	return &preparingLease{Lease: lease, before: b.before}, nil
+}
+
+type preparingLease struct {
+	builderproto.Lease
+	before func()
+	once   sync.Once
+}
+
+func (l *preparingLease) Prepare(ctx context.Context, dispatch builderproto.Dispatch, streams []builderproto.StreamSource) (builderproto.Prepared, error) {
+	l.once.Do(l.before)
+	return l.Lease.Prepare(ctx, dispatch, streams)
+}
+
+// Stream B's review of PR 3: a builder that refuses the dispatch as draining (its notice came between the reservation
+// and the dispatch) failed the run BUILDER_PREPARE_FAILED. The run gives the slot back and waits for another: here the
+// local slot that has come free.
+func TestARunWhoseBuilderStartsDrainingWaitsForAnotherSlot(t *testing.T) {
+	f := runctl.NewDispatchFixture(t, "", engineScript("exit 0"), nil)
+	p := startPool(t, f)
+	release := runctl.HoldRunSlots(t, f.Repository())
+	runner := f.Runner(t)
+	runner.SetBuilderDispatch(&beforePrepare{inner: p.reserves, before: func() {
+		writePrivate(t, filepath.Join(p.runtime, "notice.json"), `{"kind":"terminating","action_at":"2026-11-29T20:00:00Z"}`, 0o600)
+		waitFor(t, func() bool {
+			return strings.Contains(p.builderLog.String(), "abcp builder draining reason=terminating")
+		}, p.builderLog.String)
+		release()
+	}})
+	result, _ := runner.Run(context.Background())
+	stop := lastTransition(t, f.Events(t))
+	// The fake bubblewrap refuses every local wall: the run took the local slot.
+	if result.State != domain.StateFailed || stop.Payload["reason"] != "BUILD_WALL_FAILED" {
+		t.Fatalf("result %s %v\nserve:\n%s", result.State, stop.Payload, p.serveLog)
+	}
+	waitFor(t, func() bool { return p.server.Builders()[0].Used == 0 }, p.serveLog.String)
+	// serve took the notice at once: the builder is draining, and leased nothing more.
+	if numbers := p.server.Capacity(); numbers.Draining != 1 {
+		t.Fatalf("capacity = %+v", numbers)
 	}
 }

@@ -36,6 +36,7 @@ func everyMessage() []Message {
 		&Heartbeat{Seq: 9, FreeSlots: 1, Dispatches: []DispatchState{{DispatchID: ref.DispatchID, Epoch: ref.Epoch, State: "running"}}, Load1: 0.5, MemAvailableBytes: 1, BuildsFreeBytes: 2},
 		&HeartbeatAck{Seq: 9},
 		&Drain{Reason: "scale-in"},
+		&Leases{Count: 1},
 		&Notice{Kind: "spot_interruption", ActionAt: "2026-11-29T10:02:00Z"},
 		&Bye{Reason: "stopping"},
 		&Reserve{RunID: "admission-1", OwnerLeaseID: strings.Repeat("6", 64), Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("7", 64)},

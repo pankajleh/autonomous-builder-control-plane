@@ -85,6 +85,9 @@ type Hello struct {
 	// Sync are the facts of the manifest the builder's boot sync extracted by: each folder's fingerprint, each packed
 	// file's digest, the wall file it was packed with.
 	Sync SyncFacts `json:"sync"`
+	// Draining says the builder takes no new dispatch (its notice file said terminating or spot_interruption before it
+	// connected, after a restart among others): serve leases it nothing from its registration on.
+	Draining bool `json:"draining,omitempty"`
 }
 
 type Welcome struct {
@@ -125,6 +128,14 @@ type Heartbeat struct {
 type HeartbeatAck struct {
 	Base
 	Seq uint64 `json:"seq"`
+}
+
+// Leases (serve): how many of this builder's slots serve holds leases on now, reserved or dispatched. Sent at once
+// on every change and after welcome, so the builder's state file counts a slot reserved before its dispatch arrives
+// and root's helper keeps scale-in protection on (Stream B's review of PR 3).
+type Leases struct {
+	Base
+	Count int `json:"count"`
 }
 
 type Drain struct {
@@ -202,6 +213,9 @@ type Reserved struct {
 	// builder's connection queue, shared by its slots): the run holds its streams to it, so an honest run on a builder
 	// of many slots is never cut off.
 	LeaseWindowBytes int64 `json:"lease_window_bytes"`
+	// BringBackBudgetBytes is what the dispatch may bring back to df-live-1 in all, its bundles and its mirrored files
+	// (the pool file's bring_back_budget_bytes): past it the run ends the lease.
+	BringBackBudgetBytes int64 `json:"bring_back_budget_bytes"`
 }
 
 type NoBuilder struct {
@@ -606,6 +620,7 @@ func init() {
 	register("heartbeat", &Heartbeat{})
 	register("heartbeat_ack", &HeartbeatAck{})
 	register("drain", &Drain{})
+	register("leases", &Leases{})
 	register("notice", &Notice{})
 	register("bye", &Bye{})
 	register("reserve", &Reserve{})

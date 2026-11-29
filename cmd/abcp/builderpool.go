@@ -118,3 +118,11 @@ func builderCommand(args []string, stderr io.Writer) int {
 		StateFile: *stateFile, NoticeFile: *noticeFile, Log: stderr,
 	})
 }
+
+// startLaunchers starts what launches runs, each in its own goroutine. serve calls it once the builder pool has started
+// (or is known not to), so every run it launches is given the pool's dispatch socket.
+func startLaunchers(ctx context.Context, launchers ...func(context.Context)) {
+	for _, launch := range launchers {
+		go launch(ctx)
+	}
+}

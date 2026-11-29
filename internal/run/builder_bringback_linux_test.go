@@ -299,3 +299,41 @@ func TestTheMirrorTakesAClaudeSessionLog(t *testing.T) {
 		t.Fatalf("the mirrored Claude session log = %q", data)
 	}
 }
+
+// Stream B's review of PR 3: a builder could make df-live-1 hold names without end (each refused name was kept) and be
+// refused without end. A refused name is counted, never kept; past MaxMirrorRefusals the lease ends.
+func TestTheMirrorEndsTheLeaseAfterTooManyRefusals(t *testing.T) {
+	f := newBringBackFixture(t)
+	var err error
+	for i := 0; i < builderproto.MaxMirrorRefusals+1; i++ {
+		err = f.b.Append(builderproto.Append{Kind: builderproto.AppendSessions, Name: "../" + strings.Repeat("x", i+1), Size: 1}, []byte("x"))
+		if i < builderproto.MaxMirrorRefusals && (err == nil || errors.Is(err, builderproto.ErrMirrorRefusedOften)) {
+			t.Fatalf("refusal %d = %v", i+1, err)
+		}
+	}
+	if !errors.Is(err, builderproto.ErrMirrorRefusedOften) || len(f.b.files) != 0 {
+		t.Fatalf("after %d refusals: %v, %d files kept", builderproto.MaxMirrorRefusals+1, err, len(f.b.files))
+	}
+}
+
+// Stream B's review of PR 3: the bundles arrived in the host's /tmp, then were fetched into the product repository:
+// they are staged on the product repository's own filesystem, in its Git folder, a folder of the run's own.
+func TestABundleIsStagedBesideTheProductRepository(t *testing.T) {
+	f := newBringBackFixture(t)
+	dir, err := f.b.BundleDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	common := runGit(t, f.product, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if filepath.Dir(dir) != filepath.Join(common, "abcp-fetch-back") || !strings.HasPrefix(filepath.Base(dir), "fetch-"+f.w.runID+"-") {
+		t.Fatalf("bundles are staged in %s", dir)
+	}
+	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("the bundle folder: %v", err)
+	}
+	// A folder this run left (a run that stopped) goes when the next is made.
+	again, _ := f.b.BundleDir()
+	if _, err := os.Stat(dir); !os.IsNotExist(err) || again == dir {
+		t.Fatalf("the run's earlier bundle folder is still there: %v", err)
+	}
+}

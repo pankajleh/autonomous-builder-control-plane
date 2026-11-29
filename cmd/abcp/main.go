@@ -1054,10 +1054,6 @@ func serveCommand(args []string, stderr io.Writer) int {
 	}
 	defer actions.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	// R7: admissions a profile queued are launched once their passing cause clears (docs/plans/build-recovery.md §6.3).
-	if admissions != nil {
-		go admissions.RunQueue(ctx)
-	}
 	defer stop()
 	activityService, err := activity.New(ctx, *serviceRoot, catalog, readService, cursors)
 	if err != nil {
@@ -1141,11 +1137,6 @@ func serveCommand(args []string, stderr io.Writer) int {
 	}
 	if *evictionInterval > 0 {
 		go sweeper.Run(ctx, *evictionInterval)
-	}
-	// R6's resume (docs/plans/build-recovery.md §6.2): at start and every 5 minutes, a registered run whose builder was
-	// interrupted and whose owner is gone is launched once more, as abcp run --resume-interrupted.
-	if admissions != nil {
-		go admissions.Resumer(interruptedRuns{catalog: catalog, states: readService}, stderr).Run(ctx)
 	}
 	nightly.Finished = sweeper.RunFinished
 	// The nightly clean-up (Repo C APP_DELETION.md §4, decision 11): git gc of the product repositories named, and engine
@@ -1306,6 +1297,14 @@ func serveCommand(args []string, stderr io.Writer) int {
 		if pool = startBuilderPool(ctx, *builderPoolFile, *serviceRoot, wall, admissions, accountLaneNames, catalog, stderr); pool != nil {
 			defer pool.Close()
 		}
+	}
+	// What launches runs starts only now, after the pool, which gives every run launched its dispatch socket (Stream B's
+	// review of PR 3: a run launched at a restart before it was set never asked serve for a builder):
+	// - R7: admissions a profile queued are launched once their passing cause clears (docs/plans/build-recovery.md §6.3);
+	// - R6's resume (§6.2): at start and every 5 minutes, a registered run whose builder was interrupted and whose owner is
+	//   gone is launched once more, as abcp run --resume-interrupted.
+	if admissions != nil {
+		startLaunchers(ctx, admissions.RunQueue, admissions.Resumer(interruptedRuns{catalog: catalog, states: readService}, stderr).Run)
 	}
 	var capacityReader serviceapi.CapacityReader
 	if admissions != nil {

@@ -83,9 +83,15 @@ type Server struct {
 	leases   map[string]*lease
 	byRun    map[string]*lease
 	runs     map[*builderproto.Conn]bool
-	// preferred are the runs whose builder preference was logged.
+	// preferred are the runs whose builder preference was logged; asked, when each run last asked and was told no
+	// builder slot is free now (none registered, all busy): what GET /v1/capacity's waiting_for_builder counts.
 	preferred map[string]bool
+	asked     map[string]time.Time
 }
+
+// AskedWithin is how recent a run's ask, answered no builder free, must be to count as waiting for a builder: a waiting
+// run asks every 250 ms, so one that stopped asking (it took a slot, or was refused for good) is soon not counted.
+const AskedWithin = 5 * time.Second
 
 type session struct {
 	hello      builderproto.Hello
@@ -139,6 +145,8 @@ func maxOwed(slots int) int64 {
 type Capacity struct {
 	Registered, Draining, Slots, Running, Free, OpenSlots int
 	Leased                                                map[string]bool
+	// Asking are the runs that asked within AskedWithin and were told no builder slot is free.
+	Asking map[string]bool
 }
 
 // Capacity answers the pool's numbers now.
@@ -165,6 +173,12 @@ func (s *Server) Capacity() Capacity {
 	}
 	for run := range s.byRun {
 		out.Leased[run] = true
+	}
+	out.Asking = map[string]bool{}
+	for run, at := range s.asked {
+		if time.Since(at) <= AskedWithin {
+			out.Asking[run] = true
+		}
 	}
 	return out
 }
@@ -219,7 +233,7 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("serve's own facts: %w", err)
 	}
 	s := &Server{cfg: cfg, generation: generation, facts: facts, builders: map[string]*session{}, leases: map[string]*lease{}, byRun: map[string]*lease{}, runs: map[*builderproto.Conn]bool{},
-		preferred: map[string]bool{}}
+		preferred: map[string]bool{}, asked: map[string]time.Time{}}
 	s.ctx, s.cancel = context.WithCancel(ctx)
 	if cfg.Dispatch {
 		if s.socket, err = listenSocket(cfg.Root); err != nil {
@@ -442,7 +456,10 @@ func (s *Server) serveBuilder(raw net.Conn) {
 		HeartbeatSeconds: int(s.cfg.Timing.Heartbeat / time.Second), LostAfterSeconds: int(s.cfg.Timing.LostAfter / time.Second),
 		MaxHeaderBytes: builderproto.MaxHeaderBytes, MaxBodyBytes: builderproto.MaxBodyBytes, WindowBytes: builderproto.WindowBytes,
 	}, nil)
+	s.tellLeases(b)
 	s.logf("abcp builder registered instance=%s slots=%d session=%s", hello.InstanceID, hello.Slots, b.id[:8])
+	// A builder that starts again after a notice of termination says so in its hello.
+	s.startDraining(b, hello.Draining)
 	builderproto.Settle(raw)
 	s.runSession(b)
 }
@@ -634,14 +651,8 @@ func (s *Server) runSession(b *session) {
 		b.touch()
 		switch message := frame.Message.(type) {
 		case *builderproto.Heartbeat:
-			s.mu.Lock()
-			started := message.Draining && !b.draining
-			b.draining = message.Draining
-			s.mu.Unlock()
-			if started {
-				// Once, when the builder starts draining (its notice, or root's helper): never at every heartbeat.
-				s.logf("abcp builder draining instance=%s", b.hello.InstanceID)
-			}
+			// A builder that drains drains until it goes: its heartbeats can say so, never undo it.
+			s.startDraining(b, message.Draining)
 			_ = b.conn.Send(&builderproto.HeartbeatAck{Seq: message.Seq}, nil)
 		case *builderproto.Notice:
 			// PR 4 drains the builder and moves its dispatches; PR 2 records it. Only the three kinds are logged, quoted,
@@ -649,6 +660,8 @@ func (s *Server) runSession(b *session) {
 			switch message.Kind {
 			case "spot_interruption", "rebalance", "terminating":
 				s.logf("abcp builder notice instance=%s kind=%q action_at=%q", b.hello.InstanceID, message.Kind, bounded(message.ActionAt, 64))
+				// The machine is going: serve leases it nothing more from now, not from its next heartbeat.
+				s.startDraining(b, message.Kind != "rebalance")
 			default:
 				s.logf("abcp builder notice instance=%s refused: an unknown kind", b.hello.InstanceID)
 			}
@@ -667,6 +680,18 @@ func (s *Server) runSession(b *session) {
 			s.lose(b, lostConnection)
 			return
 		}
+	}
+}
+
+// startDraining makes the builder draining when draining says so, and logs it once.
+func (s *Server) startDraining(b *session, draining bool) {
+	s.mu.Lock()
+	started := draining && !b.draining
+	b.draining = b.draining || draining
+	s.mu.Unlock()
+	if started {
+		// Once, when the builder starts draining (its notice, its heartbeat or its hello): never at every heartbeat.
+		s.logf("abcp builder draining instance=%s", b.hello.InstanceID)
 	}
 }
 
@@ -769,6 +794,7 @@ func (s *Server) free(l *lease) {
 		delete(l.builder.used, l.record.Slot)
 	}
 	s.mu.Unlock()
+	s.tellLeases(l.builder)
 	if err := removeLease(s.cfg.Root, l.record.RunID); err != nil {
 		s.logf("abcp builder pool lease not removed run=%s: %v", l.record.RunID, err)
 	}
@@ -828,6 +854,7 @@ func (s *Server) serveRun(raw net.Conn) {
 		conn.Close()
 	}()
 	reason, l := s.reserve(reserve, pid, conn)
+	s.noteAsked(reserve.RunID, l == nil && (reason == ReasonAllBusy || reason == ReasonNoneRegistered))
 	if l == nil {
 		free := s.freeSlots()
 		// A run waiting for a slot asks every 250 ms while every builder is busy or none is registered: those answers are
@@ -847,12 +874,33 @@ func (s *Server) serveRun(raw net.Conn) {
 	slots := l.builder.hello.Slots
 	s.mu.Unlock()
 	_ = conn.Send(&builderproto.Reserved{Ref: l.ref, InstanceID: l.record.InstanceID, Slot: l.record.Slot, AbcpSHA256: abcp, Wall: facts,
-		LeaseWindowBytes: maxOwed(slots)}, nil)
+		LeaseWindowBytes: maxOwed(slots), BringBackBudgetBytes: s.bringBackBudget()}, nil)
 	s.logf("abcp builder pool reserved run=%s instance=%s slot=%d epoch=%d", l.record.RunID, l.record.InstanceID, l.record.Slot, l.ref.Epoch)
 	if reserve.Prefer && s.firstPreference(reserve.RunID) {
 		s.logf("abcp builder pool builder preferred: reserved run=%s instance=%s", l.record.RunID, l.record.InstanceID)
 	}
 	s.relayFromRun(l, conn)
+}
+
+// noteAsked records that a run asked now and was told no builder slot is free, or forgets it (it was reserved one, or
+// refused for good: its lane, its task or actor, not its owner, a lease held).
+func (s *Server) noteAsked(runID string, waiting bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !waiting {
+		delete(s.asked, runID)
+		return
+	}
+	if len(s.asked) >= maxPreferences {
+		for run, at := range s.asked {
+			if time.Since(at) > AskedWithin {
+				delete(s.asked, run)
+			}
+		}
+	}
+	if len(s.asked) < maxPreferences {
+		s.asked[runID] = time.Now()
+	}
 }
 
 // maxPreferences bounds the runs whose builder preference was logged.
@@ -954,7 +1002,25 @@ func (s *Server) reserve(request *builderproto.Reserve, pid int, conn *builderpr
 	}
 	s.leases[ref.DispatchID] = l
 	s.mu.Unlock()
+	s.tellLeases(best)
 	return "", l
+}
+
+// bringBackBudget is what one dispatch may bring back, the pool file's or the default.
+func (s *Server) bringBackBudget() int64 {
+	if budget := s.cfg.Pool.File.BringBackBudgetBytes; budget > 0 {
+		return budget
+	}
+	return builderproto.DefaultBringBackBudgetBytes
+}
+
+// tellLeases tells a builder how many of its slots serve holds leases on: it counts a reserved slot as a dispatch in
+// its state file at once, so scale-in never takes a builder about to get a build.
+func (s *Server) tellLeases(b *session) {
+	s.mu.Lock()
+	count := len(b.used)
+	s.mu.Unlock()
+	_ = b.conn.Send(&builderproto.Leases{Count: count}, nil)
 }
 
 var fromRun = map[string]bool{"dispatch": true, "data": true, "end": true, "credit": true, "start": true, "cancel": true, "release": true, "stale": true,

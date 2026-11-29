@@ -649,9 +649,12 @@ func TestWithTheBuilderPoolTheCapacityCountsBuildersAndTheBuildsTheyCouldTake(t 
 		"new-customer":    run(product, history(minutesAgo(now, 8), ""), ago(8)),
 		"new-development": run(development, history(minutesAgo(now, 3), ""), ago(3)),
 		"resumed-qa":      run(product, history(minutesAgo(now, 50, 49, 48, 47, 20), "resume-controller", domain.StateAuthorityValidated, domain.StateExecutionStarting, domain.StateImplementing, domain.StateRecoveryRequired), ago(21)),
+		"new-refused":     run(product, history(minutesAgo(now, 7), ""), ago(7)),
 	})
-	eligible := map[string]bool{"new-qa": true, "new-development": true, "resumed-qa": true}
-	pool := Builders{Registered: 3, Draining: 1, Slots: 6, Running: 1, Free: 3, Leased: map[string]bool{"on-a-builder": true}}
+	eligible := map[string]bool{"new-qa": true, "new-development": true, "resumed-qa": true, "new-refused": true}
+	// new-refused could go, but serve refused it for good (not its owner): it asks no more, so it is not asking.
+	pool := Builders{Registered: 3, Draining: 1, Slots: 6, Running: 1, Free: 3, Leased: map[string]bool{"on-a-builder": true},
+		Asking: map[string]bool{"new-qa": true, "new-development": true, "resumed-qa": true, "new-customer": true}}
 	count := func(open int) serviceapi.CapacityV1 {
 		t.Helper()
 		pool.Open = open
@@ -677,7 +680,7 @@ func TestWithTheBuilderPoolTheCapacityCountsBuildersAndTheBuildsTheyCouldTake(t 
 	if limited.Slots.Builders != 0 || limited.Builders == nil || *limited.Builders != (serviceapi.CapacityBuildersV1{Registered: 3, Draining: 1, Slots: 6, Running: 1, Free: 3}) {
 		t.Fatalf("limited: slots %+v builders %+v", limited.Slots, limited.Builders)
 	}
-	if limited.WaitingForSlot != 4 || *limited.WaitingForBuilder != 2 || *limited.OldestBuilderWaitSeconds != 6*60 || limited.Running != 1 {
+	if limited.WaitingForSlot != 5 || *limited.WaitingForBuilder != 2 || *limited.OldestBuilderWaitSeconds != 6*60 || limited.Running != 1 {
 		t.Fatalf("limited: waiting %d for a builder %d oldest %d running %d", limited.WaitingForSlot, *limited.WaitingForBuilder, *limited.OldestBuilderWaitSeconds, limited.Running)
 	}
 	for _, repository := range limited.Repositories {

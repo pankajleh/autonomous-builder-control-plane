@@ -104,13 +104,14 @@ type clientLease struct {
 
 	// What the builder brings back (PR 3): the fetch whose bundle is arriving, the fetches waiting to be applied (one
 	// at a time: the builder sends the next once the last is answered), and the folder the bundles arrive in.
-	applies     chan pendingFetch
-	applying    sync.WaitGroup
-	applyCtx    context.Context
-	stopApplies context.CancelFunc
-	inbound     *pendingFetch
-	lastSeq     uint64
-	fetchDir    string
+	applies      chan pendingFetch
+	applying     sync.WaitGroup
+	applyCtx     context.Context
+	stopApplies  context.CancelFunc
+	inbound      *pendingFetch
+	lastSeq      uint64
+	fetchDir     string
+	broughtBytes int64
 
 	mu        sync.Mutex
 	command   *commandState
@@ -264,7 +265,7 @@ func (l *clientLease) takeBringBack(message builderproto.DispatchMessage, body [
 			return nil
 		}
 		if l.fetchDir == "" {
-			dir, err := os.MkdirTemp("", "abcp-fetch-back-")
+			dir, err := l.bundleDir()
 			if err != nil {
 				return err
 			}
@@ -280,6 +281,9 @@ func (l *clientLease) takeBringBack(message builderproto.DispatchMessage, body [
 	case *builderproto.Data:
 		if l.inbound == nil || message.Stream != l.inbound.receiver.Stream {
 			return fmt.Errorf("%w: data on %q, which no fetch carries", builderproto.ErrFrame, message.Stream)
+		}
+		if err := l.spend(len(body)); err != nil {
+			return err
 		}
 		if err := l.inbound.receiver.Take(message.Offset, body); err != nil {
 			return err
@@ -307,12 +311,19 @@ func (l *clientLease) takeBringBack(message builderproto.DispatchMessage, body [
 		if len(body) > builderproto.ChunkBytes {
 			return fmt.Errorf("%w: an append of %d bytes", builderproto.ErrFrame, len(body))
 		}
+		if err := l.spend(len(body)); err != nil {
+			return err
+		}
 		l.mu.Lock()
 		bringBack := l.bringBack
 		l.mu.Unlock()
 		refused := bringBack == nil
 		if !refused {
-			refused = bringBack.Append(*message, body) != nil
+			err := bringBack.Append(*message, body)
+			if errors.Is(err, builderproto.ErrMirrorRefusedOften) {
+				return fmt.Errorf("%w: %v", builderproto.ErrBringBackFailed, err)
+			}
+			refused = err != nil
 		}
 		if refused {
 			l.mu.Lock()
@@ -324,6 +335,32 @@ func (l *clientLease) takeBringBack(message builderproto.DispatchMessage, body [
 		}
 	}
 	return nil
+}
+
+// spend counts n bytes brought back against the dispatch's budget: past it the lease ends, and the run stops as its
+// bring-back failing.
+func (l *clientLease) spend(n int) error {
+	budget := l.reserved.BringBackBudgetBytes
+	if budget <= 0 {
+		budget = builderproto.DefaultBringBackBudgetBytes
+	}
+	l.broughtBytes += int64(n)
+	if l.broughtBytes > budget {
+		return fmt.Errorf("%w: the builder brought back more than the dispatch's budget of %d bytes", builderproto.ErrBringBackFailed, budget)
+	}
+	return nil
+}
+
+// bundleDir answers the folder the lease's bundles arrive in: the run's, on the product repository's filesystem, or a
+// private temporary folder for a lease that brings nothing back.
+func (l *clientLease) bundleDir() (string, error) {
+	l.mu.Lock()
+	bringBack := l.bringBack
+	l.mu.Unlock()
+	if bringBack != nil {
+		return bringBack.BundleDir()
+	}
+	return os.MkdirTemp("", "abcp-fetch-back-")
 }
 
 func (l *clientLease) queue(pending pendingFetch) {
@@ -477,6 +514,9 @@ func (l *clientLease) prepare(ctx context.Context, message builderproto.Message,
 				l.prefix = append([]string{}, message.ArgvPrefix...)
 				return *message, nil
 			case *builderproto.Failed:
+				if message.Stage == "prepare" && (message.Code == "draining" || message.Code == "busy") {
+					return builderproto.Prepared{}, fmt.Errorf("%w: %s", builderproto.ErrBuilderBusy, message.Code)
+				}
 				return builderproto.Prepared{}, fmt.Errorf("%w: %s %s: %s", builderproto.ErrPrepareFailed, message.Stage, message.Code, message.Words)
 			default:
 				return builderproto.Prepared{}, fmt.Errorf("%w: a %s frame before prepared", builderproto.ErrFrame, builderproto.TypeOf(message))

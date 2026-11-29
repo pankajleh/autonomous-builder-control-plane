@@ -29,6 +29,11 @@ var ErrOutputIncomplete = errors.New("builder_output_incomplete")
 // ErrPrepareFailed says the builder could not make the run's folder or start its wall.
 var ErrPrepareFailed = errors.New("builder_prepare_failed")
 
+// ErrBuilderBusy says the builder refused the dispatch before making anything of it, as draining (its machine is
+// going) or busy: the run gives the slot back and waits for another, local or on another builder, as it waited for this
+// one (Stream B's review of PR 3). It never fails the run.
+var ErrBuilderBusy = errors.New("builder_busy")
+
 // ErrBringBackFailed says the build's work did not come back whole (PR 3): a fetch-back bundle that did not apply for
 // another reason than a rewrite, or a last commit of the branch that never arrived. The run stops
 // BUILDER_BRING_BACK_UNAVAILABLE; a rewrite stops it BRANCH_REWRITTEN, as a local walled run's does.
@@ -44,9 +49,25 @@ type BringBack interface {
 	// the run's branch in the product repository after it, why the fetch was refused ("" when it applied), and the
 	// review base's move when it moved.
 	Fetch(ctx context.Context, fetch Fetch, bundle string, current func() bool) (head, refused string, move *MoveRef)
-	// Append mirrors one append of a progress file or a session log on df-live-1; an error refuses it.
+	// Append mirrors one append of a progress file or a session log on df-live-1; an error refuses it, and
+	// ErrMirrorRefusedOften ends the lease.
 	Append(message Append, body []byte) error
+	// BundleDir answers a new private folder the lease's bundles arrive in, on the product repository's own filesystem
+	// (they are fetched from there into it).
+	BundleDir() (string, error)
 }
+
+// ErrMirrorRefusedOften says a builder sent more appends the run refused than any honest one does
+// (MaxMirrorRefusals): the lease ends, and the run stops as its bring-back failing.
+var ErrMirrorRefusedOften = errors.New("the builder's appends were refused too often")
+
+// MaxMirrorRefusals bounds the appends a run refuses before it ends its lease. An honest builder sends one notice per
+// file it stops mirroring.
+const MaxMirrorRefusals = 64
+
+// DefaultBringBackBudgetBytes is what one dispatch may bring back to df-live-1 in all (bundles and mirrored files)
+// unless the pool file names another budget: a build's session logs are its largest part, tens to hundreds of MB.
+const DefaultBringBackBudgetBytes = 8 << 30
 
 // StreamSource is one of a dispatch's data streams, opened when it is sent.
 type StreamSource struct {

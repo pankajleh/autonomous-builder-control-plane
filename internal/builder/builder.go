@@ -84,7 +84,8 @@ type Timing struct {
 	// Heartbeat overrides welcome's heartbeat_seconds (tests).
 	Heartbeat time.Duration
 	// FetchEvery is how often a running build's work is brought back (§5.1); ReportEvery how often its worktree is
-	// reported when its branch has not moved; FinalWait how long the last fetch-back waits for its answer before exit.
+	// reported when its branch has not moved; FinalWait how long the last fetch-back waits for an answer before it says
+	// so (it waits on, for as long as the dispatch lasts).
 	FetchEvery, ReportEvery, FinalWait time.Duration
 }
 
@@ -279,8 +280,19 @@ func Start(ctx context.Context, cfg Config) (*Builder, error) {
 	if b.workspace = cfg.Workspace; b.workspace == nil {
 		b.workspace = WallWorkspace{Wall: wall}
 	}
+	// A notice of termination read before anything else: a builder started again after one (an exit 3 among others)
+	// drains from its first state file and its hello on.
+	b.readNoticeAtStart()
 	b.writeState(func(*StateV1) {})
 	return b, nil
+}
+
+// readNoticeAtStart drains the builder when its notice file already says the machine is going.
+func (b *Builder) readNoticeAtStart() {
+	notice, _, err := readNotice(b.cfg.NoticeFile)
+	if err == nil && (notice.Kind == "terminating" || notice.Kind == "spot_interruption") {
+		b.startDraining(notice.Kind)
+	}
 }
 
 // clearBuildsRoot removes the run folders this builder made (each marked in its staging), their staging and a probe's
@@ -365,27 +377,59 @@ func privateFolder(path string) error {
 	return nil
 }
 
-// readSmall reads a regular file of root's or this user's, with no link in its path, written by its owner alone.
+// readSmall reads a regular file of root's or this user's, with no link in its path, written by its owner alone, and
+// decodes it strictly.
 func readSmall(path string, target any) error {
-	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
-		return fmt.Errorf("%s is not an absolute clean path", path)
-	}
-	if resolved, err := filepath.EvalSymlinks(path); err != nil || resolved != path {
-		return fmt.Errorf("%s is not there or has a link in its path", path)
-	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !info.Mode().IsRegular() || !ok || (stat.Uid != 0 && int(stat.Uid) != os.Getuid()) || info.Mode().Perm()&0o022 != 0 || info.Size() > maxSmallFileBytes {
-		return fmt.Errorf("%s is not a small regular file of root's or this user's, written by its owner alone", path)
-	}
-	data, err := os.ReadFile(path)
+	data, err := readSmallBytes(path)
 	if err != nil {
 		return err
 	}
 	return strictjson.Decode(data, target)
+}
+
+// errNoFile says a small file is not there (a notice file before any notice).
+var errNoFile = errors.New("not there")
+
+func readSmallBytes(path string) ([]byte, error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return nil, fmt.Errorf("%s is not an absolute clean path", path)
+	}
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return nil, errNoFile
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err != nil || resolved != path {
+		return nil, fmt.Errorf("%s is not there or has a link in its path", path)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !info.Mode().IsRegular() || !ok || (stat.Uid != 0 && int(stat.Uid) != os.Getuid()) || info.Mode().Perm()&0o022 != 0 || info.Size() > maxSmallFileBytes {
+		return nil, fmt.Errorf("%s is not a small regular file of root's or this user's, written by its owner alone", path)
+	}
+	return os.ReadFile(path)
+}
+
+// readNotice reads root's helper's notice file. Unknown fields are accepted (decision, Stream B's review of PR 3): a
+// field the helper adds must never drop a notice of termination, and a notice only ever makes the builder drain. Its
+// kind must be one of the three. It answers the file's digest too, so a refusal is logged once per change of the file.
+func readNotice(path string) (NoticeV1, string, error) {
+	data, err := readSmallBytes(path)
+	if err != nil {
+		return NoticeV1{}, "", err
+	}
+	sum := sha256.Sum256(data)
+	digest := hex.EncodeToString(sum[:])
+	var notice NoticeV1
+	if err := json.Unmarshal(data, &notice); err != nil {
+		return NoticeV1{}, digest, errors.New("it does not decode as {kind, action_at}")
+	}
+	switch notice.Kind {
+	case "spot_interruption", "rebalance", "terminating":
+		return notice, digest, nil
+	}
+	return NoticeV1{}, digest, fmt.Errorf("its kind %q is not spot_interruption, rebalance or terminating", bounded(notice.Kind))
 }
 
 func readInstance(path string) (InstanceV1, error) {
@@ -506,7 +550,9 @@ func (b *Builder) connect(ctx context.Context) (string, bool) {
 		fmt.Fprintf(b.cfg.Log, "abcp builder cannot reach the controller: %v\n", err)
 		return "", false
 	}
-	header, err := builderproto.Encode(&b.hello)
+	hello := b.hello
+	hello.Draining = b.draining.Load()
+	header, err := builderproto.Encode(&hello)
 	if err != nil {
 		raw.Close()
 		return "", false

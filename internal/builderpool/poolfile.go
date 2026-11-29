@@ -68,6 +68,9 @@ type PoolFileV1 struct {
 	// other run stays local first. For the go-live, so a listed proof build reaches a builder although df-live-1's local
 	// slots are free.
 	PreferBuilder bool `json:"prefer_builder,omitempty"`
+	// BringBackBudgetBytes bounds what one dispatch may bring back to df-live-1, bundles and mirrored files together
+	// (builderproto.DefaultBringBackBudgetBytes, 8 GiB, when not given; 64 MiB to 64 GiB).
+	BringBackBudgetBytes int64 `json:"bring_back_budget_bytes,omitempty"`
 }
 
 // MaxDispatchAccounts bounds dispatch_accounts, MaxDispatchTasks dispatch_tasks.
@@ -133,6 +136,12 @@ func Load(path string, accountLanes []string) (Pool, error) {
 			return Pool{}, errors.New("dispatch_accounts must name each account once, as an admission's delegated actor names it")
 		}
 		accounts[account] = true
+	}
+	if file.BringBackBudgetBytes == 0 {
+		file.BringBackBudgetBytes = builderproto.DefaultBringBackBudgetBytes
+	}
+	if file.BringBackBudgetBytes < 64<<20 || file.BringBackBudgetBytes > 64<<30 {
+		return Pool{}, errors.New("bring_back_budget_bytes must be between 64 MiB and 64 GiB")
 	}
 	if file.PreferBuilder && !file.Dispatch {
 		return Pool{}, errors.New("prefer_builder is only for a pool file with \"dispatch\": true")

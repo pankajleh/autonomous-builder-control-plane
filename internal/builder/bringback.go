@@ -263,7 +263,9 @@ func (m *mirror) sendBundle(ctx context.Context, path string, seq uint64) error 
 	return err
 }
 
-// wait waits for fetch seq's answer, at most Timing.FinalWait; it reports whether it came.
+// wait waits for fetch seq's answer for as long as the dispatch lasts: abcp run may wait for the setup lease behind
+// other builds' setup, and a final bundle that is never sent would stop a finished build (Stream B's review of PR 3).
+// Past Timing.FinalWait it says so once. It reports whether the answer came.
 func (m *mirror) wait(ctx context.Context, seq uint64) bool {
 	timer := time.NewTimer(m.d.s.b.cfg.Timing.FinalWait)
 	defer timer.Stop()
@@ -280,7 +282,7 @@ func (m *mirror) wait(ctx context.Context, seq uint64) bool {
 		case <-ctx.Done():
 			return false
 		case <-timer.C:
-			return false
+			m.d.s.logf("abcp builder dispatch %s still waits for fetch %d's answer after %s", shortID(m.d.ref.DispatchID), seq, m.d.s.b.cfg.Timing.FinalWait)
 		}
 	}
 }

@@ -2,6 +2,7 @@ package builder
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -32,6 +33,8 @@ type session struct {
 	wg        sync.WaitGroup
 	// lostReason is why the session closed its connection itself (controller_gone), for the connection lost line.
 	lostReason string
+	// leased is how many of this builder's slots serve holds leases on (its leases frame).
+	leased int
 }
 
 const maxGone = 64
@@ -125,6 +128,15 @@ func (s *session) run(ctx context.Context) {
 			s.mu.Lock()
 			s.lastAck = time.Now()
 			s.mu.Unlock()
+		case *builderproto.Leases:
+			if message.Count < 0 || message.Count > s.b.cfg.Slots {
+				s.logf("abcp builder closes: serve said %d leases on %d slots", message.Count, s.b.cfg.Slots)
+				return
+			}
+			s.mu.Lock()
+			s.leased = message.Count
+			s.mu.Unlock()
+			s.changed()
 		case *builderproto.Drain:
 			s.mu.Lock()
 			s.draining = true
@@ -224,18 +236,23 @@ func (s *session) heartbeats(ctx context.Context, stop <-chan struct{}) {
 func (s *session) notices(stop <-chan struct{}) {
 	ticker := time.NewTicker(s.b.cfg.Timing.NoticeEvery)
 	defer ticker.Stop()
-	sent := NoticeV1{}
+	sent, refused := NoticeV1{}, "-"
 	for {
 		select {
 		case <-stop:
 			return
 		case <-ticker.C:
 		}
-		var notice NoticeV1
-		if readSmall(s.b.cfg.NoticeFile, &notice) != nil || notice == sent {
+		notice, digest, err := readNotice(s.b.cfg.NoticeFile)
+		if err != nil {
+			// A notice file that does not read is said once per change of the file, never at every look.
+			if !errors.Is(err, errNoFile) && digest != refused {
+				refused = digest
+				s.logf("abcp builder notice refused: %s %v", s.b.cfg.NoticeFile, err)
+			}
 			continue
 		}
-		if notice.Kind != "spot_interruption" && notice.Kind != "rebalance" && notice.Kind != "terminating" {
+		if notice == sent {
 			continue
 		}
 		sent = notice
@@ -249,9 +266,11 @@ func (s *session) notices(stop <-chan struct{}) {
 	}
 }
 
+// changed writes the dispatches in the state file: the ones running here or the slots serve holds leases on, whichever
+// is more, so a slot reserved before its dispatch arrives keeps scale-in protection on.
 func (s *session) changed() {
 	s.mu.Lock()
-	count := len(s.dispatches)
+	count := max(len(s.dispatches), s.leased)
 	s.mu.Unlock()
 	s.b.writeState(func(state *StateV1) { state.Dispatches = count })
 }
