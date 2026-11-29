@@ -14,7 +14,6 @@ import (
 	"reflect"
 	"regexp"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -310,6 +309,14 @@ func (s *Server) acceptBuilders() {
 	}
 }
 
+// bounded cuts words to at most n bytes.
+func bounded(words string, n int) string {
+	if len(words) > n {
+		return words[:n]
+	}
+	return words
+}
+
 func randomHex(bytes int) string {
 	buffer := make([]byte, bytes)
 	if _, err := rand.Read(buffer); err != nil {
@@ -561,8 +568,14 @@ func (s *Server) runSession(b *session) {
 			s.mu.Unlock()
 			_ = b.conn.Send(&builderproto.HeartbeatAck{Seq: message.Seq}, nil)
 		case *builderproto.Notice:
-			// PR 4 drains the builder and moves its dispatches; PR 2 records it.
-			s.logf("abcp builder notice instance=%s kind=%s", b.hello.InstanceID, strings.ReplaceAll(message.Kind, " ", "_"))
+			// PR 4 drains the builder and moves its dispatches; PR 2 records it. Only the three kinds are logged, quoted,
+			// so a builder never writes a line of its own in serve's log.
+			switch message.Kind {
+			case "spot_interruption", "rebalance", "terminating":
+				s.logf("abcp builder notice instance=%s kind=%q action_at=%q", b.hello.InstanceID, message.Kind, bounded(message.ActionAt, 64))
+			default:
+				s.logf("abcp builder notice instance=%s refused: an unknown kind", b.hello.InstanceID)
+			}
 		case *builderproto.Bye:
 			s.lose(b, "connection")
 			return

@@ -1008,3 +1008,21 @@ func TestARunPastItsCreditLosesItsOwnRelayNotTheBuilders(t *testing.T) {
 		t.Fatalf("log:\n%s", h.log)
 	}
 }
+
+// Stream B's review, finding 8: a notice's kind was logged as it came, so a builder could put a line of its own in
+// serve's log.
+func TestANoticeCannotWriteALineOfItsOwnInServesLog(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = time.Minute })
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	_ = b.conn.Send(&builderproto.Notice{Kind: "terminating\nabcp builder registered instance=i-0000000000000000f slots=8 session=forged00", ActionAt: "x"}, nil)
+	_ = b.conn.Send(&builderproto.Notice{Kind: "terminating", ActionAt: "2026-11-29T10:02:00Z"}, nil)
+	waitFor(t, func() bool { return strings.Contains(h.log.String(), `kind="terminating"`) })
+	for _, line := range strings.Split(h.log.String(), "\n") {
+		if strings.HasPrefix(line, "abcp builder registered instance=i-0000000000000000f") {
+			t.Fatalf("a builder wrote a line in serve's log:\n%s", h.log)
+		}
+	}
+	if !strings.Contains(h.log.String(), "abcp builder notice instance=i-0123456789abcdef0 refused: an unknown kind") {
+		t.Fatalf("log:\n%s", h.log)
+	}
+}
