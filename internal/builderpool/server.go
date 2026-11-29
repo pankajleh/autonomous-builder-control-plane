@@ -104,6 +104,9 @@ type session struct {
 	lastMu     sync.Mutex
 	lastSeen   time.Time
 	registered time.Time
+	// leaseSend orders tellLeases' reads and sends, so the last count the builder gets is never older than the
+	// last change: a reserve's 1 can't overtake a later release's 0 on the way.
+	leaseSend sync.Mutex
 }
 
 func (b *session) touch() {
@@ -1017,6 +1020,8 @@ func (s *Server) bringBackBudget() int64 {
 // tellLeases tells a builder how many of its slots serve holds leases on: it counts a reserved slot as a dispatch in
 // its state file at once, so scale-in never takes a builder about to get a build.
 func (s *Server) tellLeases(b *session) {
+	b.leaseSend.Lock()
+	defer b.leaseSend.Unlock()
 	s.mu.Lock()
 	count := len(b.used)
 	s.mu.Unlock()

@@ -1652,6 +1652,31 @@ func TestServeTellsEachBuilderItsLeasesAtOnce(t *testing.T) {
 	waitFor(t, func() bool { return b.leases.Load() == 1 })
 }
 
+// Stream B's review of PR 3 at d137938: tellLeases read the count under the lock and sent it after, so a reserve's 1
+// could reach the builder after a later release's 0, leaving a held lease unprotected or, here, a free builder counted
+// busy. Reserves and releases racing on two goroutines must always leave the builder told the count serve holds.
+func TestTheLastLeaseCountABuilderGetsIsServesOwn(t *testing.T) {
+	h := start(t, nil)
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	waitFor(t, func() bool { return b.leases.Load() == 0 })
+	for i := 0; i < 50; i++ {
+		var wg sync.WaitGroup
+		for g := 0; g < 2; g++ {
+			wg.Add(1)
+			go func(run string) {
+				defer wg.Done()
+				lease, err := h.reserve(run)
+				if err != nil {
+					return
+				}
+				_ = lease.Release(context.Background())
+			}(fmt.Sprintf("run-%d-%d", i, g))
+		}
+		wg.Wait()
+		waitFor(t, func() bool { return b.leases.Load() == 0 })
+	}
+}
+
 // Stream B's review of PR 3: serve learned a builder drains only from its next heartbeat, and a builder started again
 // after a notice was taken as not draining. A notice of termination or Spot's interruption drains it at once, and so
 // does its hello saying it drains; a rebalance does not.
