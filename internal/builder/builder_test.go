@@ -788,11 +788,12 @@ func TestACancelEndsTheCommandAndAStaleDispatchIsRemoved(t *testing.T) {
 	if exit.Outcome != "canceled" {
 		t.Fatalf("exit = %#v", exit)
 	}
-	// serve says the dispatch is stale: the builder removes it without an answer.
+	// serve says the dispatch is stale: the builder removes it without an answer, its folder first, then its staging
+	// (the shadow repository with it), then its place in the builder's table.
 	_ = f.conn.Send(&builderproto.Stale{Ref: j.spec.Ref}, nil)
 	waitFor(t, func() bool {
 		_, err := os.Lstat(j.spec.RunFolder)
-		return os.IsNotExist(err)
+		return os.IsNotExist(err) && readState(t, w).Dispatches == 0
 	})
 	// A frame for a dispatch it no longer has is answered stale.
 	_ = f.conn.Send(&builderproto.Cancel{Ref: j.spec.Ref, CommandID: "c1", Reason: "cancelled"}, nil)
@@ -1199,12 +1200,9 @@ func TestABuilderLogsItsEventsAndDrainsOnANoticeOfTermination(t *testing.T) {
 	}
 	// serve drops the connection: the builder says why, and stays draining when it connects again.
 	f.conn.Close()
-	again := s.next(t)
+	s.next(t)
 	waitFor(t, func() bool { return strings.Contains(log.String(), "abcp builder connection lost reason=connection") })
-	if state := readState(); !state.Draining || !state.Registered {
-		t.Fatalf("state after reconnecting = %+v", state)
-	}
-	_ = again
+	waitFor(t, func() bool { state := readState(); return state.Registered && state.Draining })
 	s.cancel()
 	<-s.exit
 	waitFor(t, func() bool { return strings.Contains(log.String(), "abcp builder bye sent reason=stopping") })
