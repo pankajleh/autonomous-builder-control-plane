@@ -260,3 +260,74 @@ func TestServeRefusesARootWithAnUnfinishedRelocationOnly(t *testing.T) {
 		t.Fatalf("serve once the record is gone: %d %q", code, stderr)
 	}
 }
+
+// Stream B, review 3 of #214: a relocation folder that cannot be read is refused as itself, not as an unfinished move,
+// by serve and by run; and abcp run --service-root refuses a root holding an unfinished record before it writes
+// anything, as serve does.
+func TestServeAndRunRefuseAnUnfinishedOrUnreadableRelocationAsWhatItIs(t *testing.T) {
+	newRoot := func(t *testing.T) string {
+		root := filepath.Join(t.TempDir(), "service")
+		if err := os.Mkdir(root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		catalog, err := runtimecatalog.Open(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		catalog.Close()
+		return root
+	}
+	unfinished := func(t *testing.T) string {
+		root := newRoot(t)
+		if err := os.Mkdir(filepath.Join(root, "relocation"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeCLIFile(t, filepath.Join(root, "relocation", "pending.json"), []byte(`{"state":"prepared"}`+"\n"), 0o600)
+		return root
+	}
+	unreadable := func(t *testing.T) string {
+		root := newRoot(t)
+		writeCLIFile(t, filepath.Join(root, "relocation"), []byte("not a folder\n"), 0o600)
+		return root
+	}
+	run := func(t *testing.T, root string) (int, string, string) {
+		base := t.TempDir()
+		ledger := filepath.Join(base, "events.jsonl")
+		var stderr strings.Builder
+		code := runCLI([]string{"run", "--manifest", filepath.Join(base, "missing-manifest.json"), "--ledger", ledger,
+			"--evidence-root", filepath.Join(base, "evidence"), "--service-root", root}, io.Discard, &stderr)
+		return code, stderr.String(), ledger
+	}
+
+	t.Run("serve, unreadable", func(t *testing.T) {
+		code, stderr := serveUntilAdmission(t, unreadable(t))
+		if code != 1 || !strings.Contains(stderr, "abcp serve: whether a relocation of this service root is unfinished cannot be read") ||
+			!strings.Contains(stderr, "not a directory") || strings.Contains(stderr, "run the same") {
+			t.Fatalf("serve on an unreadable relocation folder: %d %q", code, stderr)
+		}
+	})
+	t.Run("run, unfinished", func(t *testing.T) {
+		code, stderr, ledger := run(t, unfinished(t))
+		if code != 1 || !strings.Contains(stderr, "abcp run: a relocation of this service root is unfinished") ||
+			!strings.Contains(stderr, "run the same abcp relocate or abcp relocate-provider-proofs again") {
+			t.Fatalf("run on a root with an unfinished relocation: %d %q", code, stderr)
+		}
+		if _, err := os.Lstat(ledger); !os.IsNotExist(err) {
+			t.Fatal("a refused run wrote its ledger:", err)
+		}
+	})
+	t.Run("run, unreadable", func(t *testing.T) {
+		code, stderr, _ := run(t, unreadable(t))
+		if code != 1 || !strings.Contains(stderr, "abcp run: whether a relocation of this service root is unfinished cannot be read") ||
+			!strings.Contains(stderr, "not a directory") || strings.Contains(stderr, "run the same") {
+			t.Fatalf("run on an unreadable relocation folder: %d %q", code, stderr)
+		}
+	})
+	t.Run("run, never relocated", func(t *testing.T) {
+		// Past the guard, the run stops at its missing manifest, as before.
+		code, stderr, _ := run(t, newRoot(t))
+		if code != 1 || strings.Contains(stderr, "relocation") || !strings.Contains(stderr, "open manifest:") {
+			t.Fatalf("run on a root never relocated: %d %q", code, stderr)
+		}
+	})
+}

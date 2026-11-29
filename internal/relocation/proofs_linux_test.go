@@ -586,3 +586,13 @@ func TestARootWithAnUnfinishedRelocationIsRefusedUntilTheSameCommandFinishesIt(t
 		})
 	}
 }
+
+// A relocation folder that cannot be read refuses as itself, not as an unfinished relocation.
+func TestAnUnreadableRelocationFolderIsRefusedAsItself(t *testing.T) {
+	f := buildFixture(t)
+	writeFile(t, stateDirectory(f.root), "not a folder\n")
+	err := Unfinished(f.root)
+	if err == nil || errors.Is(err, ErrUnfinished) || !strings.Contains(err.Error(), "cannot be read") || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatal("an unreadable relocation folder:", err)
+	}
+}

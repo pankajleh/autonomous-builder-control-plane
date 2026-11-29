@@ -2,6 +2,7 @@ package relocation
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -17,7 +18,8 @@ var ErrUnfinished = errors.New("a relocation of this service root is unfinished 
 // (docs/plans/relocate-provider-proofs.md). Until its gate is raised (staging, prepared) nothing else keeps ABCP out, and
 // a write ABCP makes then, an activity event for one, changes what the record was planned against, so the next run of
 // the same command can only refuse it. A root with no relocation folder, or one whose moves all finished (no
-// pending.json), is never refused. Any other error reading it refuses.
+// pending.json), is never refused. Any other error reading it refuses as itself, not as ErrUnfinished: the command did
+// not stop, its record could not be read.
 func Unfinished(root string) error {
 	_, err := os.Lstat(filepath.Join(root, anchor.StateDirectory, "pending.json"))
 	switch {
@@ -26,6 +28,6 @@ func Unfinished(root string) error {
 	case errors.Is(err, os.ErrNotExist):
 		return nil
 	default:
-		return errors.Join(ErrUnfinished, err)
+		return fmt.Errorf("whether a relocation of this service root is unfinished cannot be read: %w", err)
 	}
 }

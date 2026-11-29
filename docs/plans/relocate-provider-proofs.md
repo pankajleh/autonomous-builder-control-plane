@@ -109,8 +109,9 @@ root, applies (2) to the root as it stands:
 It prints `listed held translated not_here files record`. Exit 0 translated, 3 nothing to translate, 1 refused or
 undone, 2 usage.
 
-**`abcp serve` refuses a root with a relocation or a translation unfinished** (`relocation.Unfinished`: a
-`relocation/pending.json`, at any state), saying to run the same command again. Until the gate is raised (states
+**`abcp serve`, and `abcp run --service-root` before it writes anything, refuse a root with a relocation or a
+translation unfinished** (`relocation.Unfinished`: a `relocation/pending.json`, at any state), saying to run the same
+command again. A relocation folder that cannot be read is refused too, with the read error itself. Until the gate is raised (states
 `staging` and `prepared`), nothing else keeps ABCP out. An activity event ABCP then records changes what the record was
 planned against, so no later run could finish it, and `relocate-manifest` would refuse the root too (Stream B's probe:
 a crash at `prepared`, one activity event, then every run refused). A root with no `relocation/`, or one whose moves and
@@ -172,10 +173,14 @@ No other stored pin is outside what `relocate` translates.
   at each of 11 steps, from its manifest written to the gate removed, is finished by the next run, recorded once.
   Every existing relocation test (14 crash steps included) now runs with a proof in the root.
 - `cmd/abcp`: `provider-proof-sheet` and `relocate-provider-proofs` exit codes (0, 1, 2, 3), the last after a real move.
-- The serve guard: a translation, and a relocation, stopped at `staging-recorded` or `prepared` is refused
-  (`relocation.Unfinished`) until the same command run again finishes it, and then is not refused. `abcp serve` refuses a
-  root holding `relocation/pending.json` with the message to run the same command again. It opens the root's catalog as
-  before on a root never relocated and on one relocated and translated to the end.
+- The serve guard:
+  - A translation, and a relocation, stopped at `staging-recorded` or `prepared` is refused (`relocation.Unfinished`)
+    until the same command, run again, finishes it; then it is not refused.
+  - `abcp serve` refuses a root holding `relocation/pending.json` with the message to run the same command again.
+  - `abcp run --service-root` refuses it too, before its ledger exists.
+  - A relocation folder that cannot be read is refused by both with the read error itself, not as an unfinished move.
+  - Serve opens the root's catalog as before on a root never relocated and on one relocated and translated to the end;
+    run goes on to its manifest as before.
 - The relocation fixture writes its provider proofs with `internal/activity/activitytest`, which only tests import: the
   `abcp` binary holds no provider-proof writer but the collector's. Activity exports only what reads: a log's path, a
   progress file's session digest and its identity.

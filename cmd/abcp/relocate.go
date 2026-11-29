@@ -126,3 +126,15 @@ func relocateProviderProofsCommand(args []string, stdout, stderr io.Writer) int 
 		summary.ServiceRoot, summary.SheetSHA256, summary.ProviderProofs, summary.Held, summary.Translated, summary.NotHere, summary.Files, summary.Sequence)
 	return 0
 }
+
+// refusedUnfinished prints why command does not open a service root whose relocation folder records a relocation or a
+// translation of provider proofs in progress, or cannot be read, and reports whether it refused
+// (docs/plans/relocate-provider-proofs.md). The unfinished one is finished by its own command before ABCP writes anything
+// to the root; a gated one is refused by every open as well.
+func refusedUnfinished(stderr io.Writer, command, root string) bool {
+	if err := relocation.Unfinished(root); err != nil {
+		fmt.Fprintf(stderr, "abcp %s: %v\n", command, err)
+		return true
+	}
+	return false
+}
