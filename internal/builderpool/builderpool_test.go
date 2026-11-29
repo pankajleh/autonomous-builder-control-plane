@@ -872,3 +872,26 @@ func TestServeListensWithTLSOnThePoolFilesAddress(t *testing.T) {
 		t.Fatalf("log:\n%s", log)
 	}
 }
+
+// Stream B's review, finding 2: a stale from a lease's own builder (it no longer holds the dispatch) frees the lease.
+func TestAStaleFromTheLeasesOwnBuilderFreesTheSlot(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = time.Minute })
+	freed := func() bool { builders := h.server.Builders(); return len(builders) == 1 && builders[0].Used == 0 }
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	run, ref := rawRun(t, h, "run-1")
+	_ = run.Send(&builderproto.Release{Ref: ref}, nil)
+	// Nothing reached the builder: serve frees it at once. Dispatch, then release: the builder answers stale.
+	waitFor(t, freed)
+	run, ref = rawRun(t, h, "run-2")
+	_ = run.Send(&builderproto.Dispatch{Ref: ref, RunID: "run-2", Slot: 0}, nil)
+	b.next(t)
+	_ = run.Send(&builderproto.Release{Ref: ref}, nil)
+	b.next(t)
+	_ = b.conn.Send(&builderproto.Stale{Ref: ref}, nil)
+	waitFor(t, freed)
+	if frame, err := run.Receive(); err != nil {
+		t.Fatal(err)
+	} else if _, ok := frame.Message.(*builderproto.Stale); !ok {
+		t.Fatalf("the run got %#v", frame.Message)
+	}
+}

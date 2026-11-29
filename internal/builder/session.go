@@ -96,6 +96,12 @@ func (s *session) run(ctx context.Context) {
 			s.mu.Lock()
 			d := s.dispatches[ref.DispatchID]
 			s.mu.Unlock()
+			if d == nil && isRelease(message) {
+				// A release of a dispatch this builder does not hold (it refused it, or dropped it after a bad frame):
+				// nothing of it is here, so it is released.
+				_ = s.conn.Send(&builderproto.Released{Ref: ref, Removed: true}, nil)
+				continue
+			}
 			if d == nil || d.ref != ref {
 				if _, stale := message.(*builderproto.Stale); !stale {
 					_ = s.conn.Send(&builderproto.Stale{Ref: ref}, nil)
@@ -115,6 +121,11 @@ func (s *session) run(ctx context.Context) {
 }
 
 func shortID(id string) string { return id[:min(8, len(id))] }
+
+func isRelease(message builderproto.Message) bool {
+	_, ok := message.(*builderproto.Release)
+	return ok
+}
 
 func bounded(words string) string {
 	if len(words) > 1024 {

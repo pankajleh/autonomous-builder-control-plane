@@ -463,3 +463,20 @@ func TestWithAFreeLocalSlotTheRunStaysLocalAndNeverReserves(t *testing.T) {
 		t.Fatalf("result %s %v", result.State, lastTransition(t, f.Events(t)).Payload)
 	}
 }
+
+// Stream B's review, finding 2: a dispatch the builder refuses kept its slot on serve for good.
+func TestADispatchTheBuilderRefusesGivesItsSlotBack(t *testing.T) {
+	f := runctl.NewDispatchFixture(t, "", engineScript("exit 0"), nil)
+	p := startPool(t, f)
+	// The builder refuses the dispatch: the run's folder is there already where it would make it.
+	if err := os.MkdirAll(filepath.Join(p.builds, f.RunID()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	release := runctl.HoldRunSlots(t, f.Repository())
+	defer release()
+	result, _ := run(t, f, p, context.Background())
+	if result.State != domain.StateFailed || lastTransition(t, f.Events(t)).Payload["reason"] != runctl.ReasonBuilderPrepareFailed {
+		t.Fatalf("result %s %v", result.State, lastTransition(t, f.Events(t)).Payload)
+	}
+	waitFor(t, func() bool { return p.server.Builders()[0].Used == 0 }, p.serveLog.String)
+}

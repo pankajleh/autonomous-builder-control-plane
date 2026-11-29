@@ -627,7 +627,10 @@ func (s *Server) fromBuilder(b *session, frame builderproto.Frame) {
 	if run != nil {
 		_ = run.SendRaw(frame.Header, frame.Body)
 	}
-	if _, released := message.(*builderproto.Released); released {
+	// released frees the slot; so does stale from the lease's own builder: it no longer holds the dispatch (it refused
+	// it, or dropped it after a bad frame), so nothing of it is left there.
+	switch message.(type) {
+	case *builderproto.Released, *builderproto.Stale:
 		s.free(l)
 	}
 }
