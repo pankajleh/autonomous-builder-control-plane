@@ -153,7 +153,15 @@ translation would be folded into the accepted marker and never seen. Two pieces 
   is a marker nothing accepts.
 
 Everything else stays refused as before: any other marker, a marker before the move or after the translation, a run no
-translation names. A marker review is accepted as before.
+translation names.
+
+**A marker review may name either marker**, under the same rule as before (the run, the marker, its ordinal, step
+`revalidate-binding/registration` and a reason):
+- the run's first marker as `provider-integrity`;
+- the later one as `provider-integrity-after-translation`, the name the collector's diagnostic line now gives it.
+
+Without that, a translated run that later hit the failure reviews exist for could never be reviewed. Nor could any run
+once the ledger did not check, since every run's failures then go to the later marker (Stream B's second review).
 
 Not covered: projection revisions and cursors still change once at a move, as #212 says.
 
@@ -218,7 +226,9 @@ No other stored pin is outside what `relocate` translates.
   falls inside its ordinals while one recorded after it does not. A run whose file is gone since the move, or whose
   proof came across as it was, is not named. A ledger that does not check makes every run translated, and a root never
   relocated has none. `internal/activity`: a translated run's later failure is a second marker, and another run's is
-  folded into its one marker as before.
+  folded into its one marker as before. Reviews: the later marker reviewed with the allowed step is accepted, also with
+  a ledger that does not check. Refused: another step, the later marker reviewed as the first, the first reviewed as the
+  later, an unreviewed later marker (with either ledger) and another ordinal. The existing review tests are unchanged.
 - The relocation fixture writes its provider proofs with `internal/activity/activitytest`, which only tests import: the
   `abcp` binary holds no provider-proof writer but the collector's. Activity exports only what reads: a log's path, a
   progress file's session digest and its identity.

@@ -177,3 +177,63 @@ func TestARelocatedProviderIntegrityMarkerIsEligibleOnlyBetweenTheMoveAndTheTran
 		})
 	}
 }
+
+// Stream B, review 2: a translated run's later failure is a marker of its own, so a review must be able to name it,
+// under the same step rule as the run's first marker; otherwise a run that later hit the failure reviews exist for, or
+// every run once the relocation ledger did not check, could never be reviewed.
+func TestAReviewNamesATranslatedRunsLaterMarkerUnderTheSameStepRule(t *testing.T) {
+	cases := []struct {
+		name   string
+		marker string // the marker recorded: "first" or "later"
+		review map[string]any
+		ledger string // "translated", "broken" or ""
+		valid  bool
+	}{
+		{"the later marker, reviewed with the allowed step", "later", map[string]any{"marker": activity.ProviderIntegrityAfterTranslation}, "translated", true},
+		{"the later marker, reviewed with another step", "later", map[string]any{"marker": activity.ProviderIntegrityAfterTranslation, "step": "progress-before"}, "translated", false},
+		{"the later marker, reviewed as the first", "later", map[string]any{"marker": "provider-integrity"}, "translated", false},
+		{"the first marker, reviewed as the later", "first", map[string]any{"marker": activity.ProviderIntegrityAfterTranslation}, "", false},
+		{"the later marker, unreviewed", "later", nil, "translated", false},
+		{"the later marker with a ledger that does not check, reviewed", "later", map[string]any{"marker": activity.ProviderIntegrityAfterTranslation}, "broken", true},
+		{"the later marker with a ledger that does not check, unreviewed", "later", nil, "broken", false},
+		{"the later marker reviewed for another ordinal", "later", map[string]any{"marker": activity.ProviderIntegrityAfterTranslation, "ordinal": 3}, "translated", false},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			f := newBindingFixture(t)
+			checkpoint := f.events.page.Events[0]
+			marker := activity.Event{SchemaVersion: "ActivityEventV1", RunID: f.run, Ordinal: 7, ActivityID: activity.ProviderIntegrityAfterTranslationID(f.run),
+				AuthorityLevel: "PROVIDER_DETAIL", Category: "WARNING", Status: "UNKNOWN", Title: activity.ProviderIntegrityTitle, SourceKind: "RALPHEX_PROGRESS",
+				SourceDigest: strings.Repeat("d", 64)}
+			if test.marker == "first" {
+				marker.ActivityID = activity.ProviderIntegrityID(f.run)
+			}
+			switch test.ledger {
+			case "translated":
+				// The translation's window ends before the later marker: it is never the move's.
+				writeRelocationLedger(t, f.root, moveAndTranslation(f.root, 1, 5, f.run))
+			case "broken":
+				writeRelocationLedger(t, f.root, moveAndTranslation(f.root, 1, 5, f.run))
+				if err := os.WriteFile(filepath.Join(f.root, anchor.StateDirectory, "head"), []byte(strings.Repeat("0", 64)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.review != nil {
+				review := map[string]any{"kind": "ActivityMarkerReviewV1", "schema_version": 1, "run_id": f.run, "ordinal": marker.Ordinal,
+					"step": "revalidate-binding/registration", "reason": "catalog lock busy during a Repo C deploy"}
+				for key, value := range test.review {
+					review[key] = value
+				}
+				if err := os.Mkdir(filepath.Join(f.root, "marker-reviews"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				writeJSON(t, filepath.Join(f.root, "marker-reviews", f.run+".json"), review)
+			}
+			f.events.page.Events = []activity.Event{checkpoint, marker}
+			_, err := f.resolver().Resolve(context.Background(), f.run, checkpoint.ActivityID)
+			if (err == nil) != test.valid {
+				t.Fatalf("eligibility: %v, want eligible %t", err, test.valid)
+			}
+		})
+	}
+}

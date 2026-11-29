@@ -603,7 +603,7 @@ func (s *Service) providerIntegrityKey(run string) string {
 	translated := s.translated
 	s.mu.Unlock()
 	if translated != nil && translated(run) {
-		return providerIntegrityAfterTranslation
+		return ProviderIntegrityAfterTranslation
 	}
 	return "provider-integrity"
 }
@@ -846,8 +846,10 @@ func (s *Service) collect(run, registration string, w *worker) {
 					// catalog could not read, on its next pass.
 				} else if errors.Is(err, ErrIntegrity) {
 					providerFailed = true
-					s.diagnose(run, "provider-integrity", err)
-					if s.appendUnknown(run, registration, s.providerIntegrityKey(run), ProviderIntegrityTitle) != nil {
+					// The diagnostic line names the marker recorded, which a review names (preview.MarkerReviewV1).
+					key := s.providerIntegrityKey(run)
+					s.diagnose(run, key, err)
+					if s.appendUnknown(run, registration, key, ProviderIntegrityTitle) != nil {
 						return
 					}
 				} else if err != nil {
