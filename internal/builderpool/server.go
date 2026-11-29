@@ -478,18 +478,22 @@ func normalLinks(links [][2]string) [][2]string {
 	return links
 }
 
+// differentTool answers the first of serve's tools the builder lacks, or the builder's count when it differs; empty
+// when both hold the same tools. A tool may come in several versions (each Node folder, each Playwright browser, each
+// pnpm store version), so the two are compared as sets of name and version, never by name alone.
 func differentTool(got, want []builderproto.Tool) string {
-	index := map[string]string{}
+	have := map[builderproto.Tool]int{}
 	for _, tool := range got {
-		index[tool.Name] = tool.Version
+		have[tool]++
+	}
+	for _, tool := range want {
+		if have[tool] == 0 {
+			return tool.Name + " " + tool.Version
+		}
+		have[tool]--
 	}
 	if len(got) != len(want) {
 		return fmt.Sprintf("%d tools, serve has %d", len(got), len(want))
-	}
-	for _, tool := range want {
-		if version, ok := index[tool.Name]; !ok || version != tool.Version {
-			return tool.Name + " " + tool.Version
-		}
 	}
 	return ""
 }
