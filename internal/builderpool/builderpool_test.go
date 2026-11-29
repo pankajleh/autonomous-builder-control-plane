@@ -1072,3 +1072,59 @@ func TestABuilderRegistersAgainstTheLiveManifest(t *testing.T) {
 		t.Fatalf("another abcp: %#v", answer)
 	}
 }
+
+// Stream B's re-check, item 3: the relay's credit was per stream name the run gave, with no check that the dispatch
+// declared it and no total.
+func TestTheRelayHoldsARunToItsDeclaredStreamsAndATotal(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = time.Minute })
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	chunk := make([]byte, 512<<10)
+	// A stream the dispatch does not declare.
+	run, ref := rawRun(t, h, "run-undeclared")
+	_ = run.Send(&builderproto.Dispatch{Ref: ref, RunID: "run-undeclared", Slot: 0, Files: []builderproto.FileSpec{{ID: "f0"}}}, nil)
+	b.next(t)
+	_ = run.Send(&builderproto.Data{Ref: ref, Stream: "file:f9", Offset: 0}, chunk)
+	go func(run *builderproto.Conn) {
+		for {
+			if _, err := run.Receive(); err != nil {
+				return
+			}
+		}
+	}(run)
+	select {
+	case <-run.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve relayed a stream the dispatch does not declare")
+	}
+	b.next(t) // its cancel
+	b.next(t) // its release
+	_ = b.conn.Send(&builderproto.Released{Ref: ref, Removed: true}, nil)
+	waitFor(t, func() bool { return h.server.Builders()[0].Used == 0 })
+	// Many declared streams, each within its window, past the lease's total.
+	var files []builderproto.FileSpec
+	for i := 0; i < 20; i++ {
+		files = append(files, builderproto.FileSpec{ID: fmt.Sprintf("f%d", i)})
+	}
+	run, ref = rawRun(t, h, "run-total")
+	_ = run.Send(&builderproto.Dispatch{Ref: ref, RunID: "run-total", Slot: 0, Files: files}, nil)
+	go func(run *builderproto.Conn) {
+		for {
+			if _, err := run.Receive(); err != nil {
+				return
+			}
+		}
+	}(run)
+	for _, file := range files {
+		if run.Send(&builderproto.Data{Ref: ref, Stream: builderproto.FileStream(file.ID), Offset: 0}, chunk) != nil {
+			break
+		}
+	}
+	select {
+	case <-run.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve relayed past the lease's total")
+	}
+	if len(h.server.Builders()) != 1 || !strings.Contains(h.log.String(), "past what a run may owe") || !strings.Contains(h.log.String(), "undeclared stream") {
+		t.Fatalf("log:\n%s", h.log)
+	}
+}

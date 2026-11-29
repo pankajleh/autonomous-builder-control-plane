@@ -109,9 +109,19 @@ type lease struct {
 	ref     builderproto.Ref
 	builder *session
 	run     *builderproto.Conn
-	// sent is each of the run's streams' bytes relayed to the builder and not yet credited back: a run past its window
-	// loses its own relay, never the builder's session (another slot's run shares it).
-	sent map[string]int64
+	// sent is each of the run's streams' bytes relayed to the builder and not yet credited back, owed their sum, and
+	// declared the streams its dispatch names: a run past a stream's window, past what a lease may owe in all, or on a
+	// stream its dispatch does not declare loses its own relay, never the builder's session (another slot's run shares
+	// it).
+	sent     map[string]int64
+	owed     int64
+	declared map[string]bool
+}
+
+// maxOwed is what one lease may owe its builder in all: half the builder's connection queue, shared by its slots, so
+// every slot's run together never fills it.
+func maxOwed(slots int) int64 {
+	return int64(builderproto.DefaultMaxQueued / 2 / max(slots, 1))
 }
 
 // BuilderInfo is one registered builder, for tests and the capacity read (PR 3).
@@ -649,7 +659,9 @@ func (s *Server) fromBuilder(b *session, frame builderproto.Frame) {
 	if credit, ok := message.(*builderproto.Credit); ok {
 		s.mu.Lock()
 		if l.sent != nil {
-			l.sent[credit.Stream] = max(l.sent[credit.Stream]-credit.Bytes, 0)
+			given := min(credit.Bytes, l.sent[credit.Stream])
+			l.sent[credit.Stream] -= given
+			l.owed -= given
 		}
 		s.mu.Unlock()
 	}
@@ -863,20 +875,39 @@ func (s *Server) relayFromRun(l *lease, conn *builderproto.Conn) {
 		switch message := message.(type) {
 		case *builderproto.Data:
 			s.mu.Lock()
+			declared := l.declared[message.Stream]
 			if l.sent == nil {
 				l.sent = map[string]int64{}
 			}
 			l.sent[message.Stream] += int64(len(frame.Body))
-			over := l.sent[message.Stream] > builderproto.WindowBytes
+			l.owed += int64(len(frame.Body))
+			over, total := l.sent[message.Stream] > builderproto.WindowBytes, l.owed > maxOwed(builder.hello.Slots)
 			s.mu.Unlock()
-			if over {
+			switch {
+			case !declared:
+				s.logf("abcp builder pool run=%s closed: data on an undeclared stream %q", l.record.RunID, bounded(message.Stream, 64))
+				return
+			case over:
 				s.logf("abcp builder pool run=%s closed: its stream %q went past its credit", l.record.RunID, message.Stream)
+				return
+			case total:
+				s.logf("abcp builder pool run=%s closed: its streams went past what a run may owe its builder", l.record.RunID)
 				return
 			}
 		case *builderproto.Dispatch:
 			if message.RunID != l.record.RunID || message.Slot != l.record.Slot {
 				return
 			}
+			declared := map[string]bool{builderproto.StreamBundle: true}
+			for _, file := range message.Files {
+				declared[builderproto.FileStream(file.ID)] = true
+			}
+			for _, read := range message.ReadPaths {
+				declared[builderproto.ReadStream(read.ID)] = true
+			}
+			s.mu.Lock()
+			l.declared = declared
+			s.mu.Unlock()
 			s.setState(l, leaseDispatched)
 		case *builderproto.Release:
 			s.mu.Lock()
