@@ -1,0 +1,43 @@
+package main
+
+import (
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/capacity"
+	runctl "github.com/pankajleh/autonomous-builder-control-plane/internal/run"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/runadmission"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/runtimecatalog"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/serviceapi"
+)
+
+// newCapacity answers GET /v1/capacity (docs/plans/capacity-read.md) for abcp serve: the run slots of every product
+// repository the profiles build in (--parallel-runs each) and who holds them, the catalog's owners of the runs that have
+// not ended and their ledgers, and the admission queue. It runs no Git: each repository's slot folder is found at the
+// first count, within capacity.ResolveTimeout, so serve's start never waits on it.
+func newCapacity(slots int, repositories []runadmission.ProductRepository, catalog *runtimecatalog.Catalog, cursors *serviceapi.CursorSigner, admissions *runadmission.Controller) (*capacity.Reader, error) {
+	states, err := capacity.NewStates(catalog, cursors)
+	if err != nil {
+		return nil, err
+	}
+	checkouts := make([]capacity.Repository, 0, len(repositories))
+	for _, repository := range repositories {
+		checkouts = append(checkouts, capacity.Repository{Key: repository.IdentityDigest, Path: repository.Path})
+	}
+	return capacity.New(capacity.Config{
+		SlotsPerRepository: slots, Repositories: checkouts, SlotFolder: runctl.RunSlotDirectory, SlotPaths: runctl.RunSlotPaths,
+		Owners: catalog, States: states, Queue: capacityQueue(admissions),
+	})
+}
+
+// capacityQueue lists the admissions queued for a passing cause.
+func capacityQueue(admissions *runadmission.Controller) capacity.Queue {
+	return func() ([]capacity.Queued, int, error) {
+		entries, unreadable, err := admissions.QueuedAdmissions()
+		if err != nil {
+			return nil, 0, err
+		}
+		queued := make([]capacity.Queued, 0, len(entries))
+		for _, entry := range entries {
+			queued = append(queued, capacity.Queued{RunID: entry.RunID, Since: entry.QueuedSince, Key: entry.RepositoryIdentityDigest})
+		}
+		return queued, unreadable, nil
+	}
+}

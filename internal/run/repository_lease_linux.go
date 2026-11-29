@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"syscall"
 	"time"
 )
@@ -41,18 +40,7 @@ func (l *repositoryExecutionLease) held() bool {
 }
 
 func gitCommonDirectory(ctx context.Context, repository string) (string, error) {
-	common, err := gitOutput(context.WithoutCancel(ctx), repository, "rev-parse", "--git-common-dir")
-	if err != nil {
-		return "", fmt.Errorf("resolve Git common directory: %w", err)
-	}
-	if !filepath.IsAbs(common) {
-		common = filepath.Join(repository, common)
-	}
-	common, err = filepath.EvalSymlinks(filepath.Clean(common))
-	if err != nil {
-		return "", fmt.Errorf("canonicalize Git common directory: %w", err)
-	}
-	return common, nil
+	return commonDirectory(context.WithoutCancel(ctx), repository)
 }
 
 // openProtectedLockFile opens, creating when absent, a 0600 regular lock file
@@ -142,7 +130,7 @@ func acquireExecutionSlots(ctx context.Context, repository string, slots int, ex
 		}
 	}
 	for index := 0; index < slots; index++ {
-		file, err := openProtectedLockFile(filepath.Join(directory, "slot-"+strconv.Itoa(index)+".lock"))
+		file, err := openProtectedLockFile(runSlotPath(directory, index))
 		if err != nil {
 			closeAll()
 			return nil, fmt.Errorf("open run slot: %w", err)

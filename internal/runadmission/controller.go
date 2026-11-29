@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"sort"
 	"strconv"
 	"time"
 
@@ -90,6 +91,14 @@ type ProfileV1 struct {
 	// failing) with 202 and queues it, for abcp serve to launch once the cause clears, instead of refusing it with 503.
 	// Not part of the profile's binding digest. Omitted, admissions are refused as before.
 	QueueAdmissions bool `json:"queue_admissions,omitempty"`
+}
+
+// QueuedAdmission is an admission waiting in the queue (R7) for its passing cause to clear: its run, since when, and
+// its repository's identity digest from its frozen binding ("" when the binding cannot be read).
+type QueuedAdmission struct {
+	RunID                    string
+	QueuedSince              time.Time
+	RepositoryIdentityDigest string
 }
 
 // ExecutorChoicesV1 is a profile's allowlist. Either list may be empty, never
@@ -262,6 +271,40 @@ func (c *Controller) Close() error {
 		c.admissionsFD = -1
 	}
 	return result
+}
+
+// ProductRepository is a repository the profiles build in: its checkout, and its identity's digest, as a run's
+// registration and GET /v1/runs name it (runtimecatalog.RepositoryIdentityDigest).
+type ProductRepository struct {
+	Path           string
+	IdentityDigest string
+}
+
+// Repositories answers the product repositories the profiles build in, each once, by identity digest and then path:
+// each checkout has run slots of its own (GET /v1/capacity, docs/plans/capacity-read.md).
+func (c *Controller) Repositories() []ProductRepository {
+	if c == nil {
+		return nil
+	}
+	seen := map[ProductRepository]bool{}
+	repositories := []ProductRepository{}
+	for _, profile := range c.profiles {
+		repository := ProductRepository{
+			Path:           profile.configuration.RepositoryPath,
+			IdentityDigest: runtimecatalog.RepositoryIdentityDigest(profile.configuration.RepositoryIdentity),
+		}
+		if !seen[repository] {
+			seen[repository] = true
+			repositories = append(repositories, repository)
+		}
+	}
+	sort.Slice(repositories, func(i, j int) bool {
+		if repositories[i].IdentityDigest != repositories[j].IdentityDigest {
+			return repositories[i].IdentityDigest < repositories[j].IdentityDigest
+		}
+		return repositories[i].Path < repositories[j].Path
+	})
+	return repositories
 }
 
 // Keep context in the interface even though an accepted launch deliberately
