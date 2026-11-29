@@ -1,0 +1,101 @@
+package run
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/gitexec"
+)
+
+// BuilderFolderSpec is what abcp builder makes a run's folder from (builder pool, docs/plans/builder-pool-protocol.md
+// §4.3): the base bundle of the run's own repository, its branch and start commit, the digest of the start commit's
+// history, the git identity, the run's branch the rewrite guard names, and the review base.
+type BuilderFolderSpec struct {
+	RunID, Folder       string
+	Branch, RunBranch   string
+	StartSHA            string
+	HistorySHA256       string
+	UserName, UserEmail string
+	ReviewBase          string
+	ReviewBaseAt        string
+}
+
+// HistorySHA256 answers the digest of a history as `git rev-list` lists it, the same on df-live-1 and on a builder.
+func HistorySHA256(revList string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(revList)))
+	return hex.EncodeToString(sum[:])
+}
+
+// MakeBuilderFolder makes a run's folder on a builder as prepareWalledRun and cloneRepository make it on df-live-1, from
+// the bundle: the folder (0700, not there before), its repository through Git's transport (--no-local, so no object
+// is borrowed) at the start commit with the start commit's history only and no remote, the git identity, the rewrite
+// guard with its mark at the start commit, the review base, and home, tmp and engine-home (0700). Git runs here only
+// on the repository fresh from the bundle.
+func MakeBuilderFolder(ctx context.Context, spec BuilderFolderSpec, bundle string) error {
+	if !canonicalWallPath(spec.Folder) || filepath.Base(spec.Folder) != spec.RunID {
+		return fmt.Errorf("%w: the run folder %s is not the run's", ErrBuildWallPath, spec.Folder)
+	}
+	if !fullCommitSHA.MatchString(spec.StartSHA) || !guardedBranch.MatchString(spec.Branch) || strings.HasPrefix(spec.Branch, "-") {
+		return fmt.Errorf("%w: the dispatch's branch or start commit", ErrBuildWallUnavailable)
+	}
+	if err := os.Mkdir(spec.Folder, 0o700); err != nil {
+		return fmt.Errorf("%w: make the run's folder: %v", ErrBuildWallUnavailable, err)
+	}
+	w := &walledRun{runID: spec.RunID, folder: spec.Folder, repository: filepath.Join(spec.Folder, "repo"), branch: spec.RunBranch, startSHA: spec.StartSHA}
+	clone := exec.CommandContext(ctx, "git", "clone", "--quiet", "--no-local", "--no-hardlinks", "--no-tags",
+		"--single-branch", "--branch", spec.Branch, "--", bundle, w.repository)
+	clone.Env = gitexec.Environment()
+	if output, err := clone.CombinedOutput(); err != nil {
+		return fmt.Errorf("%w: make the run's repository from its bundle: %v: %s", ErrBuildWallUnavailable, err, bounded(output))
+	}
+	head, err := gitOutput(ctx, w.repository, "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil || head != spec.StartSHA {
+		return fmt.Errorf("%w: the run's repository starts at %q, not the start commit %s", ErrBuildWallUnavailable, head, spec.StartSHA)
+	}
+	if _, err := gitOutput(ctx, w.repository, "remote", "remove", "origin"); err != nil {
+		return fmt.Errorf("%w: leave the run's repository without a remote: %v", ErrBuildWallUnavailable, err)
+	}
+	if _, err := os.Lstat(filepath.Join(w.repository, ".git", "objects", "info", "alternates")); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: the run's repository borrows objects", ErrBuildWallUnavailable)
+	}
+	own, err := gitOutput(ctx, w.repository, "rev-list", "--all")
+	if err != nil {
+		return fmt.Errorf("%w: list the run's repository: %v", ErrBuildWallUnavailable, err)
+	}
+	if HistorySHA256(own) != spec.HistorySHA256 {
+		return fmt.Errorf("%w: the run's repository holds another history than the start commit's", ErrBuildWallUnavailable)
+	}
+	for key, value := range map[string]string{"user.name": spec.UserName, "user.email": spec.UserEmail} {
+		if value == "" {
+			continue
+		}
+		if _, err := gitOutput(ctx, w.repository, "config", "--local", key, value); err != nil {
+			return fmt.Errorf("%w: set the run's %s: %v", ErrBuildWallUnavailable, key, err)
+		}
+	}
+	if err := w.guardRewrites(); err != nil {
+		return err
+	}
+	w.markBroughtBack(spec.StartSHA)
+	if spec.ReviewBase != "" {
+		if !fullCommitSHA.MatchString(spec.ReviewBaseAt) {
+			return fmt.Errorf("%w: the review base's commit", ErrBuildWallUnavailable)
+		}
+		if err := pointRunBranch(spec.Folder, spec.ReviewBase, spec.ReviewBaseAt); err != nil {
+			return fmt.Errorf("%w: the review base: %v", ErrBuildWallUnavailable, err)
+		}
+	}
+	for _, dir := range []string{"home", "tmp", "engine-home"} {
+		if err := os.Mkdir(filepath.Join(spec.Folder, dir), 0o700); err != nil {
+			return fmt.Errorf("%w: make %s: %v", ErrBuildWallUnavailable, dir, err)
+		}
+	}
+	return nil
+}

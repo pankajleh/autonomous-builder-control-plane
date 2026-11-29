@@ -36,7 +36,7 @@ const (
 
 // GenerationV1 is <service root>/builders/generation.
 type GenerationV1 struct {
-	Kind       string    `json:"kind"`
+	Kind       string `json:"kind"`
 	Generation uint64 `json:"generation"`
 	StartedAt  string `json:"started_at"`
 }

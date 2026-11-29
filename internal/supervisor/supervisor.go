@@ -62,6 +62,13 @@ type Command struct {
 	OutputLimitBytes int64
 	Stdout           EvidenceSink
 	Stderr           EvidenceSink
+	// Live, when set, gets each stream's kept bytes as the process writes them ("stdout" or "stderr"), within the
+	// output limit, before they reach the sinks: a builder streams them to abcp run (builder pool,
+	// docs/plans/builder-pool-protocol.md §4.3). It runs in the stream's copy; nil for every other caller.
+	Live func(stream string, kept []byte)
+	// Started, when set, gets the process's PID, process group and start once it has started. Nil for every other
+	// caller.
+	Started func(pid, processGroupID int, at time.Time)
 }
 
 // Result records the governed process and its immutable output evidence.
@@ -141,6 +148,10 @@ func (r *Runner) Run(ctx context.Context, command Command) (Result, error) {
 	limitExceeded := make(chan struct{}, 1)
 	stdout := newBoundedBuffer(limit, limitExceeded)
 	stderr := newBoundedBuffer(limit, limitExceeded)
+	if command.Live != nil {
+		stdout.live = func(kept []byte) { command.Live("stdout", kept) }
+		stderr.live = func(kept []byte) { command.Live("stderr", kept) }
+	}
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
@@ -151,6 +162,9 @@ func (r *Runner) Run(ctx context.Context, command Command) (Result, error) {
 	}
 	result.PID = cmd.Process.Pid
 	result.ProcessGroupID = processGroupID(cmd)
+	if command.Started != nil {
+		command.Started(result.PID, result.ProcessGroupID, result.StartedAt)
+	}
 
 	waited := make(chan error, 1)
 	go func() {
@@ -268,6 +282,7 @@ type boundedBuffer struct {
 	remaining int64
 	truncated bool
 	exceeded  chan<- struct{}
+	live      func([]byte)
 }
 
 func newBoundedBuffer(limit int64, exceeded chan<- struct{}) boundedBuffer {
@@ -282,10 +297,16 @@ func (b *boundedBuffer) Write(data []byte) (int, error) {
 	if int64(len(data)) <= b.remaining {
 		_, _ = b.buffer.Write(data)
 		b.remaining -= int64(len(data))
+		if b.live != nil && len(data) > 0 {
+			b.live(data)
+		}
 		return written, nil
 	}
 	if b.remaining > 0 {
 		_, _ = b.buffer.Write(data[:b.remaining])
+		if b.live != nil {
+			b.live(data[:b.remaining])
+		}
 		b.remaining = 0
 	}
 	if !b.truncated {

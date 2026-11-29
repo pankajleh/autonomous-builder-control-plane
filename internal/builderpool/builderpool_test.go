@@ -271,7 +271,9 @@ func TestEveryRefusalHasItsCodeAndTheLogNeverTheCredential(t *testing.T) {
 		{builderproto.CodeCanaries, func(h *builderproto.Hello) { h.Wall.CanariesPresent = 1 }, nil},
 		{builderproto.CodeProbe, func(h *builderproto.Hello) { h.Wall.Probe = "failed" }, nil},
 		{builderproto.CodeSyncMismatch, func(h *builderproto.Hello) { h.Sync = nil }, nil},
-		{builderproto.CodeSyncMismatch, func(h *builderproto.Hello) { h.Sync = append(h.Sync, builderproto.SyncFolder{Path: "/x", TreeSHA256: strings.Repeat("1", 64)}) }, nil},
+		{builderproto.CodeSyncMismatch, func(h *builderproto.Hello) {
+			h.Sync = append(h.Sync, builderproto.SyncFolder{Path: "/x", TreeSHA256: strings.Repeat("1", 64)})
+		}, nil},
 		{builderproto.CodeSyncUnavailable, nil, func(c *Config) { c.Pool.File.SyncManifestFile = "/nonexistent/sync-manifest.json" }},
 	}
 	for _, c := range cases {
@@ -333,7 +335,9 @@ func TestABuilderSilentPastItsTimeIsLostAndItsDispatchGetsLost(t *testing.T) {
 	if !errors.Is(err, builderproto.ErrBuilderLost) || !strings.Contains(err.Error(), "heartbeat") {
 		t.Fatalf("prepare on a lost builder = %v", err)
 	}
-	waitFor(t, func() bool { return strings.Contains(h.log.String(), "abcp builder lost instance=i-0123456789abcdef0 after=") })
+	waitFor(t, func() bool {
+		return strings.Contains(h.log.String(), "abcp builder lost instance=i-0123456789abcdef0 after=")
+	})
 	if !strings.Contains(h.log.String(), "dispatches=1") {
 		t.Fatalf("log:\n%s", h.log)
 	}

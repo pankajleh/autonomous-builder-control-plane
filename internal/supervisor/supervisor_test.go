@@ -1,6 +1,7 @@
 package supervisor
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,10 +9,12 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/evidence"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/ledger"
 )
 
 func TestRunCapturesSuccessfulCommand(t *testing.T) {
@@ -266,4 +269,53 @@ func waitForFile(t *testing.T, path string) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+func TestSupervisorLiveCopyGetsExactlyTheKeptBytes(t *testing.T) {
+	var mu sync.Mutex
+	live := map[string]*bytes.Buffer{"stdout": {}, "stderr": {}}
+	started := 0
+	writer := &memoryWriter{}
+	command := Command{
+		Argv: []string{"/bin/sh", "-c", "printf 'out-0123456789'; printf 'err' >&2"}, Cwd: t.TempDir(), OutputLimitBytes: 8,
+		Stdout: EvidenceSink{Writer: writer, Name: "stdout.log", Kind: "stdout"}, Stderr: EvidenceSink{Writer: writer, Name: "stderr.log", Kind: "stderr"},
+		Live: func(stream string, kept []byte) {
+			mu.Lock()
+			live[stream].Write(kept)
+			mu.Unlock()
+		},
+		Started: func(pid, group int, at time.Time) {
+			if pid > 0 && group > 0 && !at.IsZero() {
+				started++
+			}
+		},
+	}
+	result, err := New().Run(context.Background(), command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if started != 1 {
+		t.Fatalf("started was called %d times", started)
+	}
+	if !result.StdoutTruncated || live["stdout"].String() != "out-0123" || !bytes.Equal(writer.data["stdout.log"], live["stdout"].Bytes()) {
+		t.Fatalf("live stdout %q, kept %q, truncated %t", live["stdout"], writer.data["stdout.log"], result.StdoutTruncated)
+	}
+	if live["stderr"].String() != "err" && result.Outcome != OutcomeOutputLimit {
+		t.Fatalf("live stderr %q, outcome %s", live["stderr"], result.Outcome)
+	}
+}
+
+type memoryWriter struct {
+	mu   sync.Mutex
+	data map[string][]byte
+}
+
+func (m *memoryWriter) WriteBytes(name, kind string, data []byte) (ledger.EvidenceRef, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.data == nil {
+		m.data = map[string][]byte{}
+	}
+	m.data[name] = append([]byte(nil), data...)
+	return ledger.EvidenceRef{Kind: kind, URI: "memory:" + name}, nil
 }
