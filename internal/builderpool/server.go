@@ -290,8 +290,13 @@ func (s *Server) refreshFacts() {
 func (s *Server) acceptBuilders() {
 	defer s.wg.Done()
 	for {
-		raw, err := s.listener.Accept()
+		// A temporary error (out of file descriptors, an aborted connection) is retried with backoff and logged at most
+		// once a minute; only the listener's close ends the loop.
+		raw, err := builderproto.AcceptRetry(s.listener, s.ctx.Done(), s.logf, "builders'")
 		if err != nil {
+			if s.ctx.Err() == nil {
+				s.logf("abcp builder pool listener ended: %v", err)
+			}
 			return
 		}
 		s.wg.Add(1)
@@ -655,8 +660,11 @@ func (s *Server) free(l *lease) {
 func (s *Server) acceptRuns() {
 	defer s.wg.Done()
 	for {
-		raw, err := s.socket.Accept()
+		raw, err := builderproto.AcceptRetry(s.socket, s.ctx.Done(), s.logf, "dispatch socket's")
 		if err != nil {
+			if s.ctx.Err() == nil {
+				s.logf("abcp builder pool dispatch socket ended: %v", err)
+			}
 			return
 		}
 		s.wg.Add(1)

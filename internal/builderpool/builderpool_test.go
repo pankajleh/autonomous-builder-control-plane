@@ -895,3 +895,36 @@ func TestAStaleFromTheLeasesOwnBuilderFreesTheSlot(t *testing.T) {
 		t.Fatalf("the run got %#v", frame.Message)
 	}
 }
+
+// flakyListener fails its first accepts with a temporary error, as a process out of file descriptors does.
+type flakyListener struct {
+	net.Listener
+	mu    sync.Mutex
+	fails int
+}
+
+func (f *flakyListener) Accept() (net.Conn, error) {
+	f.mu.Lock()
+	if f.fails > 0 {
+		f.fails--
+		f.mu.Unlock()
+		return nil, &net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept4", syscall.EMFILE)}
+	}
+	f.mu.Unlock()
+	return f.Listener.Accept()
+}
+
+// Stream B's review, finding 4: an accept error ended the listener for good, with no log.
+func TestATemporaryAcceptErrorIsRetriedAndLogged(t *testing.T) {
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := start(t, func(c *Config) { c.Listener = &flakyListener{Listener: inner, fails: 3} })
+	if b, _ := h.connect(goodHello("i-0123456789abcdef0")); b == nil {
+		t.Fatalf("no builder registers after the listener's accept failed:\n%s", h.log)
+	}
+	if strings.Count(h.log.String(), "accept retried") != 1 || !strings.Contains(h.log.String(), "too many open files") {
+		t.Fatalf("log:\n%s", h.log)
+	}
+}

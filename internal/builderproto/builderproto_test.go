@@ -10,10 +10,14 @@ import (
 	"encoding/binary"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"os"
 	"reflect"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -389,5 +393,54 @@ func TestAPeerOutsideTheAllowedNetworksIsClosedBeforeTLS(t *testing.T) {
 	}
 	if _, err := AllowedPeers([]string{"10.0.0.1/16"}); err == nil {
 		t.Fatal("a CIDR not in its canonical form was accepted")
+	}
+}
+
+type flakyListener struct {
+	net.Listener
+	fails int
+}
+
+func (f *flakyListener) Accept() (net.Conn, error) {
+	if f.fails > 0 {
+		f.fails--
+		return nil, &net.OpError{Op: "accept", Net: "tcp", Err: os.NewSyscallError("accept4", syscall.EMFILE)}
+	}
+	return f.Listener.Accept()
+}
+
+func TestTheTLSListenerKeepsAcceptingAfterATemporaryError(t *testing.T) {
+	if !TemporaryAcceptError(syscall.EMFILE) || !TemporaryAcceptError(syscall.ECONNABORTED) || TemporaryAcceptError(net.ErrClosed) {
+		t.Fatal("temporary accept errors")
+	}
+	key, pin := testKey(t)
+	config, _ := ServerTLS(key)
+	raw, _ := net.Listen("tcp", "127.0.0.1:0")
+	var logged []string
+	var mu sync.Mutex
+	listener := TLSListener(&flakyListener{Listener: raw, fails: 2}, config, everyone, 4, func(format string, args ...any) {
+		mu.Lock()
+		logged = append(logged, fmt.Sprintf(format, args...))
+		mu.Unlock()
+	})
+	defer listener.Close()
+	go func() {
+		conn, err := listener.Accept()
+		if err == nil {
+			NewConn(conn).CloseAfter(&Bye{Reason: "hello"}, time.Second)
+		}
+	}()
+	client, _ := ClientTLS([]string{pin})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := TLSDialer(raw.Addr().String(), client).Dial(ctx)
+	if err != nil {
+		t.Fatalf("the listener stopped after a temporary error: %v", err)
+	}
+	conn.Close()
+	mu.Lock()
+	defer mu.Unlock()
+	if len(logged) != 1 {
+		t.Fatalf("logged %q", logged)
 	}
 }
