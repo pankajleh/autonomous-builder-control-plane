@@ -45,8 +45,9 @@ func newCapacity(slots int, repositories []runadmission.ProductRepository, catal
 // maxEligibleKept bounds the runs whose eligibility is kept.
 const maxEligibleKept = 4096
 
-// builderEligible answers whether a run could take a builder slot by its lane, delegated actor and product task, read
-// once from its admission (they never change for a run, nor does the pool file while serve runs).
+// builderEligible answers whether a run could take a builder slot: one abcp run would dispatch (its admission read
+// once: it never changes for a run, nor does the pool file while serve runs) whose lane, delegated actor and product
+// task the pool takes.
 func builderEligible(admissions *runadmission.Controller, dispatches func(lane, account, task string) bool) func(string) bool {
 	var mu sync.Mutex
 	kept := map[string]bool{}
@@ -57,11 +58,13 @@ func builderEligible(admissions *runadmission.Controller, dispatches func(lane, 
 		if known {
 			return eligible
 		}
-		lane, account, task, err := admissions.RunDispatchFacts(runID)
-		if err != nil {
+		// By abcp run's own rules (runctl.BuilderCandidateOf): a run that could never take a builder is never counted.
+		candidate, err := admissions.RunDispatchFacts(runID)
+		if err != nil && !runctl.NotDispatchable(err) {
+			// Its files did not read this time: not counted, and asked again at the next count.
 			return false
 		}
-		eligible = dispatches(lane, account, task)
+		eligible = err == nil && dispatches(candidate.Lane, candidate.Account, candidate.Task)
 		mu.Lock()
 		if len(kept) >= maxEligibleKept {
 			kept = map[string]bool{}

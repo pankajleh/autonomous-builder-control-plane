@@ -256,3 +256,46 @@ func TestAReportThatDoesNotCheckIsNotWritten(t *testing.T) {
 		t.Fatalf("a report naming a worktree outside the run's repository was written: %v", err)
 	}
 }
+
+// From PR 3's review: a rewrite joined onto a failed bring-back went to the builder's failures and could end
+// BUILDER_BRING_BACK_UNAVAILABLE. The rewrite wins: BRANCH_REWRITTEN whenever the branch was rewritten.
+func TestARewriteWinsOverAFailedBringBack(t *testing.T) {
+	f := newBringBackFixture(t)
+	one := f.commit(t, "one.txt")
+	if _, refused := f.fetch(t, one, f.start, f.bundle(t, "refs/heads/"+f.w.branch, f.start), true); refused != "" {
+		t.Fatal(refused)
+	}
+	runGit(t, f.builder, "reset", "-q", "--hard", f.start)
+	rewritten := f.commit(t, "rewritten.txt")
+	if _, refused := f.fetch(t, rewritten, one, f.bundle(t, "refs/heads/"+f.w.branch, one), true); refused != builderproto.RefusedNonFastForward {
+		t.Fatalf("a non-fast-forward = %q", refused)
+	}
+	f.b.fail(errors.New("a later bundle that did not apply"))
+	for _, head := range []string{rewritten, builderproto.UnreadHead, ""} {
+		err := f.b.finally(head)
+		if !errors.Is(err, ErrBranchRewritten) || errors.Is(err, builderproto.ErrBringBackFailed) || builderFailure(err) {
+			t.Fatalf("finally(%q) after a rewrite and a failure = %v", head, err)
+		}
+	}
+}
+
+// From PR 3's review: a builder whose branch could not be read at exit names no commit, which never came back.
+func TestAnExitHeadThatCouldNotBeReadStopsTheRun(t *testing.T) {
+	f := newBringBackFixture(t)
+	if err := f.b.finally(builderproto.UnreadHead); !errors.Is(err, builderproto.ErrBringBackFailed) {
+		t.Fatalf("an unread exit head = %v", err)
+	}
+}
+
+// A Claude Code session log lives in a project folder named after the working path, starting with "-".
+func TestTheMirrorTakesAClaudeSessionLog(t *testing.T) {
+	f := newBringBackFixture(t)
+	name := "-home-devagent-builds-admission-remote-repo/0f8e2c1a-6b7d-4e3f-9a1b-2c3d4e5f6a7b.jsonl"
+	line := []byte(`{"type":"user"}` + "\n")
+	if err := f.b.Append(builderproto.Append{Kind: builderproto.AppendSessions, Name: name, Size: int64(len(line)), PrefixSHA256: digestHex(nil)}, line); err != nil {
+		t.Fatalf("a Claude session log: %v", err)
+	}
+	if data, _ := os.ReadFile(filepath.Join(f.b.sessions, filepath.FromSlash(name))); string(data) != string(line) {
+		t.Fatalf("the mirrored Claude session log = %q", data)
+	}
+}

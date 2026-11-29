@@ -258,13 +258,16 @@ func (b *remoteBringBack) Append(message builderproto.Append, body []byte) error
 		limit = builderproto.MaxProgressBytes
 	}
 	switch {
+	case len(body) == 0:
+		// The builder's notice of a shorter file or a byte changed before the end: the mirror keeps what it had.
+		return b.refuseLocked(key, message, "the builder's notice that the file is no longer appended to")
 	case message.Size < message.Offset:
 		return b.refuseLocked(key, message, "a shorter file")
 	case message.Offset != state.size:
 		return b.refuseLocked(key, message, "an append that is not at the file's size")
 	case message.PrefixSHA256 != hex.EncodeToString(state.digest.Sum(nil)):
 		return b.refuseLocked(key, message, "a byte changed before the file's end")
-	case message.Offset+int64(len(body)) > min(message.Size, limit) || len(body) == 0:
+	case message.Offset+int64(len(body)) > min(message.Size, limit):
 		return b.refuseLocked(key, message, "past the file's size or the mirror's limit")
 	}
 	if message.Kind == builderproto.AppendProgress && message.Offset == 0 {
@@ -360,9 +363,10 @@ func appendAt(path string, offset int64, data []byte) error {
 	return errors.Join(writeErr, file.Close())
 }
 
-// finally answers how a remote command's bring-back ended: a bring-back that failed, or a last commit that never
-// came, is ErrBringBackFailed; a branch that could not be brought back fast-forward at any time is BRANCH_REWRITTEN, as
-// for a local walled run.
+// finally answers how a remote command's bring-back ended: a branch that could not be brought back fast-forward at any
+// time is BRANCH_REWRITTEN, as for a local walled run, whatever else failed; otherwise a bring-back that failed, or a
+// last commit that never came (the builder's exit head, read afresh, is not the product repository's), is
+// ErrBringBackFailed.
 func (b *remoteBringBack) finally(head string) error {
 	b.w.mu.Lock()
 	rewritten, fetched := b.w.rewrites > 0, b.w.fetched
@@ -370,17 +374,15 @@ func (b *remoteBringBack) finally(head string) error {
 	b.mu.Lock()
 	failed := b.failed
 	b.mu.Unlock()
-	var err error
 	switch {
+	case rewritten:
+		return ErrBranchRewritten
 	case failed != nil:
-		err = fmt.Errorf("%w: %v", builderproto.ErrBringBackFailed, failed)
-	case head != "" && head != fetched && !rewritten:
-		err = fmt.Errorf("%w: the branch's last commit %s on the builder did not come back (the product repository has %s)", builderproto.ErrBringBackFailed, head, fetched)
+		return fmt.Errorf("%w: %v", builderproto.ErrBringBackFailed, failed)
+	case head != "" && head != fetched:
+		return fmt.Errorf("%w: the branch's last commit %s on the builder did not come back (the product repository has %s)", builderproto.ErrBringBackFailed, head, fetched)
 	}
-	if rewritten {
-		err = errors.Join(err, ErrBranchRewritten)
-	}
-	return err
+	return nil
 }
 
 // counts answers the fetches applied and the appends and reports refused, for the process metadata.

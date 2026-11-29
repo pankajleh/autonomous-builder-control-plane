@@ -171,8 +171,10 @@ type fakeServe struct {
 	window *builderproto.Window
 	frames chan builderproto.Frame
 	silent atomic.Bool
-	// draining is the last heartbeat's.
-	draining atomic.Bool
+	// draining is the last heartbeat's. holdAfterBundle stops answering fetches once a bundle's fetch was answered.
+	draining        atomic.Bool
+	holdAfterBundle atomic.Bool
+	holding         atomic.Bool
 
 	mu      sync.Mutex
 	brought []builderproto.Frame
@@ -283,7 +285,12 @@ func (f *fakeServe) read() {
 			f.mu.Unlock()
 			switch message := message.(type) {
 			case *builderproto.Fetch:
-				_ = f.conn.Send(&builderproto.Fetched{Ref: message.Ref, Seq: message.Seq, Head: message.Head}, nil)
+				if !f.holding.Load() {
+					_ = f.conn.Send(&builderproto.Fetched{Ref: message.Ref, Seq: message.Seq, Head: message.Head}, nil)
+					if message.Bundle && f.holdAfterBundle.Load() {
+						f.holding.Store(true)
+					}
+				}
 			case *builderproto.Data:
 				_ = f.conn.Send(&builderproto.Credit{Ref: message.Ref, Stream: message.Stream, Bytes: int64(len(frame.Body))}, nil)
 			case *builderproto.Append:
@@ -1217,5 +1224,155 @@ func TestABuilderLogsItsEventsAndDrainsOnANoticeOfTermination(t *testing.T) {
 	bad.WallFile = filepath.Join(t.TempDir(), "missing.json")
 	if code := Run(context.Background(), bad); code != ExitRefusedAtStart || !strings.Contains(log.String(), `abcp builder exit code=1 reason="refused at start"`) {
 		t.Fatalf("exit %d:\n%s", code, log)
+	}
+}
+
+// fetchesOf answers the fetches the fake serve got, in order, and checks their sequence numbers have no gap: abcp
+// run's client takes them only in order.
+func fetchesOf(t *testing.T, f *fakeServe) []*builderproto.Fetch {
+	t.Helper()
+	var fetches []*builderproto.Fetch
+	for _, frame := range f.broughtBack() {
+		if fetch, ok := frame.Message.(*builderproto.Fetch); ok {
+			if fetch.Seq != uint64(len(fetches)+1) {
+				t.Fatalf("fetch %d came after %d fetches", fetch.Seq, len(fetches))
+			}
+			fetches = append(fetches, fetch)
+		}
+	}
+	return fetches
+}
+
+func bringBackConfig(w *world) Config {
+	config := w.config(&syncBuffer{})
+	config.Workspace = stubWorkspace{}
+	config.Timing.FetchEvery, config.Timing.ReportEvery, config.Timing.FinalWait = 100*time.Millisecond, 100*time.Millisecond, 500*time.Millisecond
+	return config
+}
+
+// From PR 3's review: a bundle that could not be made had taken its sequence number, so the next fetch skipped one,
+// abcp run's client refused it as out of order, and the run failed BUILDER_LOST. The fetch now takes its number only
+// once its bundle is made.
+func TestABundleThatCouldNotBeMadeIsTriedAgainUnderTheSameNumber(t *testing.T) {
+	failed := atomic.Int32{}
+	real := createBundle
+	createBundle = func(ctx context.Context, m *mirror, path, ref, base string) error {
+		if failed.Add(1) == 1 {
+			return errors.New("the disk was full for a moment")
+		}
+		return real(ctx, m, path, ref, base)
+	}
+	defer func() { createBundle = real }()
+	w := newWorld(t, "", committingRalphex)
+	s := serveBuilder(t, bringBackConfig(w), nil)
+	f := s.next(t)
+	j := newJob(t, w, "run-commits")
+	f.send(j)
+	expect[*builderproto.Prepared](f)
+	start := w.start(j.spec, "--branch", j.spec.Repository.RunBranch)
+	start.Env = append(start.Env, "SESSIONS="+filepath.Join(w.state, "runs", runKey(j.spec.RunID), "folders", builderproto.RoleSessions))
+	_ = f.conn.Send(start, nil)
+	_, exit := f.output()
+	head := git(t, filepath.Join(j.spec.RunFolder, "repo"), "rev-parse", "refs/heads/"+j.spec.Repository.RunBranch)
+	if exit.Outcome != "succeeded" || exit.Head != head || failed.Load() < 2 {
+		t.Fatalf("exit = %#v, %d bundles tried", exit, failed.Load())
+	}
+	bundles := 0
+	for _, fetch := range fetchesOf(t, f) {
+		if fetch.Bundle {
+			bundles++
+		}
+	}
+	if bundles == 0 {
+		t.Fatal("no bundle came after the one that failed")
+	}
+}
+
+// rewritingRalphex appends to its progress file, then rewrites a byte of what was already sent and goes on.
+const rewritingRalphex = `#!/bin/sh
+root=$(git rev-parse --show-toplevel) || exit 24
+mkdir -p "$root/.ralphex/progress"
+printf '# progress\nstarted\n' > "$root/.ralphex/progress/progress-plan.txt"
+sleep 1
+printf '# PROGRESS\nstarted\nmore\n' > "$root/.ralphex/progress/progress-plan.txt"
+sleep 1
+`
+
+// From PR 3's review: the notice of a byte changed before a progress file's end carried a body it had taken no credit
+// for, so abcp run's credit for it broke the builder's window and the dispatch was removed mid-build. A refused append
+// never ends the dispatch: the notice has no body.
+func TestAProgressFileChangedBeforeItsEndIsNoticedWithoutEndingTheDispatch(t *testing.T) {
+	w := newWorld(t, "", rewritingRalphex)
+	s := serveBuilder(t, bringBackConfig(w), nil)
+	f := s.next(t)
+	j := newJob(t, w, "run-rewrites")
+	f.send(j)
+	expect[*builderproto.Prepared](f)
+	_ = f.conn.Send(w.start(j.spec), nil)
+	if _, exit := f.output(); exit.Outcome != "succeeded" {
+		t.Fatalf("exit = %#v", exit)
+	}
+	var notices, bodies int
+	for _, frame := range f.broughtBack() {
+		if message, ok := frame.Message.(*builderproto.Append); ok {
+			if len(frame.Body) == 0 {
+				notices++
+				if message.Offset != int64(len("# progress\nstarted\n")) || message.PrefixSHA256 == digest([]byte("# progress\nstarted\n")) {
+					t.Fatalf("the notice = %#v", message)
+				}
+			} else {
+				bodies++
+			}
+		}
+	}
+	if notices != 1 || bodies != 1 {
+		t.Fatalf("%d notices and %d appends with bytes", notices, bodies)
+	}
+	// The dispatch is still the builder's: it is released as any other.
+	_ = f.conn.Send(&builderproto.Release{Ref: j.spec.Ref}, nil)
+	if released := expect[*builderproto.Released](f); !released.Removed {
+		t.Fatalf("released = %#v", released)
+	}
+}
+
+// committingThenDirtyRalphex commits, makes its worktree dirty (a report alone is sent), then commits again and exits
+// at once.
+const committingThenDirtyRalphex = `#!/bin/sh
+branch=
+while [ "$#" -gt 0 ]; do case "$1" in --branch) branch=$2; shift 2 ;; *) shift ;; esac; done
+root=$(git rev-parse --show-toplevel) || exit 24
+git worktree add -q -b "$branch" "$root/.ralphex/worktrees/$branch" HEAD || exit 26
+cd "$root/.ralphex/worktrees/$branch" || exit 27
+echo one > one.txt && git add one.txt && git -c user.name=E -c user.email=e@example.test commit -qm one || exit 28
+sleep 1
+echo dirty > dirty.txt
+sleep 1
+git add dirty.txt && git -c user.name=E -c user.email=e@example.test commit -qm two || exit 29
+`
+
+// From PR 3's review: an exit named the head of the last look, so a final pass that ended early (its fetch never
+// answered) named the head df-live-1 had applied, and the build's last commit was lost silently. The head is read
+// afresh at exit, whatever the last fetch did.
+func TestAnExitNamesTheBranchAsItIsAtExit(t *testing.T) {
+	w := newWorld(t, "", committingThenDirtyRalphex)
+	s := serveBuilder(t, bringBackConfig(w), nil)
+	f := s.next(t)
+	f.holdAfterBundle.Store(true)
+	j := newJob(t, w, "run-late")
+	f.send(j)
+	expect[*builderproto.Prepared](f)
+	_ = f.conn.Send(w.start(j.spec, "--branch", j.spec.Repository.RunBranch), nil)
+	_, exit := f.output()
+	repository := filepath.Join(j.spec.RunFolder, "repo")
+	head := git(t, repository, "rev-parse", "refs/heads/"+j.spec.Repository.RunBranch)
+	first := git(t, repository, "rev-parse", "refs/heads/"+j.spec.Repository.RunBranch+"~1")
+	applied := ""
+	for _, fetch := range fetchesOf(t, f) {
+		if fetch.Bundle && applied == "" {
+			applied = fetch.Head
+		}
+	}
+	if applied != first || exit.Head != head {
+		t.Fatalf("applied %s (the first commit %s); the exit names %s, the branch is at %s", applied, first, exit.Head, head)
 	}
 }

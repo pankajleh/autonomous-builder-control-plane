@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/ledger"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/supervisor"
 )
 
 const testCredential = "pool-credential-0123456789-abcdefghijklmnop"
@@ -1467,5 +1469,112 @@ func TestThePoolsCapacityNumbersKnowWhetherDispatchIsLimited(t *testing.T) {
 			h.server.Dispatches("codex-api", "operator-p1", "11111111-2222-4333-8444-555555555555") == limited {
 			t.Fatalf("limited %t: who a builder could take", limited)
 		}
+	}
+}
+
+// memorySink keeps a command's output for the client's tests.
+type memorySink struct{}
+
+func (memorySink) WriteBytes(name, kind string, data []byte) (ledger.EvidenceRef, error) {
+	return ledger.EvidenceRef{URI: "memory:" + name, Kind: kind}, nil
+}
+
+// waitingBringBack is a run whose fetches wait for the setup lease another run holds: until their context ends.
+type waitingBringBack struct{ started chan struct{} }
+
+func (b *waitingBringBack) Fetch(ctx context.Context, fetch builderproto.Fetch, _ string, _ func() bool) (string, string, *builderproto.MoveRef) {
+	close(b.started)
+	<-ctx.Done()
+	return fetch.Previous, builderproto.RefusedUnavailable, nil
+}
+
+func (b *waitingBringBack) Append(builderproto.Append, []byte) error { return errors.New("refused") }
+
+// runOnFakeBuilder reserves, prepares and starts a command on a fake builder, and answers the lease, the builder and
+// the command's result when Run returns.
+func runOnFakeBuilder(t *testing.T, h *harness, b *fakeBuilder, bringBack builderproto.BringBack, ctx context.Context) (builderproto.Lease, chan error) {
+	t.Helper()
+	client, _ := NewClient(h.socket(), strings.Repeat("1", 64))
+	client.CancelGrace = 200 * time.Millisecond
+	lease, err := client.Reserve(context.Background(), builderproto.Reserve{RunID: "run-1", Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("2", 64)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.SetBringBack(bringBack)
+	prepared := make(chan error, 1)
+	go func() {
+		_, err := lease.Prepare(context.Background(), builderproto.Dispatch{RunID: "run-1"}, nil)
+		prepared <- err
+	}()
+	dispatch := b.next(t).Message.(*builderproto.Dispatch)
+	_ = b.conn.Send(&builderproto.Prepared{Ref: dispatch.Ref, ArgvPrefix: []string{"--"}, Isolation: map[string]any{}}, nil)
+	if err := <-prepared; err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := lease.Run(ctx, supervisor.Command{Argv: []string{"/r"}, Cwd: "/b/run-1/repo", Timeout: time.Minute,
+			Stdout: supervisor.EvidenceSink{Writer: memorySink{}, Name: "stdout"}, Stderr: supervisor.EvidenceSink{Writer: memorySink{}, Name: "stderr"}})
+		done <- err
+	}()
+	return lease, done
+}
+
+func emptyExit(ref builderproto.Ref, command string) *builderproto.Exit {
+	empty := builderproto.StreamSummary{SHA256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
+	now := builderproto.FormatTime(time.Now())
+	return &builderproto.Exit{Ref: ref, CommandID: command, Outcome: "canceled", ExitCode: -1, StartedAt: now, EndedAt: now, Stdout: empty, Stderr: empty}
+}
+
+// From PR 3's review: at exit the run waited for the fetch being applied, which waits for the setup lease, with no way
+// to stop: a cancel could wait minutes behind another run's setup. A run being stopped waits CancelGrace at most.
+func TestACancelledRunDoesNotWaitForeverForAFetchBeingApplied(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = time.Minute })
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	waiting := &waitingBringBack{started: make(chan struct{})}
+	_, done := runOnFakeBuilder(t, h, b, waiting, ctx)
+	start := b.next(t).Message.(*builderproto.Start)
+	head := strings.Repeat("a", 40)
+	_ = b.conn.Send(&builderproto.Fetch{Ref: start.Ref, Seq: 1, Head: head, Previous: head}, nil)
+	<-waiting.started
+	cancel()
+	b.next(t) // the cancel
+	_ = b.conn.Send(emptyExit(start.Ref, start.CommandID), nil)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a cancelled run waited for its fetch's setup lease")
+	}
+}
+
+// From PR 3's review: the builder's notice that a mirrored file is no longer appended to has no body; the run refuses
+// it, owes no credit for it, and keeps its lease.
+func TestANoticeWithNoBodyIsRefusedAndTheLeaseKept(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = time.Minute })
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lease, done := runOnFakeBuilder(t, h, b, &waitingBringBack{started: make(chan struct{})}, ctx)
+	start := b.next(t).Message.(*builderproto.Start)
+	for _, notice := range []*builderproto.Append{
+		{Ref: start.Ref, Kind: builderproto.AppendProgress, Name: "progress-plan.txt", Offset: 20, Size: 31, PrefixSHA256: strings.Repeat("c", 64)},
+		{Ref: start.Ref, Kind: builderproto.AppendProgress, Name: "progress-other.txt", Offset: 20, Size: 4},
+	} {
+		_ = b.conn.Send(notice, nil)
+	}
+	_ = b.conn.Send(emptyExit(start.Ref, start.CommandID), nil)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("a run told of a mirror's notices = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no exit")
+	}
+	b.quiet(t)
+	if refused := lease.(interface{ Refused() int }).Refused(); refused != 2 {
+		t.Fatalf("refused %d", refused)
 	}
 }

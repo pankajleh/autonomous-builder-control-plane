@@ -302,7 +302,9 @@ func (l *clientLease) takeBringBack(message builderproto.DispatchMessage, body [
 		pending.file = nil
 		l.queue(pending)
 	case *builderproto.Append:
-		if len(body) > builderproto.ChunkBytes || len(body) == 0 && message.Size >= message.Offset {
+		// An append with no body is the builder's notice that the file is no longer one to append to (shorter, or a byte
+		// changed before its end): refused, and no credit is owed for it.
+		if len(body) > builderproto.ChunkBytes {
 			return fmt.Errorf("%w: an append of %d bytes", builderproto.ErrFrame, len(body))
 		}
 		l.mu.Lock()
@@ -358,6 +360,28 @@ func (l *clientLease) apply() {
 			_ = l.conn.Send(move, nil)
 		}
 		l.applying.Done()
+	}
+}
+
+// waitApplied waits for the fetches being applied, or, once ctx has ended, CancelGrace at most before it ends them.
+func (l *clientLease) waitApplied(ctx context.Context) {
+	applied := make(chan struct{})
+	go func() {
+		l.applying.Wait()
+		close(applied)
+	}()
+	select {
+	case <-applied:
+		return
+	case <-ctx.Done():
+	}
+	timer := time.NewTimer(l.client.CancelGrace)
+	defer timer.Stop()
+	select {
+	case <-applied:
+	case <-timer.C:
+		l.stopApplies()
+		<-applied
 	}
 }
 
@@ -524,8 +548,9 @@ func (l *clientLease) Run(ctx context.Context, command supervisor.Command) (supe
 					return result, fmt.Errorf("%w: exit for another command", builderproto.ErrFrame)
 				}
 				// The builder answers exit once its last fetch-back is answered; whatever is still being applied is waited
-				// for, so the run goes on with all of it.
-				l.applying.Wait()
+				// for, so the run goes on with all of it. A run being stopped waits at most CancelGrace more: then what is
+				// left is given up (refused stale), so a cancel never waits behind another run's setup lease.
+				l.waitApplied(ctx)
 				l.mu.Lock()
 				l.head = message.Head
 				l.mu.Unlock()

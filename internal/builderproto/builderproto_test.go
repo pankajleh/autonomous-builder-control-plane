@@ -481,3 +481,26 @@ func TestTheTLSListenerKeepsAcceptingAfterATemporaryError(t *testing.T) {
 		t.Fatalf("logged %q", logged)
 	}
 }
+
+// From PR 3's review: Claude Code's project folders start with "-" (the working path, "/" and "." made "-"), so every
+// Claude session log was refused and never reached the meter's folder.
+func TestAnAppendsNameTakesClaudesProjectFoldersAndRefusesAnyOther(t *testing.T) {
+	claude := "-home-devagent-local-integration-repo-c-abcp-runtime-builds-admission-0f8e2c1a-repo/0f8e2c1a-6b7d-4e3f-9a1b-2c3d4e5f6a7b.jsonl"
+	for _, name := range []string{claude, "2026/11/29/rollout-2026-11-29T10-00-00-0f8e2c1a.jsonl", "_x/y.jsonl"} {
+		if !ValidAppendName(AppendSessions, name) {
+			t.Errorf("%q was refused", name)
+		}
+	}
+	if !ValidAppendName(AppendProgress, "progress-plan.txt") || !ValidAppendName(AppendProgress, "-progress.txt") {
+		t.Error("a progress file's plain name was refused")
+	}
+	for _, name := range []string{".", "..", "../x.jsonl", "a/../b.jsonl", "a/./b.jsonl", "a//b.jsonl", "/a.jsonl", "a/", "", ".hidden/x.jsonl",
+		"a/b/c/d/e.jsonl", "a\x00b.jsonl", "a b.jsonl"} {
+		if ValidAppendName(AppendSessions, name) {
+			t.Errorf("%q was taken", name)
+		}
+	}
+	if ValidAppendName(AppendProgress, "a/b.txt") || ValidAppendName("other", "a.txt") {
+		t.Error("a progress file in a folder, or another kind, was taken")
+	}
+}

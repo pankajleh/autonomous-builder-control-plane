@@ -373,6 +373,10 @@ type StreamSummary struct {
 	Truncated bool   `json:"truncated"`
 }
 
+// UnreadHead is the head an exit names when the run's branch could not be read at exit: no commit, so abcp run never
+// takes it for what came back, and stops the run as its bring-back failing.
+const UnreadHead = "0000000000000000000000000000000000000000"
+
 type Exit struct {
 	Base
 	Ref
@@ -533,7 +537,10 @@ const (
 	MaxSessionDepth     = 4
 )
 
-var appendPart = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$`)
+// appendPart is one plain name of an append's file. It may start with "-": Claude Code names its project folders after
+// the working path with each "/" and "." made "-" (-home-devagent-builds-<run>-repo/<session>.jsonl). It never starts
+// with ".", so it is never "." or "..", and it holds no "/" and no NUL.
+var appendPart = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9._-]{0,254}$`)
 
 // ValidAppendName reports whether name can be an append's file: a progress file's plain name, or a session log's
 // path of at most MaxSessionDepth plain names under the session folder.

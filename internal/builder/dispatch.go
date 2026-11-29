@@ -451,13 +451,14 @@ func (d *dispatch) run(start *builderproto.Start) {
 	if d.ctx.Err() == nil {
 		d.mirror.pass(d.ctx, true)
 	}
+	head := d.mirror.exitHead(d.ctx)
 	d.removePlanCopy()
 	if err != nil && ctx.Err() != nil {
 		// Cancelled before it could start: the command ends cancelled, as a local one cancelled then would.
 		now := builderproto.FormatTime(time.Now())
 		empty := builderproto.StreamSummary{Bytes: 0, SHA256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
 		_ = d.s.conn.Send(&builderproto.Exit{Ref: d.ref, CommandID: start.CommandID, Outcome: string(supervisor.OutcomeCanceled), ExitCode: -1,
-			StartedAt: now, EndedAt: now, Stdout: empty, Stderr: empty, Head: d.mirror.Head()}, nil)
+			StartedAt: now, EndedAt: now, Stdout: empty, Stderr: empty, Head: head}, nil)
 		return
 	}
 	if err != nil {
@@ -470,7 +471,7 @@ func (d *dispatch) run(start *builderproto.Start) {
 	}
 	_ = d.s.conn.Send(&builderproto.Exit{Ref: d.ref, CommandID: start.CommandID, Outcome: string(result.Outcome), ExitCode: result.ExitCode,
 		Signal: result.TerminatingSignal, StartedAt: builderproto.FormatTime(result.StartedAt), EndedAt: builderproto.FormatTime(result.EndedAt),
-		Stdout: summary("stdout", result.StdoutTruncated), Stderr: summary("stderr", result.StderrTruncated), Head: d.mirror.Head()}, nil)
+		Stdout: summary("stdout", result.StdoutTruncated), Stderr: summary("stderr", result.StderrTruncated), Head: head}, nil)
 }
 
 // remove kills what is left, removes the run's folder, its staging and its secrets, and, when answer, says released.

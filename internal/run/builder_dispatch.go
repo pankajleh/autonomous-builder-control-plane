@@ -77,12 +77,17 @@ type errNotDispatchable struct{ why string }
 
 func (e *errNotDispatchable) Error() string { return "not dispatchable: " + e.why }
 
-// dispatchable answers whether the run may go to a builder (§4.1): a fresh walled worktree run, not V3, not an exact
-// edit, on an API-key engine lane that names its own home, with no open-model provider and no sign-in in the lane's
-// home but a Codex auth.json in API-key form, which the builder makes from the lane's key alone. Serve checks the lane
-// is pooled. Every other run (the server's sign-ins, account lanes, open models, exact edits) takes a local slot only.
-func (r *Runner) dispatchable() (*builderproto.SignInSpec, error) {
-	not := func(why string) (*builderproto.SignInSpec, error) { return nil, &errNotDispatchable{why: why} }
+// NotDispatchable reports whether err says a run may not go to a builder (BuilderCandidateOf's answer), rather than
+// that its files could not be read.
+func NotDispatchable(err error) bool {
+	var not *errNotDispatchable
+	return errors.As(err, &not)
+}
+
+// dispatchable answers whether the run may go to a builder (§4.1): a fresh walled run on a runner with a builder
+// dispatch, and a BuilderCandidateOf its manifest. Every other run takes a local slot only.
+func (r *Runner) dispatchable() (BuilderCandidate, error) {
+	not := func(why string) (BuilderCandidate, error) { return BuilderCandidate{}, &errNotDispatchable{why: why} }
 	switch {
 	case r.builders == nil:
 		return not("no builder dispatch")
@@ -90,18 +95,42 @@ func (r *Runner) dispatchable() (*builderproto.SignInSpec, error) {
 		return not("a resumed run")
 	case r.wall == nil && r.wallFile == "":
 		return not("an unwalled run")
-	case !r.governed.Worktree().Enabled:
+	}
+	plan, err := readPlanHeader(r.governed.Plan().Path)
+	if err != nil {
+		return not("its plan does not read")
+	}
+	return BuilderCandidateOf(r.governed.Manifest(), r.parsedCapsule.PolicyVersion, plan)
+}
+
+// BuilderCandidate is a run a builder could take: its engine lane, the sign-in the builder makes for it from the lane's
+// key (nil when it needs none), and whom and what it is for (its delegated actor and product task), which serve
+// compares with the pool file's lists.
+type BuilderCandidate struct {
+	Lane, Account, Task string
+	SignIn              *builderproto.SignInSpec
+}
+
+// BuilderCandidateOf answers whether a fresh walled run of manifest, whose context capsule's policy is capsulePolicy
+// and whose governed plan is plan, could go to a builder (§4.1), and as what: a worktree run with its own folder, not
+// V3, not an exact edit, on an API-key engine lane that names its own home, with no open-model provider and no sign-in
+// in the lane's home but a Codex auth.json in API-key form, which the builder makes from the lane's key alone. Its task
+// is the plan's product task, none when the manifest's isolation names another. abcp run's dispatch, the task it
+// reserves with, and serve's capacity read (waiting_for_builder) all decide by it, so a run counted as one a builder
+// could take is one that would take it.
+func BuilderCandidateOf(manifest authority.Manifest, capsulePolicy string, plan []byte) (BuilderCandidate, error) {
+	not := func(why string) (BuilderCandidate, error) { return BuilderCandidate{}, &errNotDispatchable{why: why} }
+	switch {
+	case !manifest.Worktree.Enabled:
 		return not("not a worktree run")
-	case r.parsedCapsule.PolicyVersion == contextcapsule.PolicyVersionV3:
+	case capsulePolicy == contextcapsule.PolicyVersionV3:
 		return not("a V3 run")
-	}
-	if _, ok := r.governed.ExactEdit(); ok {
+	case manifest.ExactEdit != nil:
 		return not("an exact edit")
-	}
-	if _, ok := r.governed.Isolation(); !ok {
+	case manifest.Isolation == nil:
 		return not("no run folder")
 	}
-	policy := r.governed.Executor()
+	policy := manifest.Executor
 	if policy.Provider != nil {
 		return not("an open-model engine")
 	}
@@ -115,13 +144,23 @@ func (r *Runner) dispatchable() (*builderproto.SignInSpec, error) {
 	if _, oauth := lane.Settings["CLAUDE_CODE_OAUTH_TOKEN"]; oauth {
 		return not("an account lane")
 	}
+	candidate := BuilderCandidate{Lane: policy.Lane}
+	candidate.Account, candidate.Task = builderproto.ParseAdmissionPlan(plan)
+	if manifest.Isolation.ProductTaskID != "" && manifest.Isolation.ProductTaskID != candidate.Task {
+		// The manifest names the app's task when it has read paths: one that is not the plan's names no task.
+		candidate.Task = ""
+	}
 	switch strings.ToLower(strings.TrimSpace(policy.Executor)) {
 	case "codex":
 		home, key := lane.Settings["CODEX_HOME"], lane.Settings["OPENAI_API_KEY"]
 		if !filepath.IsAbs(home) || key == "" {
 			return not("its lane names no Codex home and key of its own")
 		}
-		return codexAPIKeySignIn(filepath.Join(home, codexSignInFile), key)
+		candidate.SignIn, err = codexAPIKeySignIn(filepath.Join(home, codexSignInFile), key)
+		if err != nil {
+			return BuilderCandidate{}, err
+		}
+		return candidate, nil
 	case "claude":
 		home := lane.Settings["CLAUDE_CONFIG_DIR"]
 		if !filepath.IsAbs(home) || lane.Settings["ANTHROPIC_API_KEY"] == "" {
@@ -130,10 +169,21 @@ func (r *Runner) dispatchable() (*builderproto.SignInSpec, error) {
 		if _, err := os.Lstat(filepath.Join(home, claudeSignInFile)); !errors.Is(err, os.ErrNotExist) {
 			return not("its lane's home holds a sign-in")
 		}
-		return nil, nil
+		return candidate, nil
 	default:
 		return not("an engine without lanes")
 	}
+}
+
+// readPlanHeader reads a governed plan, at most maxAccountPlanBytes of it: its header names whom and what the run is
+// for.
+func readPlanHeader(plan string) ([]byte, error) {
+	file, err := os.Open(plan)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return io.ReadAll(io.LimitReader(file, maxAccountPlanBytes))
 }
 
 // codexAPIKeySignIn answers the sign-in a builder makes for a Codex lane whose home holds auth.json: only one in API-key
@@ -180,14 +230,9 @@ func codexAPIKeySignIn(path, key string) (*builderproto.SignInSpec, error) {
 // acquireSlotOrBuilder looks for a free local slot first, then a builder slot, every 250 ms (§6.1): at low load a run
 // stays local, and costs no machine time. A no_builder that holds for the run's whole life (the pool off, its lane not
 // pooled, its account not one dispatch_accounts names) makes it wait for a local slot only, asking serve no more.
-func (r *Runner) acquireSlotOrBuilder(ctx context.Context, parallel int) (*executionSlots, builderproto.Lease, error) {
-	account, task := runAdmission(r.governed.Plan().Path)
-	if isolation, ok := r.governed.Isolation(); ok && isolation.ProductTaskID != "" && isolation.ProductTaskID != task {
-		// The manifest names the app's task when it has read paths: one that is not the plan's names no task.
-		task = ""
-	}
-	reserve := builderproto.Reserve{RunID: r.governed.RunID(), Lane: r.governed.Executor().Lane,
-		RepositoryIdentityDigest: runtimecatalog.RepositoryIdentityDigest(r.governed.Repository().Identity), Account: account, ProductTaskID: task}
+func (r *Runner) acquireSlotOrBuilder(ctx context.Context, parallel int, candidate BuilderCandidate) (*executionSlots, builderproto.Lease, error) {
+	reserve := builderproto.Reserve{RunID: r.governed.RunID(), Lane: candidate.Lane,
+		RepositoryIdentityDigest: runtimecatalog.RepositoryIdentityDigest(r.governed.Repository().Identity), Account: candidate.Account, ProductTaskID: candidate.Task}
 	for {
 		slots, err := tryExecutionSlots(ctx, r.governed.Repository().Path, parallel)
 		if err != nil || slots != nil {
@@ -217,24 +262,12 @@ func (r *Runner) acquireSlotOrBuilder(ctx context.Context, parallel int) (*execu
 const maxAccountPlanBytes = 4 << 20
 
 // runAdmission answers whom and what the run is for, from its governed plan's header (builderproto.ParseAdmissionPlan).
-// The plan is the run's pinned authority (its SHA-256 is the manifest's).
 func runAdmission(plan string) (account, task string) {
-	file, err := os.Open(plan)
-	if err != nil {
-		return "", ""
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, maxAccountPlanBytes))
+	data, err := readPlanHeader(plan)
 	if err != nil {
 		return "", ""
 	}
 	return builderproto.ParseAdmissionPlan(data)
-}
-
-// runAccount answers the run's delegated actor (runAdmission).
-func runAccount(plan string) string {
-	account, _ := runAdmission(plan)
-	return account
 }
 
 // dispatchSpec describes the run's prepared folder for its builder (§4.2), reading every file it sends with the same

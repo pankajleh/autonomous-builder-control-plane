@@ -555,13 +555,15 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 		}
 		dispatch := firstLease && r.builders != nil && openModel == nil && openModelUnavailable == nil
 		firstLease = false
+		var candidate BuilderCandidate
 		if dispatch {
-			signIn, notDispatchable := r.dispatchable()
-			dispatch, builderSignIn = notDispatchable == nil, signIn
+			var notDispatchable error
+			candidate, notDispatchable = r.dispatchable()
+			dispatch, builderSignIn = notDispatchable == nil, candidate.SignIn
 		}
 		var acquired *executionSlots
 		if dispatch {
-			acquired, builderLease, err = r.acquireSlotOrBuilder(ctx, parallel)
+			acquired, builderLease, err = r.acquireSlotOrBuilder(ctx, parallel, candidate)
 		} else {
 			acquired, err = acquireExecutionSlots(ctx, r.governed.Repository().Path, parallel, !r.governed.Worktree().Enabled)
 		}

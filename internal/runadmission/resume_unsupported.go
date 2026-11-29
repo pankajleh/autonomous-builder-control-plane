@@ -5,6 +5,7 @@ package runadmission
 import (
 	"context"
 
+	runctl "github.com/pankajleh/autonomous-builder-control-plane/internal/run"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/serviceapi"
 )
 
@@ -15,6 +16,6 @@ func (c *Controller) ResumeRun(context.Context, string) error {
 }
 
 // RunDispatchFacts is unsupported off Linux.
-func (c *Controller) RunDispatchFacts(string) (string, string, string, error) {
-	return "", "", "", serviceapi.ErrAdmissionUnavailable
+func (c *Controller) RunDispatchFacts(string) (runctl.BuilderCandidate, error) {
+	return runctl.BuilderCandidate{}, serviceapi.ErrAdmissionUnavailable
 }

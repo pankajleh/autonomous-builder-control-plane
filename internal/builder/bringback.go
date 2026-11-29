@@ -49,7 +49,6 @@ type mirror struct {
 	mu       sync.Mutex
 	applied  string
 	lastSent string
-	head     string
 	seq      uint64
 	waiting  uint64
 	answered chan struct{}
@@ -131,11 +130,28 @@ func (m *mirror) pass(ctx context.Context, final bool) {
 	m.appends(ctx, builderproto.AppendSessions, m.sessions, nil, builderproto.MaxSessionDepth)
 }
 
-// Head answers the run's branch at the last look, "" when the build never made it.
-func (m *mirror) Head() string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.head
+// exitHead answers the run's branch as it is now, read afresh at exit whatever the last fetch did: "" when the build
+// never made it, builderproto.UnreadHead when it cannot be read. abcp run checks it is what came back, so a run is never accepted
+// without its last commit.
+func (m *mirror) exitHead(ctx context.Context) string {
+	repository := filepath.Join(m.folder, "repo", ".git")
+	if err := runctl.RealFolder(repository); err != nil {
+		return builderproto.UnreadHead
+	}
+	ref := "refs/heads/" + m.d.spec.Repository.RunBranch
+	listed, err := m.git(ctx, m.shadow, "ls-remote", "--heads", "--", repository, ref)
+	if err != nil {
+		return builderproto.UnreadHead
+	}
+	for _, line := range strings.Split(listed, "\n") {
+		if sha, name, ok := strings.Cut(strings.TrimSpace(line), "\t"); ok && name == ref {
+			if !commitSHA.MatchString(sha) {
+				return builderproto.UnreadHead
+			}
+			return sha
+		}
+	}
+	return ""
 }
 
 func (m *mirror) fetchBack(ctx context.Context, final bool) {
@@ -164,7 +180,6 @@ func (m *mirror) fetchBack(ctx context.Context, final bool) {
 		}
 	}
 	m.mu.Lock()
-	m.head = head
 	applied, lastSent, previous, reportAt := m.applied, m.lastSent, m.report, m.reportAt
 	m.mu.Unlock()
 	moved := head != "" && head != lastSent
@@ -192,12 +207,10 @@ func (m *mirror) fetchBack(ctx context.Context, final bool) {
 		}
 		// A branch moved back onto what was applied carries no bundle: abcp run counts it a rewrite.
 		if _, ahead := m.git(ctx, m.shadow, "merge-base", "--is-ancestor", head, applied); ahead != nil {
-			m.mu.Lock()
-			m.seq++
-			fetch.Seq = m.seq
-			m.mu.Unlock()
-			bundle = filepath.Join(m.d.staging, fmt.Sprintf("fetch-%d.bundle", fetch.Seq))
-			if _, err := m.git(ctx, m.shadow, "bundle", "create", "--quiet", bundle, ref, "^"+applied); err != nil {
+			bundle = filepath.Join(m.d.staging, "fetch-next.bundle")
+			os.Remove(bundle)
+			if err := createBundle(ctx, m, bundle, ref, applied); err != nil {
+				// Tried again at the next pass, under the same sequence number: abcp run takes fetches in order.
 				m.logOnce("bundle", err)
 				os.Remove(bundle)
 				return
@@ -205,13 +218,10 @@ func (m *mirror) fetchBack(ctx context.Context, final bool) {
 			fetch.Bundle = true
 		}
 	}
-	if fetch.Seq == 0 {
-		m.mu.Lock()
-		m.seq++
-		fetch.Seq = m.seq
-		m.mu.Unlock()
-	}
+	// The fetch takes its sequence number only now, its bundle made and about to be sent.
 	m.mu.Lock()
+	m.seq++
+	fetch.Seq = m.seq
 	m.waiting = fetch.Seq
 	if moved {
 		m.lastSent = head
@@ -235,6 +245,12 @@ func (m *mirror) fetchBack(ctx context.Context, final bool) {
 	if final {
 		m.wait(ctx, fetch.Seq)
 	}
+}
+
+// createBundle makes the bundle <ref> ^<base> from the shadow repository at path (a seam: tests make one fail).
+var createBundle = func(ctx context.Context, m *mirror, path, ref, base string) error {
+	_, err := m.git(ctx, m.shadow, "bundle", "create", "--quiet", path, ref, "^"+base)
+	return err
 }
 
 func (m *mirror) sendBundle(ctx context.Context, path string, seq uint64) error {
@@ -382,13 +398,15 @@ func (m *mirror) appendFile(ctx context.Context, kind string, dir *os.File, base
 	if size == state.sent || size > limit {
 		return
 	}
-	notice := func(prefix string, body []byte) {
+	// A notice carries no body, so no credit: abcp run refuses it, its mirror of the file stays as it was, and nothing
+	// more of the file is sent. A refused append never ends the dispatch.
+	notice := func(prefix string) {
 		state.stopped = true
-		_ = m.d.s.conn.Send(&builderproto.Append{Ref: m.d.ref, Kind: kind, Name: name, Offset: state.sent, Size: size, PrefixSHA256: prefix}, body)
+		_ = m.d.s.conn.Send(&builderproto.Append{Ref: m.d.ref, Kind: kind, Name: name, Offset: state.sent, Size: size, PrefixSHA256: prefix}, nil)
 	}
 	if size < state.sent {
-		// Shorter than what was sent: abcp run refuses it, and nothing more of the file is sent.
-		notice("", nil)
+		// Shorter than what was sent.
+		notice("")
 		return
 	}
 	prefix := hex.EncodeToString(state.digest.Sum(nil))
@@ -399,9 +417,8 @@ func (m *mirror) appendFile(ctx context.Context, kind string, dir *os.File, base
 			return
 		}
 		if now := hex.EncodeToString(again.Sum(nil)); now != prefix {
-			chunk := make([]byte, min(size-state.sent, builderproto.ChunkBytes))
-			n, _ := io.ReadFull(file, chunk)
-			notice(now, chunk[:n])
+			// A byte changed before the end: the notice names the prefix as it is now.
+			notice(now)
 			return
 		}
 	} else if _, err := file.Seek(state.sent, io.SeekStart); err != nil {

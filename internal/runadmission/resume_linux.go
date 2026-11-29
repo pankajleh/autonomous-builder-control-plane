@@ -8,7 +8,9 @@ import (
 	"os"
 	"strings"
 
-	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/authority"
+	contextcapsule "github.com/pankajleh/autonomous-builder-control-plane/internal/context"
+	runctl "github.com/pankajleh/autonomous-builder-control-plane/internal/run"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/runtimecatalog"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/serviceapi"
 )
@@ -116,13 +118,14 @@ func (c *Controller) ResumeRun(ctx context.Context, runID string) error {
 // maxDispatchFactsBytes bounds the manifest and the plan read for a run's dispatch facts.
 const maxDispatchFactsBytes = 4 << 20
 
-// RunDispatchFacts answers what decides whether a run could go to a builder (builder pool PR 3, GET /v1/capacity's
-// waiting_for_builder): its engine lane, from its admitted manifest, and its delegated actor and product task, from its
-// admitted plan's header. They never change for a run.
-func (c *Controller) RunDispatchFacts(runID string) (lane, account, task string, err error) {
+// RunDispatchFacts answers whether a run could go to a builder, and as what (builder pool PR 3, GET /v1/capacity's
+// waiting_for_builder), by the same rules abcp run dispatches by (runctl.BuilderCandidateOf): from its admitted
+// manifest, its context capsule's policy and its plan's header. They never change for a run. A run that could not go
+// answers the reason.
+func (c *Controller) RunDispatchFacts(runID string) (runctl.BuilderCandidate, error) {
 	binding, err := c.bindingForRunID(runID)
 	if err != nil {
-		return "", "", "", err
+		return runctl.BuilderCandidate{}, err
 	}
 	read := func(path string) ([]byte, error) {
 		file, err := os.Open(path)
@@ -138,20 +141,27 @@ func (c *Controller) RunDispatchFacts(runID string) (lane, account, task string,
 	}
 	manifestData, err := read(binding.ManifestPath)
 	if err != nil {
-		return "", "", "", err
+		return runctl.BuilderCandidate{}, err
 	}
-	var manifest struct {
-		Executor struct {
-			Lane string `json:"lane"`
-		} `json:"executor"`
-	}
+	var manifest authority.Manifest
 	if err := json.Unmarshal(manifestData, &manifest); err != nil {
-		return "", "", "", err
+		return runctl.BuilderCandidate{}, err
+	}
+	policy := ""
+	if binding.ContextCapsulePath != "" {
+		data, err := read(binding.ContextCapsulePath)
+		if err != nil {
+			return runctl.BuilderCandidate{}, err
+		}
+		capsule, err := contextcapsule.Parse(data)
+		if err != nil {
+			return runctl.BuilderCandidate{}, err
+		}
+		policy = capsule.PolicyVersion
 	}
 	plan, err := read(binding.PlanPath)
 	if err != nil {
-		return "", "", "", err
+		return runctl.BuilderCandidate{}, err
 	}
-	account, task = builderproto.ParseAdmissionPlan(plan)
-	return manifest.Executor.Lane, account, task, nil
+	return runctl.BuilderCandidateOf(manifest, policy, plan)
 }

@@ -4,6 +4,7 @@ package run
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -114,12 +115,27 @@ func TestWhichRunsMayGoToABuilder(t *testing.T) {
 			if c.runner != nil {
 				c.runner(runner)
 			}
-			signIn, err := runner.dispatchable()
+			candidate, err := runner.dispatchable()
+			signIn := candidate.SignIn
 			if (err == nil) != c.dispatched || (signIn != nil) != c.signIn {
-				t.Fatalf("dispatchable = %+v, %v", signIn, err)
+				t.Fatalf("dispatchable = %+v, %v", candidate, err)
 			}
 			if signIn != nil && (signIn.Kind != builderproto.SignInKindCodexAPIKey || signIn.AuthMode != "apikey") {
 				t.Fatalf("sign-in = %+v", signIn)
+			}
+			// From PR 3's review: serve's capacity read decides by the same rules, from the admitted files alone, so a run
+			// it counts as one a builder could take is one abcp run would send to one.
+			if c.runner == nil {
+				data, err := json.Marshal(f.fixture.authority.Manifest())
+				var manifest authority.Manifest
+				if err != nil || json.Unmarshal(data, &manifest) != nil {
+					t.Fatalf("the admitted manifest: %v", err)
+				}
+				plan, _ := os.ReadFile(manifest.Plan.Path)
+				_, readErr := BuilderCandidateOf(manifest, runner.parsedCapsule.PolicyVersion, plan)
+				if (readErr == nil) != c.dispatched {
+					t.Fatalf("from the admitted files: %v, abcp run: %v", readErr, err)
+				}
 			}
 		})
 	}

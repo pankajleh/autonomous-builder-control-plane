@@ -1587,3 +1587,22 @@ func TestAdmissionTellsLaunchedRunsHowManyMayRunAtOnce(t *testing.T) {
 		t.Fatalf("with the pool's dispatch: %#v", args)
 	}
 }
+
+// From PR 3's review: GET /v1/capacity's waiting_for_builder counted a run by its lane, actor and task alone, so runs
+// abcp run never sends to a builder (no lane, an exact edit, V3, an open model, a sign-in) were counted and the pool
+// would scale out for nothing. The admitted run's facts are read by abcp run's own rules: this run has no engine lane.
+func TestARunsDispatchFactsAreAbcpRunsOwnRules(t *testing.T) {
+	fixture := newAdmissionFixture(t, true)
+	defer fixture.closeLocks()
+	response, err := fixture.controller.AdmitRun(context.Background(), fixture.principal, fixture.request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate, err := fixture.controller.RunDispatchFacts(response.RunID)
+	if err == nil || !strings.Contains(err.Error(), "not dispatchable") {
+		t.Fatalf("a run abcp run would not dispatch = %+v, %v", candidate, err)
+	}
+	if _, err := fixture.controller.RunDispatchFacts("admission-unknown"); err == nil {
+		t.Fatal("a run with no admission had facts")
+	}
+}

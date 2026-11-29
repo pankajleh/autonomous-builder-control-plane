@@ -26,12 +26,13 @@ func TestARunsAccountIsItsAdmissionsDelegatedActor(t *testing.T) {
 		"- Delegated actor: `a b` (`user`)\n### Task 1\n":                                                "",
 		"- Delegated actor: `a`\n### Task 1\n":                                                           "",
 	}
+	account := func(path string) string { a, _ := runAdmission(path); return a }
 	for text, want := range cases {
-		if got := runAccount(plan(text)); got != want {
+		if got := account(plan(text)); got != want {
 			t.Errorf("account of %q = %q, want %q", text, got, want)
 		}
 	}
-	if got := runAccount(filepath.Join(t.TempDir(), "missing.md")); got != "" {
+	if got := account(filepath.Join(t.TempDir(), "missing.md")); got != "" {
 		t.Errorf("a missing plan's account = %q", got)
 	}
 }
