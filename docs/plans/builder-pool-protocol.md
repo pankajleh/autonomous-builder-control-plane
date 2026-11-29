@@ -994,6 +994,11 @@ file: without it, nothing changes; with `"dispatch": false`, nothing is dispatch
   local one, and with none free (none registered, all busy or draining) takes a local slot in the same 250 ms pass,
   never waiting longer than before. Every other run stays local first. serve logs each preferring run's choice once,
   `builder preferred: reserved` or `builder preferred: none free, local`, and its ready line names `prefer_builder=`.
+- **A builder that refuses the dispatch as draining or busy** (its notice came between the reservation and the
+  dispatch) sends the run back to waiting for a slot, local or another builder, in the same loop; it never fails the run
+  (Stream B's review).
+- **serve starts what launches runs (R7's queue, R6's resumer) only after the pool**, so a run launched at a restart is
+  given the dispatch socket too (Stream B's review).
 - **Not dispatched, as before:** resumed runs, account lanes, open models, exact edits, V3 (§4.1).
 - **One rule for all three uses** (from PR 3's review): `run.BuilderCandidateOf(manifest, capsule policy, plan)` decides
   whether a fresh walled run could go to a builder and answers its lane, sign-in, actor and task (the task cleared when
@@ -1010,6 +1015,9 @@ file: without it, nothing changes; with `"dispatch": false`, nothing is dispatch
 | `move_ref` | run | `branch` (the dispatch's review base only), `sha` |
 | `append` | builder | `kind` (`progress`, `sessions`), `name`, `offset`, `size` (the file's on the builder), `prefix_sha256`; body: the bytes |
 | `attempt` | run | `attempt`, `files` (roles `plan_copy`, `ralphex_config`), `folders` (`ralphex_config`); streams `file:<id>` follow |
+
+Stream B's review added: `leases` (serve, at once on every reservation and release and after welcome: `count`, the
+slots serve holds leases on there); `hello`'s `draining`; `reserved`'s `bring_back_budget_bytes`.
 
 `exit` gains `head`: the run's branch on the builder, read afresh at exit whatever the last fetch did (from PR 3's
 review: the last look's head could be what was applied while the build had committed again); when it cannot be read,
@@ -1061,6 +1069,16 @@ fields need no version.
   the attempt's plan copy (`PrepareFolder`), stages its settings folder as `folders/ralphex_config-<n>` beside the
   first's, builds and checks the wall again (read paths, sign-in and sessions as staged before) and answers
   `prepared`; the second `start` follows. One builder slot serves both attempts.
+- **Scale-in protection (Stream B's review):** the state file's `dispatches` is the dispatches running there or the
+  slots serve holds leases on (its `leases` frame), whichever is more, so a slot reserved before its dispatch arrives
+  keeps root's helper's protection on.
+- **The final pass waits** for a fetch's answer for as long as the dispatch lasts (abcp run may wait for the setup lease
+  behind other builds), saying so once past `FinalWait`, then sends the last bundle (Stream B's review: a bundle never
+  sent stopped a finished build).
+- **The notice file** is read leniently: unknown fields are accepted, since a field root's helper adds must never drop
+  a notice of termination and a notice only ever drains; a file that does not read or names another kind is logged
+  once per change of the file. It is read before hello: a builder started again after one drains from its first state
+  file, and its hello says `draining`; serve then leases it nothing (Stream B's review).
 - **Drain (Stream B's drain test):** a `terminating` or `spot_interruption` notice, or serve's `drain`, makes the builder
   take no new dispatch until it exits: `state.json` says `draining: true` from then on, across reconnects, and every
   heartbeat carries it, so serve leases it nothing more. Moving the running dispatches stays PR 4's. It logs each event
@@ -1087,7 +1105,12 @@ fields need no version.
   then renamed) after the apply, only when it checks (`builderWorktreeReportChecks`, the collector's rules).
 - **The mirror** writes the progress files into `<run folder>/repo/.ralphex/progress/` and the session logs under the
   start evidence's `sessions` (the meter's `<sessions>/runs/<run>/`), made new at offset 0 and then only appended
-  (`O_APPEND`, the size checked), never through a link. Refused: a name not plain, a file not starting at 0, more files
+  (`O_APPEND`, the size checked), never through a link. **Limits on what a builder can make df-live-1 hold** (Stream
+  B's review): a refused name is counted, never kept, and counts against the limits on files; past
+  `MaxMirrorRefusals` (64) refusals the lease ends; everything one dispatch brings back, bundles and mirrored files, is
+  held to the pool file's `bring_back_budget_bytes` (default 8 GiB, 64 MiB to 64 GiB), past which the lease ends; both
+  stop the run `BUILDER_BRING_BACK_UNAVAILABLE`. Bundles are staged on the product repository's own filesystem, in
+  `<its Git folder>/abcp-fetch-back/fetch-<run>-*` (0700), a run's earlier folder removed when it makes the next. Refused: a name not plain, a file not starting at 0, more files
   than the limits, a shorter file, an offset other than the file's size, a prefix digest other than the file's own, an
   append past the file's size or the limit, and a progress file whose first line is another mirrored file's (another
   name for the same session). A refused file takes nothing more. **Decision: a refusal does not fail the run** (the
@@ -1129,7 +1152,9 @@ Only with the pool, so the answer without it is #216's:
 - `waiting_for_builder` and `oldest_builder_wait_seconds`, in all and per repository: the new builds (`RUN_CREATED`)
   waiting that a builder could take now: ones abcp run would dispatch (`BuilderCandidateOf`, §12.1) whose lane is pooled
   and whose task or actor a list names, or neither list naming anything; read once per run from its admission and kept
-  (not after a read that failed). Stream B's scaling signal.
+  (not after a read that failed: a lane file or an `auth.json` that did not read is asked again). Only a run that asked
+  serve in the last 5 s (`AskedWithin`) and was told no builder slot is free counts, so one that took a slot or was
+  refused for good (`not_owner`, `held`, its task or actor) never does. Stream B's scaling signal.
 - A run holding a builder slot is never `waiting_for_slot`. **Decision: `running` stays this host's slots** (§6.3 had it
   add the leases): its repositories still add up to it, and `builders.running` is apart. `running_on_builders` per
   repository is not built.
@@ -1142,6 +1167,8 @@ Only with the pool, so the answer without it is #216's:
 - `leases/` is moved aside to `leases.previous/` only when it held lease files; otherwise the set kept stays and only
   a write's leftovers go.
 - A sync manifest's `ralphex` file whose `target` differs from its `path` is refused.
+- serve marks a builder draining at once on a `terminating` or `spot_interruption` notice, on its hello, or on a
+  heartbeat, and keeps it so for the session (a heartbeat never undoes it).
 - serve's lost line names why: `abcp builder lost instance= reason=heartbeat|connection|bye after= dispatches=
   draining=`; a run's `lost` frame keeps `connection` for a bye. serve logs `abcp builder draining instance=` once on
   each change to draining, never per heartbeat.
