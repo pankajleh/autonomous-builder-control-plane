@@ -145,12 +145,17 @@ func TestWithoutThePoolFileServeStartsNothingOfThePool(t *testing.T) {
 	}
 }
 
-func TestAPoolFileWhoseDispatchAccountsDoNotCheckIsNotReady(t *testing.T) {
+func TestAPoolFileWhoseDispatchAccountsOrTasksDoNotCheckIsNotReady(t *testing.T) {
 	root := t.TempDir()
 	pool := filepath.Join(root, "builder-pool.json")
 	writeCLIFile(t, pool, []byte(`{"schema_version":1,"listen":"127.0.0.1:18890","allowed_peers":["127.0.0.0/8"],"tls_key_file":"/x","credential_files":["/x"],"max_builders":1,"slots_per_builder":2,"lanes":["codex-api"],"dispatch":true,"dispatch_accounts":["qa user"]}`), 0o600)
 	log := startServe(t, os.Args[0], serveFiles(t, root, "--builder-pool-file", pool), "abcp builder pool ready=false")
 	if !strings.Contains(log.String(), "dispatch_accounts must name each account once") {
+		t.Fatalf("log:\n%s", log)
+	}
+	writeCLIFile(t, pool, []byte(`{"schema_version":1,"listen":"127.0.0.1:18890","allowed_peers":["127.0.0.0/8"],"tls_key_file":"/x","credential_files":["/x"],"max_builders":1,"slots_per_builder":2,"lanes":["codex-api"],"dispatch":true,"dispatch_tasks":["qa-task"]}`), 0o600)
+	log = startServe(t, os.Args[0], serveFiles(t, t.TempDir(), "--builder-pool-file", pool), "abcp builder pool ready=false")
+	if !strings.Contains(log.String(), "dispatch_tasks must name each product task once") {
 		t.Fatalf("log:\n%s", log)
 	}
 	if _, err := os.Lstat(filepath.Join(root, "service", "builders")); !os.IsNotExist(err) {

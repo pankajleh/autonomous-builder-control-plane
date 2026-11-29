@@ -180,9 +180,11 @@ type Reserve struct {
 	OwnerLeaseID             string `json:"owner_lease_id"`
 	Lane                     string `json:"lane"`
 	RepositoryIdentityDigest string `json:"repository_identity_digest"`
-	// Account is whom the run is for: its admission's delegated actor (the subject ID its governed plan's "Delegated
-	// actor" line names), empty when the plan names none. Serve compares it with the pool file's dispatch_accounts.
-	Account string `json:"account,omitempty"`
+	// Account is its admission's delegated actor (the subject ID its governed plan's "Delegated actor" line names),
+	// empty when the plan names none; ProductTaskID its admission's product task (the plan's "Product task ID" line),
+	// empty for a development run. Serve compares them with the pool file's dispatch_accounts and dispatch_tasks.
+	Account       string `json:"account,omitempty"`
+	ProductTaskID string `json:"product_task_id,omitempty"`
 }
 
 type Reserved struct {

@@ -35,3 +35,27 @@ func TestARunsAccountIsItsAdmissionsDelegatedActor(t *testing.T) {
 		t.Errorf("a missing plan's account = %q", got)
 	}
 }
+
+// dispatch_tasks names the product tasks that may go to builders, by the plan's "Product task ID" line: Repo C submits
+// every customer build as its operator, so the delegated actor never names the person.
+func TestARunsProductTaskIsItsAdmissionsProductTaskID(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "plan.md")
+	write := func(text string) {
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("# Product run admission\n\n- Request ID: `r-1`\n- Product task ID: `0f8e2c1a-6b7d-4e3f-9a1b-2c3d4e5f6a7b`\n" +
+		"- Delegated actor: `operator-p1` (`operator`)\n\n### Task 1: Implement the authorized product task\n\n- Product task ID: `other`\n")
+	if account, task := runAdmission(path); account != "operator-p1" || task != "0f8e2c1a-6b7d-4e3f-9a1b-2c3d4e5f6a7b" {
+		t.Fatalf("a product admission = %q %q", account, task)
+	}
+	write("# Development run admission\n\n- Development capsule ID: `c`\n- Delegated actor: `stream-a-proof` (`operator`)\n\n### Task 1: x\n")
+	if account, task := runAdmission(path); account != "stream-a-proof" || task != "" {
+		t.Fatalf("a development admission = %q %q", account, task)
+	}
+	write("- Product task ID: `a`\n- Product task ID: `b`\n### Task 1\n")
+	if _, task := runAdmission(path); task != "" {
+		t.Fatalf("two task lines = %q", task)
+	}
+}

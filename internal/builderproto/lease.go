@@ -14,9 +14,9 @@ type ErrNoBuilder struct{ Reason string }
 func (e *ErrNoBuilder) Error() string { return "no builder slot: " + e.Reason }
 
 // PermanentNoBuilder are the no_builder reasons that hold for a run's whole life: the pool is off, its lane is not
-// pooled, its account is not one the pool file's dispatch_accounts names, it is not the caller's, or it holds a lease
-// already. The run then waits for a local slot only, and asks serve no more.
-var PermanentNoBuilder = map[string]bool{"off": true, "lane": true, "account": true, "not_owner": true, "held": true}
+// pooled, neither its product task nor its delegated actor is one the pool file's dispatch_tasks and dispatch_accounts
+// name, it is not the caller's, or it holds a lease already. The run then waits for a local slot only, and asks serve no more.
+var PermanentNoBuilder = map[string]bool{"off": true, "lane": true, "account": true, "task": true, "not_owner": true, "held": true}
 
 // ErrBuilderLost says the dispatch's builder was lost (no frame for its lost-after time, or its connection closed), or
 // the relay to it was: the run fails as builder_lost (PR 2; PR 4 dispatches it again).

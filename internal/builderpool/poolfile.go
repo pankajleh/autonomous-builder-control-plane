@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/authority"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/enginelane"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/serviceapi"
@@ -53,15 +54,44 @@ type PoolFileV1 struct {
 	Lanes []string `json:"lanes"`
 	// Dispatch sends builds to builders (builder pool PR 3: their branch, progress and session logs come back).
 	Dispatch bool `json:"dispatch"`
-	// DispatchAccounts, when it names any, limits dispatch to the runs made for those accounts: the delegated actor's
-	// subject ID of the run's admission (Repo C's user ID of the person the build is for, as the admission plan's
-	// "Delegated actor" line records it). Absent or empty, any dispatchable run may go to a builder. The live rollout
-	// names QA's own account first.
+	// DispatchTasks and DispatchAccounts limit dispatch. With both absent or empty, any dispatchable run may go to a
+	// builder; otherwise only a run whose admission's product task ID is in DispatchTasks (as the admission plan's
+	// "Product task ID" line records it: Repo C's task, the live rollout's first limit, QA's own task), or whose
+	// delegated actor's subject ID is in DispatchAccounts (the plan's "Delegated actor" line). Repo C submits every
+	// customer build as its operator (operator-p1), so the delegated actor never names the person: DispatchAccounts
+	// serves direct admissions (a proof's own actor), and a development run, which has no product task, matches
+	// through it only.
+	DispatchTasks    []string `json:"dispatch_tasks,omitempty"`
 	DispatchAccounts []string `json:"dispatch_accounts,omitempty"`
 }
 
-// MaxDispatchAccounts bounds dispatch_accounts.
-const MaxDispatchAccounts = 64
+// MaxDispatchAccounts bounds dispatch_accounts, MaxDispatchTasks dispatch_tasks.
+const (
+	MaxDispatchAccounts = 64
+	MaxDispatchTasks    = 64
+)
+
+// dispatchRefused answers why the pool file keeps a run of this delegated actor and product task off builders ("" when
+// it does not): ReasonTask when it limits by tasks and the run has one or it limits by tasks only, else ReasonAccount.
+func (f PoolFileV1) dispatchRefused(account, task string) string {
+	if len(f.DispatchTasks) == 0 && len(f.DispatchAccounts) == 0 {
+		return ""
+	}
+	for _, listed := range f.DispatchTasks {
+		if task != "" && listed == task {
+			return ""
+		}
+	}
+	for _, listed := range f.DispatchAccounts {
+		if account != "" && listed == account {
+			return ""
+		}
+	}
+	if len(f.DispatchTasks) > 0 && (task != "" || len(f.DispatchAccounts) == 0) {
+		return ReasonTask
+	}
+	return ReasonAccount
+}
 
 // Pool is a loaded, checked pool file with its key and credentials.
 type Pool struct {
@@ -98,6 +128,16 @@ func Load(path string, accountLanes []string) (Pool, error) {
 			return Pool{}, errors.New("dispatch_accounts must name each account once, as an admission's delegated actor names it")
 		}
 		accounts[account] = true
+	}
+	if len(file.DispatchTasks) > MaxDispatchTasks {
+		return Pool{}, fmt.Errorf("dispatch_tasks must name at most %d tasks", MaxDispatchTasks)
+	}
+	tasks := map[string]bool{}
+	for _, task := range file.DispatchTasks {
+		if !authority.CanonicalUUID(task) || tasks[task] {
+			return Pool{}, errors.New("dispatch_tasks must name each product task once, as a lowercase UUID")
+		}
+		tasks[task] = true
 	}
 	if err := checkListen(file.Listen); err != nil {
 		return Pool{}, err

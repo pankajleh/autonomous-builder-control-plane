@@ -768,8 +768,13 @@ func TestThePoolFileLoadsAndRefusesWhatItMustNot(t *testing.T) {
 		t.Fatal("allowed_peers")
 	}
 	refused := map[string]func(map[string]any){
-		"a bad account":    func(f map[string]any) { f["dispatch_accounts"] = []string{"qa user"} },
-		"an account twice": func(f map[string]any) { f["dispatch_accounts"] = []string{"qa-user-1", "qa-user-1"} },
+		"a bad account":     func(f map[string]any) { f["dispatch_accounts"] = []string{"qa user"} },
+		"an account twice":  func(f map[string]any) { f["dispatch_accounts"] = []string{"qa-user-1", "qa-user-1"} },
+		"a task not a UUID": func(f map[string]any) { f["dispatch_tasks"] = []string{"qa-task"} },
+		"an uppercase task": func(f map[string]any) { f["dispatch_tasks"] = []string{"0F8E2C1A-6B7D-4E3F-9A1B-2C3D4E5F6A7B"} },
+		"a task twice": func(f map[string]any) {
+			f["dispatch_tasks"] = []string{"0f8e2c1a-6b7d-4e3f-9a1b-2c3d4e5f6a7b", "0f8e2c1a-6b7d-4e3f-9a1b-2c3d4e5f6a7b"}
+		},
 		"a wildcard":       func(f map[string]any) { f["listen"] = "0.0.0.0:18890" },
 		"a public address": func(f map[string]any) { f["listen"] = "8.8.8.8:18890" },
 		"no port":          func(f map[string]any) { f["listen"] = "10.40.0.5" },
@@ -798,9 +803,9 @@ func TestThePoolFileLoadsAndRefusesWhatItMustNot(t *testing.T) {
 	}
 	// PR 3 accepts dispatch, limited to the accounts dispatch_accounts names or not.
 	dispatching, _ := writePoolFile(t, func(f map[string]any) {
-		f["dispatch"], f["dispatch_accounts"] = true, []string{"repo-c-user-qa"}
+		f["dispatch"], f["dispatch_accounts"], f["dispatch_tasks"] = true, []string{"stream-a-proof"}, []string{"0f8e2c1a-6b7d-4e3f-9a1b-2c3d4e5f6a7b"}
 	})
-	if pool, err := Load(dispatching, nil); err != nil || !pool.File.Dispatch || len(pool.File.DispatchAccounts) != 1 {
+	if pool, err := Load(dispatching, nil); err != nil || !pool.File.Dispatch || len(pool.File.DispatchAccounts) != 1 || len(pool.File.DispatchTasks) != 1 {
 		t.Fatalf("dispatch true: %+v %v", pool.File, err)
 	}
 	many := make([]string, MaxDispatchAccounts+1)
@@ -1366,5 +1371,63 @@ func TestServeLogsABuilderStartingToDrainOnlyOnTheChange(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	if got := count(); got != 2 {
 		t.Fatalf("draining logged %d times:\n%s", got, h.log)
+	}
+}
+
+const qaTask = "0f8e2c1a-6b7d-4e3f-9a1b-2c3d4e5f6a7b"
+
+// From live (2026-11-29): Repo C submits every customer build as its operator (operator-p1), so the delegated actor
+// never names the person. dispatch_tasks names the product tasks that may go to builders; dispatch_accounts still
+// names delegated actors (a proof's own admissions), and a run named by either may go. With both empty any may.
+func TestOnlyTheRunsOfTheTasksOrActorsThePoolFileNamesTakeABuilder(t *testing.T) {
+	h := start(t, func(c *Config) {
+		c.Pool.File.DispatchTasks, c.Pool.File.DispatchAccounts = []string{qaTask}, []string{"stream-a-proof"}
+	})
+	if b, _ := h.connect(goodHello("i-0123456789abcdef0")); b == nil {
+		t.Fatalf("refused:\n%s", h.log)
+	}
+	if !strings.Contains(h.log.String(), "dispatch_accounts=1 dispatch_tasks=1") {
+		t.Fatalf("ready line:\n%s", h.log)
+	}
+	reserve := func(runID, account, task string) (builderproto.Lease, error) {
+		client, _ := NewClient(h.socket(), strings.Repeat("1", 64))
+		return client.Reserve(context.Background(), builderproto.Reserve{RunID: runID, Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("2", 64),
+			Account: account, ProductTaskID: task})
+	}
+	// An unlisted task of the operator stays local, as task; a development run (no task) of another actor, as account.
+	if _, err := reserve("run-other-task", "operator-p1", "11111111-2222-4333-8444-555555555555"); noBuilderReason(err) != ReasonTask {
+		t.Fatalf("an unlisted task: %v", err)
+	}
+	if _, err := reserve("run-development", "operator-p1", ""); noBuilderReason(err) != ReasonAccount {
+		t.Fatalf("a development run of another actor: %v", err)
+	}
+	if !builderproto.PermanentNoBuilder[ReasonTask] || !strings.Contains(h.log.String(), "reason=task") || !strings.Contains(h.log.String(), "reason=account") {
+		t.Fatalf("log:\n%s", h.log)
+	}
+	// QA's task goes, whoever the actor; so does a run of a listed actor without a listed task.
+	lease, err := reserve("run-qa", "operator-p1", qaTask)
+	if err != nil {
+		t.Fatalf("the listed task's run: %v", err)
+	}
+	lease.Release(context.Background())
+	waitFor(t, func() bool { return h.server.Builders()[0].Used == 0 })
+	lease, err = reserve("run-proof", "stream-a-proof", "")
+	if err != nil {
+		t.Fatalf("the listed actor's run: %v", err)
+	}
+	lease.Release(context.Background())
+	// Tasks only: a development run has no task to match.
+	tasksOnly := start(t, func(c *Config) { c.Pool.File.DispatchTasks = []string{qaTask} })
+	tasksOnly.connect(goodHello("i-0123456789abcdef1"))
+	client, _ := NewClient(tasksOnly.socket(), strings.Repeat("1", 64))
+	if _, err := client.Reserve(context.Background(), builderproto.Reserve{RunID: "run-dev", Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("2", 64), Account: "stream-a-proof"}); noBuilderReason(err) != ReasonTask {
+		t.Fatalf("a development run with tasks only: %v", err)
+	}
+	// Both lists empty: anything dispatchable goes.
+	open := start(t, nil)
+	open.connect(goodHello("i-0123456789abcdef2"))
+	client, _ = NewClient(open.socket(), strings.Repeat("1", 64))
+	if _, err := client.Reserve(context.Background(), builderproto.Reserve{RunID: "run-any", Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("2", 64), Account: "operator-p1", ProductTaskID: "11111111-2222-4333-8444-555555555555"}); err != nil {
+		t.Fatalf("with both lists empty: %v", err)
 	}
 }

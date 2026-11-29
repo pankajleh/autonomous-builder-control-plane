@@ -31,8 +31,11 @@ const (
 	ReasonAllBusy        = "all_busy"
 	ReasonNotOwner       = "not_owner"
 	ReasonHeld           = "held"
-	// ReasonAccount: the pool file's dispatch_accounts does not name the run's account.
+	// ReasonAccount and ReasonTask: the pool file limits dispatch to dispatch_accounts and dispatch_tasks, and names
+	// neither the run's delegated actor nor its product task (ReasonTask when it limits by tasks and the run has one,
+	// or limits by tasks only).
 	ReasonAccount = "account"
+	ReasonTask    = "task"
 )
 
 var instancePattern = regexp.MustCompile(`^i-([0-9a-f]{8}|[0-9a-f]{17})$`)
@@ -181,8 +184,8 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	if stale > 0 {
 		fmt.Fprintf(cfg.Log, "abcp builder pool stale_leases=%d kept in %s (generation %d fences them)\n", stale, filepath.Join(FolderName, previousLeasesName), generation-1)
 	}
-	fmt.Fprintf(cfg.Log, "abcp builder pool ready=true listen=%s key_sha256=%s max_builders=%d dispatch=%t dispatch_accounts=%d generation=%d\n",
-		s.listener.Addr(), cfg.Pool.KeySHA256, cfg.Pool.File.MaxBuilders, cfg.Dispatch, len(cfg.Pool.File.DispatchAccounts), generation)
+	fmt.Fprintf(cfg.Log, "abcp builder pool ready=true listen=%s key_sha256=%s max_builders=%d dispatch=%t dispatch_accounts=%d dispatch_tasks=%d generation=%d\n",
+		s.listener.Addr(), cfg.Pool.KeySHA256, cfg.Pool.File.MaxBuilders, cfg.Dispatch, len(cfg.Pool.File.DispatchAccounts), len(cfg.Pool.File.DispatchTasks), generation)
 	s.wg.Add(2)
 	go s.acceptBuilders()
 	go s.refreshFacts()
@@ -752,7 +755,8 @@ func (s *Server) serveRun(raw net.Conn) {
 	reserve, ok := frame.Message.(*builderproto.Reserve)
 	if !ok || runtimecatalog.ValidateIdentifier(reserve.RunID) != nil || !builderproto.ValidDigest(reserve.OwnerLeaseID) ||
 		!enginelane.ValidName(reserve.Lane) || !builderproto.ValidDigest(reserve.RepositoryIdentityDigest) ||
-		reserve.Account != "" && serviceapi.ValidatePrincipalID(reserve.Account) != nil {
+		reserve.Account != "" && serviceapi.ValidatePrincipalID(reserve.Account) != nil ||
+		reserve.ProductTaskID != "" && serviceapi.ValidatePrincipalID(reserve.ProductTaskID) != nil {
 		raw.Close()
 		return
 	}
@@ -813,14 +817,8 @@ func (s *Server) reserve(request *builderproto.Reserve, pid int, conn *builderpr
 	if !pooled {
 		return ReasonLane, nil
 	}
-	if accounts := s.cfg.Pool.File.DispatchAccounts; len(accounts) > 0 {
-		named := false
-		for _, account := range accounts {
-			named = named || request.Account != "" && account == request.Account
-		}
-		if !named {
-			return ReasonAccount, nil
-		}
+	if reason := s.cfg.Pool.File.dispatchRefused(request.Account, request.ProductTaskID); reason != "" {
+		return reason, nil
 	}
 	if err := s.cfg.OwnerCheck(request.RunID, request.OwnerLeaseID, pid); err != nil {
 		return ReasonNotOwner, nil

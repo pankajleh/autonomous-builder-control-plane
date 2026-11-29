@@ -181,8 +181,13 @@ func codexAPIKeySignIn(path, key string) (*builderproto.SignInSpec, error) {
 // stays local, and costs no machine time. A no_builder that holds for the run's whole life (the pool off, its lane not
 // pooled, its account not one dispatch_accounts names) makes it wait for a local slot only, asking serve no more.
 func (r *Runner) acquireSlotOrBuilder(ctx context.Context, parallel int) (*executionSlots, builderproto.Lease, error) {
+	account, task := runAdmission(r.governed.Plan().Path)
+	if isolation, ok := r.governed.Isolation(); ok && isolation.ProductTaskID != "" && isolation.ProductTaskID != task {
+		// The manifest names the app's task when it has read paths: one that is not the plan's names no task.
+		task = ""
+	}
 	reserve := builderproto.Reserve{RunID: r.governed.RunID(), Lane: r.governed.Executor().Lane,
-		RepositoryIdentityDigest: runtimecatalog.RepositoryIdentityDigest(r.governed.Repository().Identity), Account: runAccount(r.governed.Plan().Path)}
+		RepositoryIdentityDigest: runtimecatalog.RepositoryIdentityDigest(r.governed.Repository().Identity), Account: account, ProductTaskID: task}
 	for {
 		slots, err := tryExecutionSlots(ctx, r.governed.Repository().Path, parallel)
 		if err != nil || slots != nil {
@@ -211,38 +216,52 @@ func (r *Runner) acquireSlotOrBuilder(ctx context.Context, parallel int) (*execu
 // maxAccountPlanBytes bounds the governed plan read for its account.
 const maxAccountPlanBytes = 4 << 20
 
-// runAccount answers whom the run is for: the subject ID of its admission's delegated actor, from the "Delegated actor"
-// line admission writes in the governed plan's header (runadmission.admissionPlan: "- Delegated actor: `<id>`
-// (`<type>`)"), before its first task. The plan is the run's pinned authority (its SHA-256 is the manifest's). A plan
-// that names none, or names one twice, answers "".
-func runAccount(plan string) string {
+// runAdmission answers whom and what the run is for, from the lines admission writes in the governed plan's header
+// before its first task (runadmission.admissionPlan): its delegated actor's subject ID ("- Delegated actor: `<id>`
+// (`<type>`)") and its product task ID ("- Product task ID: `<id>`", a product admission's only). The plan is the run's
+// pinned authority (its SHA-256 is the manifest's). A line missing, malformed or there twice answers "" for it.
+func runAdmission(plan string) (account, task string) {
 	file, err := os.Open(plan)
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	defer file.Close()
 	data, err := io.ReadAll(io.LimitReader(file, maxAccountPlanBytes))
 	if err != nil {
-		return ""
+		return "", ""
 	}
-	account, found := "", 0
+	accounts, tasks := []string{}, []string{}
 	for _, line := range strings.Split(string(data), "\n") {
 		if strings.HasPrefix(line, "### ") {
 			break
 		}
-		rest, ok := strings.CutPrefix(line, "- Delegated actor: `")
-		if !ok {
-			continue
+		if rest, ok := strings.CutPrefix(line, "- Delegated actor: `"); ok {
+			id, kind, ok := strings.Cut(rest, "` (`")
+			if !ok || !strings.HasSuffix(kind, "`)") || strings.ContainsAny(kind[:len(kind)-2], "` ") {
+				id = ""
+			}
+			accounts = append(accounts, id)
 		}
-		id, kind, ok := strings.Cut(rest, "` (`")
-		if !ok || !strings.HasSuffix(kind, "`)") || id == "" || strings.ContainsAny(id, "` ") {
+		if rest, ok := strings.CutPrefix(line, "- Product task ID: `"); ok {
+			id, ok := strings.CutSuffix(rest, "`")
+			if !ok {
+				id = ""
+			}
+			tasks = append(tasks, id)
+		}
+	}
+	one := func(values []string) string {
+		if len(values) != 1 || values[0] == "" || strings.ContainsAny(values[0], "` ") {
 			return ""
 		}
-		account, found = id, found+1
+		return values[0]
 	}
-	if found != 1 {
-		return ""
-	}
+	return one(accounts), one(tasks)
+}
+
+// runAccount answers the run's delegated actor (runAdmission).
+func runAccount(plan string) string {
+	account, _ := runAdmission(plan)
 	return account
 }
 
