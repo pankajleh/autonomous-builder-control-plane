@@ -7,6 +7,7 @@ package relocation
 import (
 	"errors"
 
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/activity"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/anchor"
 )
 
@@ -14,6 +15,15 @@ const (
 	ManifestKind = "ServiceRootRelocationManifestV1"
 	RecordKind   = "ServiceRootRelocationV1"
 	PendingKind  = "ServiceRootRelocationPendingV1"
+	// ManifestSchemaVersion 2 lists the provider proofs' progress files (docs/plans/relocate-provider-proofs.md). A
+	// version 1 manifest did not, and is refused: relocating with it would leave every proof naming the old disk's file.
+	ManifestSchemaVersion = 2
+	// SheetKind is provider-proof-sheet's output: what a version 2 manifest lists of the provider proofs, made where the
+	// root's proofs were written, for a root relocated with a version 1 manifest (relocate-provider-proofs).
+	SheetKind = "ServiceRootProviderProofSheetV1"
+	// TranslationKind is the manifest relocate-provider-proofs writes of the root as it stands, in relocation/, to check
+	// its own record against, as relocate checks its record against the manifest it was given.
+	TranslationKind = "ServiceRootProviderProofTranslationV1"
 
 	// MaxManifestBytes bounds a manifest read back from disk.
 	MaxManifestBytes = 512 << 20
@@ -34,6 +44,8 @@ var (
 	ErrNothingToRelocate = errors.New("the service root is still where its anchors were written: nothing to relocate")
 	// ErrUndone is a relocation whose check failed after the swap; every anchor was put back as it was copied.
 	ErrUndone = errors.New("the relocated root did not open as ABCP opens it, so every anchor was put back as copied")
+	// ErrNothingToTranslate is a relocated root whose provider proofs already name their progress files here.
+	ErrNothingToTranslate = errors.New("every provider proof the sheet lists already names its progress file here: nothing to translate")
 )
 
 // Manifest is everything relocate checks a moved root against.
@@ -52,6 +64,25 @@ type Manifest struct {
 	Anchors       []Anchor           `json:"anchors"`
 	Identities    []RecordedIdentity `json:"identities"`
 	Heads         []Head             `json:"heads"`
+	// ProviderProofs are the activity collector's provider proofs and the progress files they name, outside every
+	// namespace (activity.ProviderProofFiles); relocate translates each that held for the copied file.
+	ProviderProofs []activity.ProviderProofFile `json:"provider_proofs"`
+	// SheetSHA256 is, in relocate-provider-proofs' manifest only, the SHA-256 of the sheet it translates with.
+	SheetSHA256 string `json:"sheet_sha256,omitempty"`
+}
+
+// Sheet is provider-proof-sheet's record of a root's provider proofs where they were written, with its ABCP stopped:
+// exactly the provider proofs relocate-manifest lists, and the root they are of.
+type Sheet struct {
+	Kind           string                       `json:"kind"`
+	SchemaVersion  int                          `json:"schema_version"`
+	CreatedAt      string                       `json:"created_at"`
+	ServiceRoot    string                       `json:"service_root"`
+	Root           anchor.Identity              `json:"root"`
+	UID            int                          `json:"uid"`
+	BootID         string                       `json:"boot_id"`
+	Command        []string                     `json:"command"`
+	ProviderProofs []activity.ProviderProofFile `json:"provider_proofs"`
 }
 
 // Namespace is one anchored tree: the service root (only its anchored parts) or one registered run's ledger directory.
@@ -109,8 +140,12 @@ type Options struct {
 	// ExpectManifestSHA256 is the manifest's SHA-256 as relocate-manifest printed it, carried apart from the manifest:
 	// an edited manifest is refused, even with a matching edit to the copy.
 	ExpectManifestSHA256 string
-	Out                  string
-	Command              []string
+	// Sheet and ExpectSheetSHA256 are relocate-provider-proofs': the sheet provider-proof-sheet wrote and its SHA-256 as
+	// it printed it.
+	Sheet             string
+	ExpectSheetSHA256 string
+	Out               string
+	Command           []string
 }
 
 // Summary is what a manifest or a relocation reports.
@@ -127,4 +162,12 @@ type Summary struct {
 	Attributes     int
 	Sequence       int
 	Recovered      string
+	// ProviderProofs is how many provider proofs the manifest or sheet lists. relocate-provider-proofs also answers how
+	// many of them held where they were recorded (Held), how many runs' proofs it rewrote (Translated) and how many runs
+	// have no proof's file here any more (NotHere), whose proofs it leaves as they are.
+	ProviderProofs int
+	Held           int
+	Translated     int
+	NotHere        int
+	SheetSHA256    string
 }

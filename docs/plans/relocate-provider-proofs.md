@@ -1,0 +1,179 @@
+# Moving a root moves its provider proofs too: `relocate-manifest` lists them, `relocate` translates them, and a one-off for a root already moved
+
+Status: **built**, 2026-11-29, not deployed. Exact base: `f21f552` (#213). Follows `docs/plans/relocate-service-root.md`
+(#212), whose "What a move still changes" named this gap for a build interrupted by a move.
+
+## Why
+
+The service root was moved to the new host with `abcp relocate-manifest`, `rsync -aHX --delete` of every folder at the
+same paths, and `abcp relocate` (exit 0). `relocate` checks and rewrites every identity anchor of the root and its
+ledgers, but not the activity collector's **provider proofs**:
+
+- Each run's activity log (`activity/<sha256(run)>.jsonl`) holds `{"provider": …}` records: the Ralphex progress file's
+  session digest, generation, **file identity**, size and the SHA-256 of its first `size` bytes. Each provider batch
+  compares the run's last proof with the file (`progressProof`); a different file identity is `ErrIntegrity`.
+- The file identity is `generationFileID`: device, inode, birth time and inode generation (statx and
+  `FS_IOC_GETVERSION`). Any copy gives the file a new one.
+- The file is `<worktree repository>/.ralphex/progress/<the file of the session>`, in the run's product repository or
+  walled run folder, outside the service root: in neither the manifest's objects nor its identities (on the live
+  manifest, 0 of 10,024 objects and 6,528 identities).
+- `rechainLog` rewrote each log's registration and checksums and left the proofs as they were.
+
+On the new host, 7 runs paused for a person, worktrees on disk, log `abcp activity marker … marker=provider-integrity
+step=progress-before class=integrity` about every 5 minutes. Each has a provider-integrity marker in its activity, so
+the preview and hosted resolvers refuse it. A resumed run's new progress would be refused too.
+
+## 1. `relocate-manifest` lists every proof's progress file
+
+Manifest **schema version 2** adds `provider_proofs`. For every run whose activity log holds a provider proof,
+`activity.ProviderProofFiles` finds the file its last proof names **by the collector's own rules**. First the run's
+binding (`Resolver.ResolveBinding`: its registration, admission binding, manifest, plan, repository and walled run
+folder, with no live worktree, which a paused or finished run may have given back). Then the one file of
+`<worktree repository>/.ralphex/progress` whose session is the proof's (`progressFile`, which `progressProof` now
+shares), opened as `progressProof` opens it. The entry, `activity.ProviderProofFile`:
+
+| Field | What |
+|---|---|
+| `run_id`, `path` | the run and the progress file |
+| `proof_file_identity` | the identity the run's last proof records |
+| `file_identity`, `size` | the file's own identity and size there |
+| `prefix_matches` | whether the file begins with what each proof of it recorded (first `size` bytes, SHA-256) |
+
+A proof **held** where it was recorded when `file_identity` equals `proof_file_identity` and `prefix_matches` is true.
+
+A run gets **no entry** when its binding no longer resolves, its progress folder or file is gone (a removed run folder
+or repository), its folder holds more than one file of the session, or the file has no identity on that filesystem.
+Its proofs then come across as they are and nothing changes for it. The collector compares a proof only when it reads
+the run's provider detail, which needs that binding and that file, so it never compares this one. If the file came
+back, the proof would fail closed (a provider-integrity marker) on the new host as it would have on the old one.
+
+`relocate-manifest` plans the root again with its entries and requires every anchor to come out byte for byte (on the
+disk it was made on every proof already names its file), so `relocate`'s own check of each entry passes there first.
+
+A **version 1** manifest is refused: relocating with it would leave every proof naming the old disk's file.
+
+## 2. `relocate` translates them, inside the same plan
+
+`activity.RelocationPlan` takes the manifest's entries. For each entry, before the run's log is re-chained
+(`translateProofs`):
+
+- **The proof held there.** Its last proof must name the entry's file (`proof_file_identity`). The file must be here,
+  found by the same rules with the run's relocated registration, at the same path. It must hold at least the entry's
+  `size`, and its first bytes must hash as each proof of it recorded (content unchanged). Then every proof of that file
+  is written with the file's identity here, and the log is re-chained as before: the identity is a 64-digit digest
+  either way, so the log keeps its length. A last proof that already names the file here counts as translated: only
+  the one-off below meets that.
+- **The proof did not hold there.** It failed on the old host and is written as it is, so it fails the same way here.
+  It must still be the proof the entry recorded.
+- **Anything else is refused** with `anchor.Unexpected`, naming the run and why: a mismatching identity, a changed or
+  shorter file, a file not copied ("copy the run's folder with the root"), an entry for a run with no log. `relocate`
+  writes nothing then.
+
+The rewritten log is the same `activity-log` change as before, so it is journalled in `pending.json`, staged, swapped
+behind the gate and recorded like every anchor. The check of the moved root (`verify`) then checks each proof that held,
+with the store's own load: it must name its progress file here, be no larger than the file, and match the file's
+prefix, as the collector's next batch does. A failure undoes the move.
+
+## 3. A root already moved without (1)–(2): `provider-proof-sheet` and `relocate-provider-proofs`
+
+**`abcp provider-proof-sheet --service-root <root> --out <file>`**, on the old root with its ABCP stopped, runs exactly
+the checks of `relocate-manifest` (the same `survey`: locks, the whole root checked, the entries found and checked). It
+writes only `--out` (`0600`, which must not exist and must be outside every namespace), a `ServiceRootProviderProofSheetV1`
+holding the root's path, device and inode, uid and boot id, and exactly the `provider_proofs` a manifest lists. It
+prints `provider_proofs=<n> sheet_sha256=<digest>`.
+
+A separate command rather than a flag on `relocate-manifest`: its output has its own kind and is read by its own
+command, and one command keeps writing one kind of file.
+
+**`abcp relocate-provider-proofs --service-root <root> --sheet <file> --expect-sheet-sha256 <digest>`**, on the new
+root, applies (2) to the root as it stands:
+
+1. The sheet is a `0600` file of the running user, the one the printed digest names, of this root's path.
+2. It takes `relocation/.lock` and ABCP's own locks without waiting, and refuses a live run owner, as `relocate` does:
+   **it refuses while ABCP runs.** A root with no `relocation/` was not moved here and is refused.
+3. A translation it left unfinished is finished, or its stage discarded, from its own record, as `relocate` finishes
+   its own (`resume`). An unfinished `relocate` is refused ("run abcp relocate with its manifest").
+4. The relocation ledger's last move must be from the sheet's root (device and inode) to this disk, at this path.
+5. The root must open as it stands: every anchor checks against its objects and encodes again byte for byte.
+6. ABCP ran on this root after the move, so a run forgotten since (its log gone) or whose progress file is gone has no
+   proof the collector can compare: it is counted (`not_here`), not refused. The rest are planned as in (2). Only the
+   changed anchors are kept, and they must be activity logs and their anchors only. None: exit 3, nothing written.
+7. It writes its own manifest of the root as it stands, `relocation/provider-proofs.json` (kind
+   `ServiceRootProviderProofTranslationV1`, its objects, the kept anchors, the entries, the sheet's digest). Then it
+   runs `relocate`'s own steps (`apply`): `pending.json`, stage, gate, swap, the check of (2) behind the gate, the
+   record in `relocation/history.jsonl` (`OldRoot` = `NewRoot`, command `relocate-provider-proofs`, its manifest kept as
+   `<seq>.manifest.json`), clean-up. A crash at any step is finished by running it again. Its manifest goes last.
+8. **A second run changes nothing:** every proof already names its file here (exit 3).
+
+It prints `listed held translated not_here files record`. Exit 0 translated, 3 nothing to translate, 1 refused or
+undone, 2 usage.
+
+## What this does not change
+
+- **The markers already recorded stay.** Each of the 7 runs has one provider-integrity marker in its activity
+  (`activity.ProviderIntegrityID`, recorded once), and the preview and hosted resolvers keep refusing those runs. A
+  marker review (`marker-reviews/<run>.json`) accepts only step `revalidate-binding/registration`, not
+  `progress-before`. After the one-off, no new marker is recorded, and a resumed run's progress is proved and collected.
+  Making the 7 runs previewable again is a separate decision. For example, the resolver could accept a
+  provider-integrity marker recorded between a run's move and its translation, both in the relocation ledger, or a
+  review could name `progress-before`.
+- Projection revisions and cursors change once at a move, as #212 says.
+
+## Other identities pinned outside the anchors
+
+Searched for `generationFileID`, `physicalID`, `Identity{`, `Stat_t`, `.Ino`, `.Dev`, `statx`, `SameFile`, every
+`user.abcp.*` attribute and every JSON field holding a device, inode or file identity:
+
+- **activity:** five pins. The namespace witness (`namespace.go`), the initialization registry's namespace
+  (`store.go`, `registry.go`), each log anchor's `Physical` (`store.go`) and each sidecar owner record's namespace
+  (`runtime.go`) are rewritten by `storePlan`, `logPlan` and `sidecarPlan` (`relocatedGeneration`, `physicalIDOf`).
+  Provider proofs (`provider.go`) are this change.
+- **runtimecatalog, actioncontrol (journal and resource guard), ledger (run-transition):** every persisted device and
+  inode, in files and `user.abcp.*` attributes, is in `relocate`'s plan (the table in #212's plan).
+- **Checked only within one process, never stored:** cilifecycle, evidence, prlifecycle, mergelifecycle, runadmission,
+  serviceapi's protected files, workflowauthoritypg, preview's files, eviction (owner only). Each opens, `fstat`s and
+  compares in the same process, so a move does not affect it.
+- **Derived and handed out:** read-model projection revisions and timeline cursors (the ledger's device and inode),
+  computed at each read. They change once at a move, as #212 says. The action journal keeps a request's expected
+  revision, but compares it only with the same request again, never with a live revision.
+
+No other stored pin is outside what `relocate` translates.
+
+## Tests
+
+- `internal/activity`: a bound run with two proofs of a growing progress file. The proof is listed (identity, size,
+  prefix). Planned with its entry where it was made, every anchor comes out byte for byte. Once the file is copied,
+  the old proof fails `progressProof` and the check. Translated, every proof names the copy, the log keeps its length,
+  the store opens it, `progressProof` passes against the copy, and a second translation changes nothing. Refused,
+  naming the run and writing nothing: a mismatching identity, a proof that did not hold recorded for another file, a
+  changed prefix, a shorter copy, a missing file, an entry with no log. A run whose progress file is gone gets no
+  entry, and a proof that did not hold is written as it is.
+- `internal/relocation` (the fixture now binds both runs in a product repository moved with the runtime folder, and
+  gives the first a progress file and two proofs): the manifest lists the proof and no object of it. `relocate`
+  translates it, the moved root checks, the second run's log holds no proof, and the moved root's own manifest is
+  accepted. Refused with the runtime folder unchanged object for object: a mismatching identity, a changed prefix, a
+  shorter copy, a progress file not copied, a version 1 manifest. A proof whose file is gone is not listed and comes
+  across as it was. The sheet lists exactly what the manifest lists. The one-off on a root relocated without proofs:
+  it translates, only the log and its anchor change, the record is the second, its manifest is kept, nothing is left,
+  the root's own manifest is accepted, and a second run changes nothing (exit 3). It refuses another digest, no
+  digest, an edited sheet with its own digest, an unprotected sheet, a running ABCP, a file changed since, and a root
+  never relocated, each with nothing changed. A run whose file is gone since the move is counted, not refused. A crash
+  at each of 11 steps, from its manifest written to the gate removed, is finished by the next run, recorded once.
+  Every existing relocation test (14 crash steps included) now runs with a proof in the root.
+- `cmd/abcp`: `provider-proof-sheet` and `relocate-provider-proofs` exit codes (0, 1, 2, 3), the last after a real move.
+
+## Running it on the new host (each step after the owner's word)
+
+The old host stays stopped and intact; its root is exactly what was copied. `R=/home/devagent/local-integration/repo-c-abcp/runtime`.
+
+1. Merge, and build the merged SHA's `abcp` on **both** hosts (as the deploy's build step does).
+2. **Old host**, ABCP stopped:
+   `abcp provider-proof-sheet --service-root $R/service --out ~/provider-proof-sheet.json`. Note the printed
+   `sheet_sha256` and `provider_proofs` (at least the 7). Copy the sheet to the new host, outside `$R`, keeping it
+   `0600`. Carry the digest separately.
+3. **New host:** stop ABCP as at a restart, with no build running. Run
+   `abcp relocate-provider-proofs --service-root $R/service --sheet ~/provider-proof-sheet.json --expect-sheet-sha256 <digest>`.
+   It must exit 0 with `translated` equal to the number of runs whose proofs held and are still here. Exit 1 leaves the
+   root as it was (or a translation the next run finishes); exit 3 means nothing was to translate.
+4. Start ABCP, which needs a restart. Check that the 7 runs log no new `marker=provider-integrity step=progress-before`
+   line. The markers already recorded stay (above).

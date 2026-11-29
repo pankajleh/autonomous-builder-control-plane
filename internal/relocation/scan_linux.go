@@ -449,8 +449,9 @@ func (t *moveTranslator) Open(path string) (*os.File, error) {
 const maxPlanBytes = 512 << 20
 
 // planAll asks every owner of anchors for its plan: the catalog first, whose relocated registrations the run ledgers
-// and the activity store need.
-func planAll(root string, t anchor.Translator) (anchor.Plan, []runtimecatalog.RelocatedRun, error) {
+// and the activity store need. proofs are the provider proofs' progress files the activity store translates its proofs
+// with (activity.RelocationPlan); none writes every proof as it is.
+func planAll(root string, t anchor.Translator, proofs []activity.ProviderProofFile) (anchor.Plan, []runtimecatalog.RelocatedRun, error) {
 	var plan anchor.Plan
 	catalog, runs, err := runtimecatalog.RelocationPlan(root, t)
 	if err != nil {
@@ -467,16 +468,14 @@ func planAll(root string, t anchor.Translator) (anchor.Plan, []runtimecatalog.Re
 		return plan, nil, fmt.Errorf("read-model resource guard: %w", err)
 	}
 	plan.Add(guard)
-	byRun := make(map[string]runtimecatalog.RelocatedRun, len(runs))
 	for _, run := range runs {
-		byRun[run.Old.RunID] = run
 		transitions, err := ledger.RunTransitionRelocationPlan(run.Old.CanonicalLedgerPath, t)
 		if err != nil {
 			return plan, nil, fmt.Errorf("run %s's ledger: %w", run.Old.RunID, err)
 		}
 		plan.Add(transitions)
 	}
-	activityPlan, err := activity.RelocationPlan(root, byRun, t)
+	activityPlan, err := activity.RelocationPlan(root, byRunID(runs), t, proofs)
 	if err != nil {
 		return plan, nil, fmt.Errorf("activity: %w", err)
 	}
@@ -500,6 +499,15 @@ func planAll(root string, t anchor.Translator) (anchor.Plan, []runtimecatalog.Re
 		return plan, nil, refused("the anchors to rewrite hold %d bytes, over the %d this relocation holds in memory", held, maxPlanBytes)
 	}
 	return plan, runs, nil
+}
+
+// byRunID answers runs keyed by their run ID.
+func byRunID(runs []runtimecatalog.RelocatedRun) map[string]runtimecatalog.RelocatedRun {
+	result := make(map[string]runtimecatalog.RelocatedRun, len(runs))
+	for _, run := range runs {
+		result[run.Old.RunID] = run
+	}
+	return result
 }
 
 // ledgerNamespaces answers each registered run's ledger directory, which the catalog's registrations anchor.

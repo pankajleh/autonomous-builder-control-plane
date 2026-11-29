@@ -50,70 +50,117 @@ func bootID() string {
 
 // WriteManifest records a service root where its anchors were written, with its ABCP stopped. It writes only opts.Out.
 func WriteManifest(opts Options) (Summary, error) {
-	root := opts.ServiceRoot
+	var summary Summary
+	err := survey(opts.ServiceRoot, opts.Out, func(manifest Manifest, out string, surveyed Summary) error {
+		manifest.Command = opts.Command
+		data, err := json.Marshal(manifest)
+		if err != nil {
+			return err
+		}
+		data = append(data, '\n')
+		if err := writeNewFile(out, data); err != nil {
+			return err
+		}
+		summary = surveyed
+		summary.ManifestSHA256 = sha256Hex(data)
+		return nil
+	})
+	return summary, err
+}
+
+// survey checks a service root where its anchors were written, with its ABCP stopped, and answers its manifest to write
+// to out, which must name no existing file and no file in a namespace; write runs with the root's locks still held.
+func survey(root, out string, write func(manifest Manifest, out string, summary Summary) error) error {
 	if err := canonicalRoot(root); err != nil {
-		return Summary{}, err
+		return err
 	}
-	out, err := resolveOut(opts.Out)
+	out, err := resolveOut(out)
 	if err != nil {
-		return Summary{}, err
+		return err
 	}
 	if within(root, out) {
-		return Summary{}, refused("--out %s is inside the service root, which the manifest covers", out)
+		return refused("--out %s is inside the service root, which the manifest covers", out)
 	}
 	// A relocate holds relocation/.lock for its whole run, its check included: a manifest is never made beside one.
 	relocationLock, err := lockRelocation(root, false)
 	if err != nil {
-		return Summary{}, err
+		return err
 	}
 	defer relocationLock.Close()
 	locks, err := acquireLocks(root)
 	if err != nil {
-		return Summary{}, err
+		return err
 	}
 	defer locks.release()
 	if err := checkStateForManifest(root); err != nil {
-		return Summary{}, err
+		return err
 	}
 	translator := &liveTranslator{recorded: map[string]anchor.Identity{}}
-	plan, runs, err := planAll(root, translator)
+	_, runs, err := planAll(root, translator, nil)
 	if err != nil {
-		return Summary{}, refused("%v", err)
+		return refused("%v", err)
+	}
+	// The provider proofs' progress files are outside every namespace: each is found as the collector finds it, and the
+	// plan is made again with them, so relocate's own check of each (activity.RelocationPlan) passes here first.
+	proofs, err := activity.ProviderProofFiles(root, byRunID(runs))
+	if err != nil {
+		return refused("activity: %v", err)
+	}
+	if proofs == nil {
+		proofs = []activity.ProviderProofFile{}
+	}
+	plan, runs, err := planAll(root, translator, proofs)
+	if err != nil {
+		return refused("%v", err)
 	}
 	for _, change := range plan.Changes {
 		content, err := change.Content()
 		if err != nil {
-			return Summary{}, refused("%s %s%s: %v", change.Kind, change.Path, xattrSuffix(change.Xattr), err)
+			return refused("%s %s%s: %v", change.Kind, change.Path, xattrSuffix(change.Xattr), err)
 		}
 		if sha256Hex(content) != change.OldSHA256 {
-			return Summary{}, refused("%s %s%s does not match its own root: it would not open here", change.Kind, change.Path, xattrSuffix(change.Xattr))
+			return refused("%s %s%s does not match its own root: it would not open here", change.Kind, change.Path, xattrSuffix(change.Xattr))
 		}
 	}
 	ledgers, err := ledgerNamespaces(root, runs)
 	if err != nil {
-		return Summary{}, err
+		return err
 	}
 	namespaces := append([]Namespace{{Kind: NamespaceServiceRoot, Path: root}}, ledgers...)
 	for _, namespace := range namespaces {
 		if within(namespace.Path, out) {
-			return Summary{}, refused("--out %s is inside %s, which the manifest covers", out, namespace.Path)
+			return refused("--out %s is inside %s, which the manifest covers", out, namespace.Path)
 		}
 	}
 	scanned, err := scan(namespaces)
 	if err != nil {
-		return Summary{}, err
+		return err
 	}
 	entries, err := topLevel(root)
 	if err != nil {
-		return Summary{}, err
+		return err
 	}
 	rootStat, err := lstat(root)
 	if err != nil {
-		return Summary{}, refused("%v", err)
+		return refused("%v", err)
 	}
-	manifest := Manifest{Kind: ManifestKind, SchemaVersion: 1, CreatedAt: now().Format(time.RFC3339Nano), ServiceRoot: root,
-		Root: identityOf(rootStat), UID: os.Geteuid(), BootID: bootID(), Command: opts.Command,
-		Namespaces: namespaces, TopLevel: entries, Objects: scanned.objects}
+	manifest := Manifest{Kind: ManifestKind, SchemaVersion: ManifestSchemaVersion, CreatedAt: now().Format(time.RFC3339Nano), ServiceRoot: root,
+		Root: identityOf(rootStat), UID: os.Geteuid(), BootID: bootID(),
+		Namespaces: namespaces, TopLevel: entries, Objects: scanned.objects, ProviderProofs: proofs}
+	if err := recordIdentities(&manifest, translator, scanned); err != nil {
+		return err
+	}
+	for _, change := range plan.Changes {
+		manifest.Anchors = append(manifest.Anchors, Anchor{Kind: change.Kind, Path: change.Path, Xattr: change.Xattr, SHA256: change.OldSHA256})
+	}
+	manifest.Heads = heads(root, plan, scanned, namespaces)
+	return write(manifest, out, Summary{ServiceRoot: root, OldRoot: manifest.Root, Namespaces: len(namespaces), Objects: len(scanned.objects),
+		Bytes: scanned.bytes, Anchors: len(plan.Changes), ProviderProofs: len(proofs)})
+}
+
+// recordIdentities lists in the manifest the identity the anchors record for each object they name, each of which must
+// be an object of an anchored namespace.
+func recordIdentities(manifest *Manifest, translator *liveTranslator, scanned *scanner) error {
 	paths := make([]string, 0, len(translator.recorded))
 	for path := range translator.recorded {
 		paths = append(paths, path)
@@ -123,24 +170,11 @@ func WriteManifest(opts Options) (Summary, error) {
 		index, covered := scanned.byPath[path]
 		identity := translator.recorded[path]
 		if !covered || scanned.objects[index].Device != identity.Device || scanned.objects[index].Inode != identity.Inode {
-			return Summary{}, refused("an anchor names %s, which no anchored namespace holds", path)
+			return refused("an anchor names %s, which no anchored namespace holds", path)
 		}
 		manifest.Identities = append(manifest.Identities, RecordedIdentity{Path: path, Device: identity.Device, Inode: identity.Inode})
 	}
-	for _, change := range plan.Changes {
-		manifest.Anchors = append(manifest.Anchors, Anchor{Kind: change.Kind, Path: change.Path, Xattr: change.Xattr, SHA256: change.OldSHA256})
-	}
-	manifest.Heads = heads(root, plan, scanned, namespaces)
-	data, err := json.Marshal(manifest)
-	if err != nil {
-		return Summary{}, err
-	}
-	data = append(data, '\n')
-	if err := writeNewFile(out, data); err != nil {
-		return Summary{}, err
-	}
-	return Summary{ServiceRoot: root, ManifestSHA256: sha256Hex(data), OldRoot: manifest.Root, Namespaces: len(namespaces),
-		Objects: len(scanned.objects), Bytes: scanned.bytes, Anchors: len(plan.Changes)}, nil
+	return nil
 }
 
 // resolveOut answers --out with its folder resolved through any symlink, so it cannot reach into a namespace that way.
@@ -176,6 +210,8 @@ func checkStateForManifest(root string) error {
 	for _, name := range names {
 		switch {
 		case name == "history.jsonl" || name == "head" || name == ".lock" || recordName.MatchString(name):
+		case name == translationName:
+			return refused("%s holds %s, from an unfinished abcp relocate-provider-proofs: run it there again first", stateDirectory(root), name)
 		case name == "work":
 			if left, err := readNames(workDirectory(root)); err != nil || len(left) != 0 {
 				return refused("%s holds files of an unfinished relocation: run abcp relocate there first", workDirectory(root))
@@ -287,8 +323,11 @@ func readManifest(path string) (Manifest, []byte, error) {
 	var manifest Manifest
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&manifest); err != nil || manifest.Kind != ManifestKind || manifest.SchemaVersion != 1 {
+	if err := decoder.Decode(&manifest); err != nil || manifest.Kind != ManifestKind {
 		return Manifest{}, nil, refused("the manifest is not a %s", ManifestKind)
+	}
+	if manifest.SchemaVersion != ManifestSchemaVersion {
+		return Manifest{}, nil, refused("the manifest is version %d, from an abcp whose relocate-manifest did not list the provider proofs: make it again with this abcp", manifest.SchemaVersion)
 	}
 	if !canonicalAbsolute(manifest.ServiceRoot) || len(manifest.Namespaces) == 0 || manifest.Namespaces[0].Kind != NamespaceServiceRoot ||
 		manifest.Namespaces[0].Path != manifest.ServiceRoot || len(manifest.Objects) > MaxObjects {
@@ -305,7 +344,24 @@ func readManifest(path string) (Manifest, []byte, error) {
 			return Manifest{}, nil, refused("the manifest names an anchor that is not a canonical path with a digest")
 		}
 	}
+	if err := checkProofEntries(manifest.ProviderProofs); err != nil {
+		return Manifest{}, nil, err
+	}
 	return manifest, data, nil
+}
+
+// checkProofEntries refuses a provider proof entry relocate-manifest would not write: one per run, a canonical path,
+// identities that are digests.
+func checkProofEntries(proofs []activity.ProviderProofFile) error {
+	seen := map[string]bool{}
+	for _, entry := range proofs {
+		if runtimecatalog.ValidateIdentifier(entry.RunID) != nil || seen[entry.RunID] || !canonicalAbsolute(entry.Path) ||
+			!digestPattern.MatchString(entry.ProofFileIdentity) || !digestPattern.MatchString(entry.FileIdentity) || entry.Size < 0 {
+			return refused("the provider proof listed for run %q is not one relocate-manifest records", entry.RunID)
+		}
+		seen[entry.RunID] = true
+	}
+	return nil
 }
 
 func path2Escapes(path string) bool {
@@ -646,62 +702,79 @@ func Relocate(opts Options) (Summary, error) {
 		}
 		return relocate(root, manifest, manifestData, manifestSHA, opts, locks, summary)
 	}
-	if err := validatePending(root, manifest, manifestSHA, record, current); err != nil {
+	if present, _, err := exists(translationPath(root)); err != nil || present {
+		return summary, refused("%s is a translation of provider proofs in progress: run abcp relocate-provider-proofs with its sheet to finish it", pendingPath(root))
+	}
+	summary, done, err := resume(root, manifest, manifestData, manifestSHA, record, gated, current, opts, locks, summary)
+	if done {
 		return summary, err
+	}
+	return relocate(root, manifest, manifestData, manifestSHA, opts, locks, summary)
+}
+
+// resume acts on a relocation in progress, once its record checks against its manifest (validatePending): it discards
+// a stage that swapped nothing (answering done false, for the caller to start again), or finishes the swap and its
+// record, the clean-up of a recorded move, or an undo.
+func resume(root string, manifest Manifest, manifestData []byte, manifestSHA string, record pending, gated bool, current anchor.Identity,
+	opts Options, locks *lockSet, summary Summary) (Summary, bool, error) {
+	if err := validatePending(root, manifest, manifestSHA, record, current); err != nil {
+		return summary, true, err
 	}
 	switch {
 	case record.State == stateStaging && !gated:
 		if err := discardStage(root, record); err != nil {
-			return summary, err
+			return summary, true, err
 		}
 		summary.Recovered = "discarded the stage of an earlier relocate that had not swapped anything"
 	case record.State == statePrepared && !gated:
 		if err := checkRecovery(root, manifest, record, false); err != nil {
-			return summary, err
+			return summary, true, err
 		}
 		if err := discardStage(root, record); err != nil {
-			return summary, err
+			return summary, true, err
 		}
 		summary.Recovered = "discarded the stage of an earlier relocate that had not swapped anything"
 	case (record.State == statePrepared || record.State == stateApplied) && gated:
 		if err := checkRecovery(root, manifest, record, true); err != nil {
-			return summary, err
+			return summary, true, err
 		}
 		token, err := readToken(root)
 		if err != nil {
-			return summary, err
+			return summary, true, err
 		}
 		summary.Recovered = "finished the swap an earlier relocate began"
 		if err := rollForward(root, record); err != nil {
-			return summary, err
+			return summary, true, err
 		}
-		return finish(root, record, manifestData, opts, locks, token, summary)
+		summary, err = finish(root, record, manifestData, opts, locks, token, summary, manifest.ProviderProofs)
+		return summary, true, err
 	case record.State == stateApplied && !gated:
 		// The gate goes only after the move is recorded: what is left is the clean-up.
 		if err := checkRecovery(root, manifest, record, true); err != nil {
-			return summary, err
+			return summary, true, err
 		}
 		sequence, recorded, err := recordedSequence(root, record)
 		if err != nil {
-			return summary, err
+			return summary, true, err
 		}
 		if !recorded {
-			return summary, refused("%s is applied but neither gated nor recorded: it was not left by relocate", pendingPath(root))
+			return summary, true, refused("%s is applied but neither gated nor recorded: it was not left by relocate", pendingPath(root))
 		}
 		summary.Recovered = "finished the clean-up of a recorded relocation"
-		return cleanUp(root, record, sequence, summary)
+		summary, err = cleanUp(root, record, sequence, summary)
+		return summary, true, err
 	case record.State == stateRollingBack:
 		if err := checkRecovery(root, manifest, record, true); err != nil {
-			return summary, err
+			return summary, true, err
 		}
 		if err := rollBack(root, record); err != nil {
-			return summary, err
+			return summary, true, err
 		}
-		return summary, fmt.Errorf("%w: an earlier relocate's check failed; its anchors are back as copied", ErrUndone)
+		return summary, true, fmt.Errorf("%w: an earlier relocate's check failed; its anchors are back as copied", ErrUndone)
 	default:
-		return summary, refused("%s is in no state relocate leaves (%q, gated %t)", pendingPath(root), record.State, gated)
+		return summary, true, refused("%s is in no state relocate leaves (%q, gated %t)", pendingPath(root), record.State, gated)
 	}
-	return relocate(root, manifest, manifestData, manifestSHA, opts, locks, summary)
+	return summary, false, nil
 }
 
 func relocate(root string, manifest Manifest, manifestData []byte, manifestSHA string, opts Options, locks *lockSet, summary Summary) (Summary, error) {
@@ -758,7 +831,7 @@ func relocate(root string, manifest Manifest, manifestData []byte, manifestSHA s
 	if err := compare(manifest, scanned); err != nil {
 		return summary, err
 	}
-	summary.Objects, summary.Bytes = len(scanned.objects), scanned.bytes
+	summary.Objects, summary.Bytes, summary.ProviderProofs = len(scanned.objects), scanned.bytes, len(manifest.ProviderProofs)
 	translator := &moveTranslator{old: map[string]anchor.Identity{}, new: map[string]anchor.Identity{}, staged: map[string]stagedFile{}}
 	for _, object := range manifest.Objects {
 		translator.old[objectPath(manifest.Namespaces, object)] = anchor.Identity{Device: object.Device, Inode: object.Inode}
@@ -766,7 +839,7 @@ func relocate(root string, manifest Manifest, manifestData []byte, manifestSHA s
 	for path, index := range scanned.byPath {
 		translator.new[path] = anchor.Identity{Device: scanned.objects[index].Device, Inode: scanned.objects[index].Inode}
 	}
-	discovery, _, err := planAll(root, translator)
+	discovery, _, err := planAll(root, translator, manifest.ProviderProofs)
 	if err != nil {
 		return summary, refused("%v", err)
 	}
@@ -784,6 +857,19 @@ func relocate(root string, manifest Manifest, manifestData []byte, manifestSHA s
 	if err := sameAnchors(manifest, discovery); err != nil {
 		return summary, err
 	}
+	return apply(root, manifest, manifestData, manifestSHA, opts, locks, summary, translator, discovery, func(t anchor.Translator) (anchor.Plan, error) {
+		plan, _, err := planAll(root, t, manifest.ProviderProofs)
+		return plan, err
+	})
+}
+
+// apply rewrites the anchors discovery plans, all or nothing (docs/plans/relocate-service-root.md, step 4): it records
+// them, stages each file's new bytes (replan plans again once the staged files' identities are known), raises the gate,
+// swaps every file and attribute, checks the root opens as ABCP opens it and records the move, or puts every anchor back.
+// translator holds manifest's identities as the old ones and the root's as the new ones.
+func apply(root string, manifest Manifest, manifestData []byte, manifestSHA string, opts Options, locks *lockSet, summary Summary,
+	translator *moveTranslator, discovery anchor.Plan, replan func(anchor.Translator) (anchor.Plan, error)) (Summary, error) {
+	newRoot := summary.NewRoot
 	if _, err := checkStateDirectory(root, true); err != nil {
 		return summary, err
 	}
@@ -791,7 +877,7 @@ func relocate(root string, manifest Manifest, manifestData []byte, manifestSHA s
 		return summary, refused("%s holds files no relocation in progress names", workDirectory(root))
 	}
 	record := pending{Kind: PendingKind, SchemaVersion: 1, State: stateStaging, ManifestSHA256: manifestSHA, StartedAt: now().Format(time.RFC3339Nano),
-		Command: opts.Command, OldRoot: manifest.Root, NewRoot: newRoot, Objects: len(scanned.objects)}
+		Command: opts.Command, OldRoot: manifest.Root, NewRoot: newRoot, Objects: len(manifest.Objects)}
 	index := 0
 	for _, change := range discovery.Changes {
 		if change.Xattr != "" {
@@ -827,7 +913,7 @@ func relocate(root string, manifest Manifest, manifestData []byte, manifestSHA s
 		record.Files[index].Staged = identityOf(stat)
 		translator.staged[record.Files[index].Path] = stagedFile{path: record.Files[index].Stage, identity: identityOf(stat)}
 	}
-	final, _, err := planAll(root, translator)
+	final, err := replan(translator)
 	if err != nil {
 		return summary, errors.Join(refused("%v", err), discardStage(root, record))
 	}
@@ -888,7 +974,7 @@ func relocate(root string, manifest Manifest, manifestData []byte, manifestSHA s
 	if err := rollForward(root, record); err != nil {
 		return summary, err
 	}
-	return finish(root, record, manifestData, opts, locks, token, summary)
+	return finish(root, record, manifestData, opts, locks, token, summary, manifest.ProviderProofs)
 }
 
 // sameAnchors checks that the plan rewrites exactly the anchors the manifest recorded, in its order: pending records
@@ -1319,8 +1405,9 @@ func rollBack(root string, record pending) error {
 }
 
 // finish checks that the relocated root opens as ABCP opens it, behind the gate, then records the move; when it does not
-// open, or anything takes one of ABCP's locks meanwhile, it puts every anchor back.
-func finish(root string, record pending, manifestData []byte, opts Options, locks *lockSet, token string, summary Summary) (Summary, error) {
+// open, or anything takes one of ABCP's locks meanwhile, it puts every anchor back. proofs are the manifest's provider
+// proofs, each of which that held must hold for its progress file here.
+func finish(root string, record pending, manifestData []byte, opts Options, locks *lockSet, token string, summary Summary, proofs []activity.ProviderProofFile) (Summary, error) {
 	summary.NewRoot, summary.Files, summary.Attributes = record.NewRoot, len(record.Files), len(record.Xattrs)
 	summary.Anchors, summary.Objects = len(record.Files)+len(record.Xattrs), record.Objects
 	if sequence, recorded, err := recordedSequence(root, record); err != nil {
@@ -1331,7 +1418,7 @@ func finish(root string, record pending, manifestData []byte, opts Options, lock
 	}
 	locks.releaseForCheck()
 	allowed := anchor.AllowCheck(token)
-	checkErr := verify(root)
+	checkErr := verify(root, proofs)
 	allowed()
 	if relockErr := locks.reacquire(); relockErr != nil {
 		checkErr = errors.Join(checkErr, fmt.Errorf("while the moved root was checked, %w", relockErr))
@@ -1392,9 +1479,9 @@ func cleanUp(root string, record pending, sequence int, summary Summary) (Summar
 }
 
 // verify opens the root as ABCP opens it: the catalog and every run and attempt, the journal, the resource guard, the
-// activity store and every run's log, every sidecar's owner record, and each run's ledger by its registered generation
-// and its run-transition locks.
-func verify(root string) error {
+// activity store and every run's log (and each provider proof of proofs that held, against its progress file), every
+// sidecar's owner record, and each run's ledger by its registered generation and its run-transition locks.
+func verify(root string, proofs []activity.ProviderProofFile) error {
 	if err := verifyHook(); err != nil {
 		return err
 	}
@@ -1413,7 +1500,7 @@ func verify(root string) error {
 		}
 	}
 	if present, _, _ := exists(filepath.Join(root, "activity")); present {
-		if err := activity.VerifyRelocatedStore(root, runs); err != nil {
+		if err := activity.VerifyRelocatedStore(root, runs, proofs); err != nil {
 			return err
 		}
 	}
