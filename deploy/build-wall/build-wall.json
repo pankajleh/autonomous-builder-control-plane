@@ -15,9 +15,6 @@
     "/home/devagent/.local/share/pnpm/store/v10"
   ],
   "libraries": [
-    "/home/devagent/autobuild-vendor/templates",
-    "/home/devagent/autobuild-vendor/templates-mirror.git",
-    "/home/devagent/autobuild-vendor/library",
     "/home/devagent/autobuild-vendor/forms",
     "/home/devagent/autobuild-vendor/eol",
     "/home/devagent/autobuild-vendor/node",
@@ -31,6 +28,14 @@
     "/home/devagent/autobuild-vendor/wp-site"
   ],
   "read_roots": [
+    {
+      "path": "/home/devagent/autobuild-vendor/templates",
+      "shared": true
+    },
+    {
+      "path": "/home/devagent/autobuild-vendor/library",
+      "shared": true
+    },
     {
       "path": "/home/devagent/autobuild-vendor/versions"
     },
@@ -61,6 +66,7 @@
     "/home/devagent/local-integration/repo-c-abcp/runtime/secrets",
     "/home/devagent/local-integration/repo-c-abcp/runtime/abcp-config",
     "/home/devagent/local-integration/repo-c-abcp/runtime/open-models",
+    "/home/devagent/autobuild-vendor/templates-mirror.git",
     "/home/devagent/autobuild-code",
     "/home/devagent/autobuild-vendor/change-sources",
     "/home/devagent/autobuild-vendor/stack-sources",
