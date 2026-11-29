@@ -303,7 +303,9 @@ func historyKept(ctx context.Context, scope Scope, checkpoints []string) (bool, 
 		cmd := exec.CommandContext(check, argv[0], argv[1:]...)
 		cmd.Env = gitexec.Environment()
 		cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
+		cleanup := bound(cmd)
 		err = cmd.Run()
+		cleanup()
 		interrupted := check.Err() != nil
 		cancel()
 		if interrupted {
@@ -344,6 +346,7 @@ func (s Scope) gitEnvironment(ctx context.Context, path string, extra, writable 
 	var out limitedBuffer
 	cmd.Stdout = &out
 	cmd.Stderr = io.Discard
+	defer bound(cmd)()
 	if err := cmd.Run(); err != nil || out.exceeded {
 		switch {
 		case errors.Is(ctx.Err(), context.DeadlineExceeded):

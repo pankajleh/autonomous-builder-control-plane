@@ -3,6 +3,7 @@
 package activity
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,7 +12,30 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
+
+// bound gives a short-lived command (a run's git, inside the observer wall or not) its own process group, killed whole when
+// its context ends and again once it has run, and a WaitDelay, so Wait never waits for ever on a pipe that something
+// the command started still holds. On 2026-11-29 two walled git reads on the VPS waited 12 and 30 hours on such a pipe
+// (an orphaned bwrap kept stdout open after the command's deadline), and Service.Close then held ABCP's shutdown until
+// it was sent SIGQUIT. Call it before Start; run the cleanup it returns once Wait has returned.
+func bound(cmd *exec.Cmd) (cleanup func()) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return killGroup(cmd) }
+	cmd.WaitDelay = time.Second
+	return func() { _ = killGroup(cmd) }
+}
+
+func killGroup(cmd *exec.Cmd) error {
+	if cmd.Process == nil || cmd.Process.Pid <= 0 {
+		return os.ErrProcessDone
+	}
+	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return err
+	}
+	return os.ErrProcessDone
+}
 
 func pinExecutable(cmd *exec.Cmd, binary *os.File) {
 	cmd.Path = "/proc/self/fd/3"
