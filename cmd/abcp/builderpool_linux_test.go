@@ -192,7 +192,16 @@ func TestServeRegistersARealBuilderAndAnotherWallExitsIt(t *testing.T) {
 	data, _ := os.ReadFile(os.Args[0])
 	writeCLIFile(t, binary, data, 0o755)
 	home, builds, bBuilds := filepath.Join(root, "home"), filepath.Join(root, "builds"), filepath.Join(root, "b-builds")
-	for _, dir := range []string{home, filepath.Join(home, ".nvm"), builds, bBuilds, filepath.Join(root, "b-run"), filepath.Join(root, "b-state"), filepath.Join(root, "serve")} {
+	// The builder's runtime folder is tmpfs, as abcp builder requires.
+	shm, err := os.MkdirTemp("/dev/shm", "abcp-pool-")
+	var stat syscall.Statfs_t
+	if err != nil || syscall.Statfs(shm, &stat) != nil || stat.Type != 0x01021994 {
+		t.Skip("no tmpfs at /dev/shm for the builder's runtime folder")
+	}
+	t.Cleanup(func() { os.RemoveAll(shm) })
+	os.Chmod(shm, 0o755)
+	bRun := filepath.Join(shm, "b-run")
+	for _, dir := range []string{home, filepath.Join(home, ".nvm"), builds, bBuilds, bRun, filepath.Join(root, "b-state"), filepath.Join(root, "serve")} {
 		os.MkdirAll(dir, 0o700)
 	}
 	wall, _ := json.Marshal(runctl.BuildWallFileV1{SchemaVersion: 1, Bwrap: bwrap, BuildsRoot: builds, Home: home, System: []string{"/usr", "/etc"},
@@ -224,19 +233,19 @@ func TestServeRegistersARealBuilderAndAnotherWallExitsIt(t *testing.T) {
 	// The builder's own files, as root's boot script leaves them; its wall file has serve's bytes.
 	builderWall := filepath.Join(root, "b-state", "build-wall.json")
 	writeCLIFile(t, builderWall, wall, 0o600)
-	writeCLIFile(t, filepath.Join(root, "b-run", "pool.credential"), []byte(credential+"\n"), 0o400)
-	writeCLIFile(t, filepath.Join(root, "b-run", "instance.json"), []byte(`{"schema_version":1,"instance_id":"i-0123456789abcdef0","private_ip":"127.0.0.1","market":"spot"}`), 0o644)
+	writeCLIFile(t, filepath.Join(bRun, "pool.credential"), []byte(credential+"\n"), 0o400)
+	writeCLIFile(t, filepath.Join(bRun, "instance.json"), []byte(`{"schema_version":1,"instance_id":"i-0123456789abcdef0","private_ip":"127.0.0.1","market":"spot"}`), 0o644)
 	ralphex := filepath.Join(root, "ralphex")
 	writeCLIFile(t, ralphex, []byte("#!/bin/sh\n"), 0o755)
-	for _, path := range []string{home, filepath.Join(home, ".nvm"), bBuilds, filepath.Join(root, "b-run"), filepath.Join(root, "b-state"), builderWall,
-		filepath.Join(root, "b-run", "pool.credential"), filepath.Join(root, "b-run", "instance.json")} {
+	for _, path := range []string{home, filepath.Join(home, ".nvm"), bBuilds, bRun, filepath.Join(root, "b-state"), builderWall,
+		filepath.Join(bRun, "pool.credential"), filepath.Join(bRun, "instance.json")} {
 		os.Chown(path, uid, uid)
 	}
 	runBuilder := func(wallFile string) (*exec.Cmd, *lockedBuffer, chan int) {
 		args := []string{"--dev-bind", "/", "/", "--bind", bBuilds, builds, "--", binary, "-test.run=^TestBuilderSubprocess$", "--",
-			"--controller", listen, "--server-key-sha256", pin, "--credential-file", filepath.Join(root, "b-run", "pool.credential"),
-			"--instance-file", filepath.Join(root, "b-run", "instance.json"), "--wall-file", wallFile, "--sync-manifest-file", filepath.Join(root, "manifest.json"),
-			"--slots", "2", "--ralphex", ralphex, "--runtime-dir", filepath.Join(root, "b-run"), "--state-dir", filepath.Join(root, "b-state")}
+			"--controller", listen, "--server-key-sha256", pin, "--credential-file", filepath.Join(bRun, "pool.credential"),
+			"--instance-file", filepath.Join(bRun, "instance.json"), "--wall-file", wallFile, "--sync-manifest-file", filepath.Join(root, "manifest.json"),
+			"--slots", "2", "--ralphex", ralphex, "--runtime-dir", bRun, "--state-dir", filepath.Join(root, "b-state")}
 		command := exec.Command(bwrap, args...)
 		command.Env = []string{"ABCP_BUILDER_TEST=1", "PATH=/usr/bin:/bin", "HOME=" + home}
 		command.Dir = "/"
@@ -272,7 +281,7 @@ func TestServeRegistersARealBuilderAndAnotherWallExitsIt(t *testing.T) {
 	var state map[string]any
 	waitState := time.Now().Add(10 * time.Second)
 	for state["registered"] != true && time.Now().Before(waitState) {
-		data, _ := os.ReadFile(filepath.Join(root, "b-run", "state.json"))
+		data, _ := os.ReadFile(filepath.Join(bRun, "state.json"))
 		json.Unmarshal(data, &state)
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -286,7 +295,7 @@ func TestServeRegistersARealBuilderAndAnotherWallExitsIt(t *testing.T) {
 	otherWall := filepath.Join(root, "b-state", "other-wall.json")
 	writeCLIFile(t, otherWall, append(append([]byte{}, wall...), '\n'), 0o600)
 	os.Chown(otherWall, uid, uid)
-	instance := filepath.Join(root, "b-run", "instance.json")
+	instance := filepath.Join(bRun, "instance.json")
 	writeCLIFile(t, instance, []byte(`{"schema_version":1,"instance_id":"i-0123456789abcdef1","private_ip":"127.0.0.1","market":"spot"}`), 0o644)
 	_, otherLog, otherExit := runBuilder(otherWall)
 	select {

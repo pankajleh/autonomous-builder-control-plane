@@ -189,6 +189,9 @@ func Start(ctx context.Context, cfg Config) (*Builder, error) {
 			return nil, err
 		}
 	}
+	if err := requireTmpfs(cfg.RuntimeDir); err != nil {
+		return nil, err
+	}
 	b.runtimeRun, b.stateRun = filepath.Join(cfg.RuntimeDir, "runs"), filepath.Join(cfg.StateDir, "runs")
 	for _, dir := range []string{b.runtimeRun, b.stateRun} {
 		if err := privateFolder(dir); err != nil {

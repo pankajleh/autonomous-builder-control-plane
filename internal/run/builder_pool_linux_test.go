@@ -123,6 +123,18 @@ func shortTemp(t *testing.T, prefix string) string {
 	return dir
 }
 
+// shmDir answers a new folder on tmpfs (/dev/shm), as a builder's runtime folder must be, or skips.
+func shmDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/dev/shm", "abcp-builder-test-")
+	var stat syscall.Statfs_t
+	if err != nil || syscall.Statfs(dir, &stat) != nil || stat.Type != 0x01021994 {
+		t.Skip("no tmpfs at /dev/shm for the builder's runtime folder")
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
 func writePrivate(t *testing.T, path, content string, mode os.FileMode) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
@@ -166,7 +178,8 @@ func startPool(t *testing.T, f *runctl.DispatchFixture) *pool {
 	t.Cleanup(func() { server.Close() })
 	// The builder: its own runtime and state folders, root's files, the same wall file as the run's.
 	b := filepath.Join(root, "b")
-	for _, dir := range []string{b, filepath.Join(b, "run"), filepath.Join(b, "state"), filepath.Join(b, "builds")} {
+	runtimeDir := filepath.Join(shmDir(t), "run")
+	for _, dir := range []string{b, runtimeDir, filepath.Join(b, "state"), filepath.Join(b, "builds")} {
 		os.MkdirAll(dir, 0o700)
 	}
 	writePrivate(t, filepath.Join(b, "instance.json"), `{"schema_version":1,"instance_id":"i-0123456789abcdef0","private_ip":"127.0.0.1","market":"spot"}`, 0o644)
@@ -180,7 +193,7 @@ func startPool(t *testing.T, f *runctl.DispatchFixture) *pool {
 	builderLog := &syncBuffer{}
 	started, err := builder.Start(context.Background(), builder.Config{
 		CredentialFile: filepath.Join(b, "pool.credential"), InstanceFile: filepath.Join(b, "instance.json"), WallFile: f.WallFile,
-		SyncManifestFile: filepath.Join(b, "sync.json"), Slots: 2, Ralphex: []string{f.Ralphex}, RuntimeDir: filepath.Join(b, "run"), StateDir: filepath.Join(b, "state"),
+		SyncManifestFile: filepath.Join(b, "sync.json"), Slots: 2, Ralphex: []string{f.Ralphex}, RuntimeDir: runtimeDir, StateDir: filepath.Join(b, "state"),
 		Log: builderLog, Workspace: doubleWorkspace{root: filepath.Join(b, "builds")}, Getuid: func() int { return uid },
 		Probe: func(context.Context, *runctl.Wall, []string) error { return nil },
 		Dialer: builderproto.DialerFunc(func(ctx context.Context) (net.Conn, error) {

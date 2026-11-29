@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -86,7 +87,7 @@ func newWorld(t *testing.T, bwrap string, script string) *world {
 	t.Helper()
 	root := t.TempDir()
 	w := &world{root: root, builds: filepath.Join(root, "builds"), home: filepath.Join(root, "home"), tools: filepath.Join(root, "home", ".nvm"),
-		reads: filepath.Join(root, "vendor", "versions"), runtime: filepath.Join(root, "run"), state: filepath.Join(root, "state"), wallFile: filepath.Join(root, "build-wall.json")}
+		reads: filepath.Join(root, "vendor", "versions"), runtime: filepath.Join(shmDir(t), "run"), state: filepath.Join(root, "state"), wallFile: filepath.Join(root, "build-wall.json")}
 	for _, dir := range []string{w.home, w.tools, w.reads, filepath.Join(root, "vendor", "node"), filepath.Join(root, "bin")} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
@@ -123,6 +124,24 @@ func newWorld(t *testing.T, bwrap string, script string) *world {
 	os.WriteFile(filepath.Join(w.readPath, "index.html"), []byte("<p>the app's earlier version</p>\n"), 0o600)
 	os.Symlink("index.html", filepath.Join(w.readPath, "home.html"))
 	return w
+}
+
+// shmDir answers a new folder on tmpfs (/dev/shm), as a builder's runtime folder must be, or skips.
+func shmDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/dev/shm", "abcp-builder-test-")
+	if err != nil || !isTmpfs(t, dir) {
+		t.Skip("no tmpfs at /dev/shm for the builder's runtime folder")
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
+// isTmpfs reports whether path is on tmpfs.
+func isTmpfs(t *testing.T, path string) bool {
+	t.Helper()
+	var stat syscall.Statfs_t
+	return syscall.Statfs(path, &stat) == nil && stat.Type == 0x01021994
 }
 
 func writeSmall(t *testing.T, path, content string, mode os.FileMode) {
@@ -921,5 +940,19 @@ func TestAReleaseDuringPrepareLeavesNothingAndTheBuilderStartsAgain(t *testing.T
 	<-time.After(100 * time.Millisecond)
 	if _, err := Start(context.Background(), w.config(&syncBuffer{})); err != nil {
 		t.Fatalf("the builder does not start again: %v", err)
+	}
+}
+
+// Stream B's review, finding 5: the runtime folder, where the lane's sign-in is made, was not checked to be tmpfs.
+func TestTheRuntimeFolderMustBeTmpfs(t *testing.T) {
+	w := newWorld(t, "", "")
+	config := w.config(&syncBuffer{})
+	onDisk := filepath.Join(t.TempDir(), "run")
+	if isTmpfs(t, filepath.Dir(onDisk)) {
+		t.Skip("the test's temporary folder is tmpfs here")
+	}
+	config.RuntimeDir, config.StateFile, config.NoticeFile = onDisk, "", ""
+	if _, err := Start(context.Background(), config); err == nil || !strings.Contains(err.Error(), "tmpfs") {
+		t.Fatalf("a runtime folder on disk: %v", err)
 	}
 }

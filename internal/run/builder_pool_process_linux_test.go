@@ -150,16 +150,18 @@ func TestARealBuilderProcessRunsTheEngineInItsWallAsALocalWallDoes(t *testing.T)
 	bwrap := requireRealBwrap(t)
 	bin := buildAbcp(t, shortTemp(t, "abcp-bin"))
 	t.Setenv("PATH", "/usr/bin:/bin")
-	builderPaths := func(f *runctl.DispatchFixture) []string {
-		return []string{"builder-runtime " + filepath.Join(f.Root, "b-run"), "builder-state " + filepath.Join(f.Root, "b-state"),
-			"builder-credential " + filepath.Join(f.Root, "b-run", "pool.credential")}
+	// The builder's runtime folder is tmpfs, as abcp builder requires.
+	bRun := filepath.Join(shmDir(t), "b-run")
+	os.Chmod(filepath.Dir(bRun), 0o755)
+	builderPaths := func(f *runctl.DispatchFixture, runtime string) []string {
+		return []string{"builder-runtime " + runtime, "builder-state " + filepath.Join(f.Root, "b-state"), "builder-credential " + filepath.Join(runtime, "pool.credential")}
 	}
 	base := runctl.NewDispatchFixture(t, bwrap, "#!/bin/sh\nexit 0\n", nil)
-	shared := shareRalphex(t, base, canaryScript(base, builderPaths(base)))
+	shared := shareRalphex(t, base, canaryScript(base, builderPaths(base, bRun)))
 	remote := base.Another(t, "run-remote", "", shared)
 	// The same script in a local wall, for its report.
 	localBase := runctl.NewDispatchFixture(t, bwrap, "#!/bin/sh\nexit 0\n", nil)
-	local := localBase.Another(t, "run-local", "", shareRalphex(t, localBase, canaryScript(localBase, builderPaths(localBase))))
+	local := localBase.Another(t, "run-local", "", shareRalphex(t, localBase, canaryScript(localBase, builderPaths(localBase, filepath.Join(localBase.Root, "b-run")))))
 
 	openTo(bin)
 	uid := os.Getuid()
@@ -167,7 +169,7 @@ func TestARealBuilderProcessRunsTheEngineInItsWallAsALocalWallDoes(t *testing.T)
 		uid = 1000
 	}
 	// The builder's files, as root's boot script leaves them, and its own builds root bound over the wall's.
-	bBuilds, bRun, bState := filepath.Join(base.Root, "b-builds"), filepath.Join(base.Root, "b-run"), filepath.Join(base.Root, "b-state")
+	bBuilds, bState := filepath.Join(base.Root, "b-builds"), filepath.Join(base.Root, "b-state")
 	for _, dir := range []string{bBuilds, bRun, bState} {
 		os.MkdirAll(dir, 0o700)
 	}
