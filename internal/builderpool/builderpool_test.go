@@ -481,7 +481,8 @@ func TestReservationsPackTheBusiestBuilderAndAnswerNoBuilderWhenAllAreBusy(t *te
 	if _, err := h.reserve("run-5"); noBuilderReason(err) != ReasonAllBusy {
 		t.Fatalf("all busy: %v", err)
 	}
-	if !strings.Contains(h.log.String(), "no_builder run=run-5 reason=all_busy free=0") {
+	// A waiting run asks every 250 ms: all_busy is answered, never logged.
+	if strings.Contains(h.log.String(), "no_builder run=run-5") {
 		t.Fatalf("log:\n%s", h.log)
 	}
 }
@@ -754,7 +755,7 @@ func writePoolFile(t *testing.T, edit func(map[string]any)) (string, string) {
 	return path, pin
 }
 
-func TestThePoolFileLoadsAndRefusesWhatPR2CannotDo(t *testing.T) {
+func TestThePoolFileLoadsAndRefusesWhatItMustNot(t *testing.T) {
 	path, pin := writePoolFile(t, nil)
 	pool, err := Load(path, []string{"claude-own"})
 	if err != nil {
@@ -767,7 +768,8 @@ func TestThePoolFileLoadsAndRefusesWhatPR2CannotDo(t *testing.T) {
 		t.Fatal("allowed_peers")
 	}
 	refused := map[string]func(map[string]any){
-		"dispatch true":    func(f map[string]any) { f["dispatch"] = true },
+		"a bad account":    func(f map[string]any) { f["dispatch_accounts"] = []string{"qa user"} },
+		"an account twice": func(f map[string]any) { f["dispatch_accounts"] = []string{"qa-user-1", "qa-user-1"} },
 		"a wildcard":       func(f map[string]any) { f["listen"] = "0.0.0.0:18890" },
 		"a public address": func(f map[string]any) { f["listen"] = "8.8.8.8:18890" },
 		"no port":          func(f map[string]any) { f["listen"] = "10.40.0.5" },
@@ -789,13 +791,73 @@ func TestThePoolFileLoadsAndRefusesWhatPR2CannotDo(t *testing.T) {
 		if err == nil {
 			t.Errorf("%s was accepted", name)
 		}
-		if name == "dispatch true" && !errors.Is(err, ErrDispatchNotYet) {
-			t.Errorf("dispatch true: %v", err)
-		}
 	}
 	os.Chmod(path, 0o644)
 	if _, err := Load(path, nil); err == nil {
 		t.Error("a pool file others can read was accepted")
+	}
+	// PR 3 accepts dispatch, limited to the accounts dispatch_accounts names or not.
+	dispatching, _ := writePoolFile(t, func(f map[string]any) {
+		f["dispatch"], f["dispatch_accounts"] = true, []string{"repo-c-user-qa"}
+	})
+	if pool, err := Load(dispatching, nil); err != nil || !pool.File.Dispatch || len(pool.File.DispatchAccounts) != 1 {
+		t.Fatalf("dispatch true: %+v %v", pool.File, err)
+	}
+	many := make([]string, MaxDispatchAccounts+1)
+	for index := range many {
+		many[index] = fmt.Sprintf("account-%d", index)
+	}
+	tooMany, _ := writePoolFile(t, func(f map[string]any) { f["dispatch"], f["dispatch_accounts"] = true, many })
+	if _, err := Load(tooMany, nil); err == nil {
+		t.Error("more accounts than dispatch_accounts may name were accepted")
+	}
+}
+
+// dispatch_accounts, when it names any, limits builders to the runs made for those accounts; without it any
+// dispatchable run may take one.
+func TestOnlyTheRunsOfTheAccountsDispatchAccountsNamesTakeABuilder(t *testing.T) {
+	h := start(t, func(c *Config) { c.Pool.File.DispatchAccounts = []string{"repo-c-user-qa"} })
+	if b, _ := h.connect(goodHello("i-0123456789abcdef0")); b == nil {
+		t.Fatalf("refused:\n%s", h.log)
+	}
+	reserve := func(runID, account string) (builderproto.Lease, error) {
+		client, _ := NewClient(h.socket(), strings.Repeat("1", 64))
+		return client.Reserve(context.Background(), builderproto.Reserve{RunID: runID, Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("2", 64), Account: account})
+	}
+	for _, account := range []string{"repo-c-user-other", ""} {
+		if _, err := reserve("run-other-"+fmt.Sprint(len(account)), account); noBuilderReason(err) != ReasonAccount {
+			t.Fatalf("account %q: %v", account, err)
+		}
+	}
+	if !builderproto.PermanentNoBuilder[ReasonAccount] || builderproto.PermanentNoBuilder[ReasonAllBusy] {
+		t.Fatal("an account not named holds for the run's whole life; all builders busy does not")
+	}
+	lease, err := reserve("run-qa", "repo-c-user-qa")
+	if err != nil {
+		t.Fatalf("the named account's run: %v", err)
+	}
+	lease.Release(context.Background())
+	if !strings.Contains(h.log.String(), "reason=account") || !strings.Contains(h.log.String(), "dispatch_accounts=1") {
+		t.Fatalf("log:\n%s", h.log)
+	}
+	// Without the list, any account's run takes one.
+	open := start(t, nil)
+	if b, _ := open.connect(goodHello("i-0123456789abcdef1")); b == nil {
+		t.Fatalf("refused:\n%s", open.log)
+	}
+	client, _ := NewClient(open.socket(), strings.Repeat("1", 64))
+	if _, err := client.Reserve(context.Background(), builderproto.Reserve{RunID: "run-any", Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("2", 64), Account: "repo-c-user-other"}); err != nil {
+		t.Fatalf("without dispatch_accounts: %v", err)
+	}
+	// All builders busy is not logged at every ask.
+	if _, err := open.reserve("run-busy-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := open.reserve("run-busy-2"); noBuilderReason(err) != ReasonAllBusy {
+		t.Fatalf("a full pool: %v", err)
+	}
+	if strings.Contains(open.log.String(), "reason=all_busy") {
+		t.Fatalf("all_busy was logged:\n%s", open.log)
 	}
 }
 

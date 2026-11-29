@@ -178,10 +178,11 @@ func codexAPIKeySignIn(path, key string) (*builderproto.SignInSpec, error) {
 }
 
 // acquireSlotOrBuilder looks for a free local slot first, then a builder slot, every 250 ms (§6.1): at low load a run
-// stays local, and costs no machine time.
+// stays local, and costs no machine time. A no_builder that holds for the run's whole life (the pool off, its lane not
+// pooled, its account not one dispatch_accounts names) makes it wait for a local slot only, asking serve no more.
 func (r *Runner) acquireSlotOrBuilder(ctx context.Context, parallel int) (*executionSlots, builderproto.Lease, error) {
 	reserve := builderproto.Reserve{RunID: r.governed.RunID(), Lane: r.governed.Executor().Lane,
-		RepositoryIdentityDigest: runtimecatalog.RepositoryIdentityDigest(r.governed.Repository().Identity)}
+		RepositoryIdentityDigest: runtimecatalog.RepositoryIdentityDigest(r.governed.Repository().Identity), Account: runAccount(r.governed.Plan().Path)}
 	for {
 		slots, err := tryExecutionSlots(ctx, r.governed.Repository().Path, parallel)
 		if err != nil || slots != nil {
@@ -195,12 +196,54 @@ func (r *Runner) acquireSlotOrBuilder(ctx context.Context, parallel int) (*execu
 		if !errors.As(err, &none) {
 			return nil, nil, err
 		}
+		if builderproto.PermanentNoBuilder[none.Reason] {
+			slots, err := acquireExecutionSlots(ctx, r.governed.Repository().Path, parallel, !r.governed.Worktree().Enabled)
+			return slots, nil, err
+		}
 		select {
 		case <-ctx.Done():
 			return nil, nil, context.Cause(ctx)
 		case <-time.After(builderSlotPoll):
 		}
 	}
+}
+
+// maxAccountPlanBytes bounds the governed plan read for its account.
+const maxAccountPlanBytes = 4 << 20
+
+// runAccount answers whom the run is for: the subject ID of its admission's delegated actor, from the "Delegated actor"
+// line admission writes in the governed plan's header (runadmission.admissionPlan: "- Delegated actor: `<id>`
+// (`<type>`)"), before its first task. The plan is the run's pinned authority (its SHA-256 is the manifest's). A plan
+// that names none, or names one twice, answers "".
+func runAccount(plan string) string {
+	file, err := os.Open(plan)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxAccountPlanBytes))
+	if err != nil {
+		return ""
+	}
+	account, found := "", 0
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "### ") {
+			break
+		}
+		rest, ok := strings.CutPrefix(line, "- Delegated actor: `")
+		if !ok {
+			continue
+		}
+		id, kind, ok := strings.Cut(rest, "` (`")
+		if !ok || !strings.HasSuffix(kind, "`)") || id == "" || strings.ContainsAny(id, "` ") {
+			return ""
+		}
+		account, found = id, found+1
+	}
+	if found != 1 {
+		return ""
+	}
+	return account
 }
 
 // dispatchSpec describes the run's prepared folder for its builder (§4.2), reading every file it sends with the same

@@ -1581,4 +1581,9 @@ func TestAdmissionTellsLaunchedRunsHowManyMayRunAtOnce(t *testing.T) {
 	if args := one.runArgs([]string{"run"}); !reflect.DeepEqual(args, []string{"run"}) {
 		t.Fatalf("one run at a time adds %#v", args)
 	}
+	// With the builder pool's dispatch on, every launched run is given its socket; without it, nothing changes.
+	one.SetBuilderDispatchSocket("/service/builders/dispatch.sock")
+	if args := one.runArgs([]string{"run"}); !reflect.DeepEqual(args, []string{"run", "--builder-dispatch-socket", "/service/builders/dispatch.sock"}) {
+		t.Fatalf("with the pool's dispatch: %#v", args)
+	}
 }

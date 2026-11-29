@@ -51,21 +51,27 @@ type PoolFileV1 struct {
 	SlotsPerBuilder  int    `json:"slots_per_builder"`
 	// Lanes are the API-key engine lanes whose builds may go to a builder; never an account lane.
 	Lanes []string `json:"lanes"`
-	// Dispatch sends builds to builders. PR 2 refuses true: its builds would bring nothing back.
+	// Dispatch sends builds to builders (builder pool PR 3: their branch, progress and session logs come back).
 	Dispatch bool `json:"dispatch"`
+	// DispatchAccounts, when it names any, limits dispatch to the runs made for those accounts: the delegated actor's
+	// subject ID of the run's admission (Repo C's user ID of the person the build is for, as the admission plan's
+	// "Delegated actor" line records it). Absent or empty, any dispatchable run may go to a builder. The live rollout
+	// names QA's own account first.
+	DispatchAccounts []string `json:"dispatch_accounts,omitempty"`
 }
+
+// MaxDispatchAccounts bounds dispatch_accounts.
+const MaxDispatchAccounts = 64
 
 // Pool is a loaded, checked pool file with its key and credentials.
 type Pool struct {
+	// File is the pool file as it loaded.
 	File        PoolFileV1
 	Key         ed25519.PrivateKey
 	KeySHA256   string
 	Credentials [][]byte
 	Peers       builderproto.PeerCheck
 }
-
-// ErrDispatchNotYet says the pool file asks for dispatch, which PR 3 brings.
-var ErrDispatchNotYet = errors.New(`"dispatch": true is not accepted yet: a build on a builder brings nothing back until PR 3`)
 
 // Load reads and checks the pool file, its key and its credentials. accountLanes are refused in lanes.
 func Load(path string, accountLanes []string) (Pool, error) {
@@ -83,8 +89,15 @@ func Load(path string, accountLanes []string) (Pool, error) {
 	if file.SchemaVersion != 1 {
 		return Pool{}, errors.New("pool file schema_version must be 1")
 	}
-	if file.Dispatch {
-		return Pool{}, ErrDispatchNotYet
+	if len(file.DispatchAccounts) > MaxDispatchAccounts {
+		return Pool{}, fmt.Errorf("dispatch_accounts must name at most %d accounts", MaxDispatchAccounts)
+	}
+	accounts := map[string]bool{}
+	for _, account := range file.DispatchAccounts {
+		if serviceapi.ValidatePrincipalID(account) != nil || accounts[account] {
+			return Pool{}, errors.New("dispatch_accounts must name each account once, as an admission's delegated actor names it")
+		}
+		accounts[account] = true
 	}
 	if err := checkListen(file.Listen); err != nil {
 		return Pool{}, err

@@ -20,6 +20,7 @@ import (
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/enginelane"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/runtimecatalog"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/serviceapi"
 )
 
 // No-builder reasons (§3.7).
@@ -30,6 +31,8 @@ const (
 	ReasonAllBusy        = "all_busy"
 	ReasonNotOwner       = "not_owner"
 	ReasonHeld           = "held"
+	// ReasonAccount: the pool file's dispatch_accounts does not name the run's account.
+	ReasonAccount = "account"
 )
 
 var instancePattern = regexp.MustCompile(`^i-([0-9a-f]{8}|[0-9a-f]{17})$`)
@@ -178,8 +181,8 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	if stale > 0 {
 		fmt.Fprintf(cfg.Log, "abcp builder pool stale_leases=%d kept in %s (generation %d fences them)\n", stale, filepath.Join(FolderName, previousLeasesName), generation-1)
 	}
-	fmt.Fprintf(cfg.Log, "abcp builder pool ready=true listen=%s key_sha256=%s max_builders=%d dispatch=%t generation=%d\n",
-		s.listener.Addr(), cfg.Pool.KeySHA256, cfg.Pool.File.MaxBuilders, cfg.Dispatch, generation)
+	fmt.Fprintf(cfg.Log, "abcp builder pool ready=true listen=%s key_sha256=%s max_builders=%d dispatch=%t dispatch_accounts=%d generation=%d\n",
+		s.listener.Addr(), cfg.Pool.KeySHA256, cfg.Pool.File.MaxBuilders, cfg.Dispatch, len(cfg.Pool.File.DispatchAccounts), generation)
 	s.wg.Add(2)
 	go s.acceptBuilders()
 	go s.refreshFacts()
@@ -730,7 +733,8 @@ func (s *Server) serveRun(raw net.Conn) {
 	_ = raw.SetReadDeadline(time.Time{})
 	reserve, ok := frame.Message.(*builderproto.Reserve)
 	if !ok || runtimecatalog.ValidateIdentifier(reserve.RunID) != nil || !builderproto.ValidDigest(reserve.OwnerLeaseID) ||
-		!enginelane.ValidName(reserve.Lane) || !builderproto.ValidDigest(reserve.RepositoryIdentityDigest) {
+		!enginelane.ValidName(reserve.Lane) || !builderproto.ValidDigest(reserve.RepositoryIdentityDigest) ||
+		reserve.Account != "" && serviceapi.ValidatePrincipalID(reserve.Account) != nil {
 		raw.Close()
 		return
 	}
@@ -747,7 +751,11 @@ func (s *Server) serveRun(raw net.Conn) {
 	reason, l := s.reserve(reserve, pid, conn)
 	if l == nil {
 		free := s.freeSlots()
-		s.logf("abcp builder pool no_builder run=%s reason=%s free=%d", reserve.RunID, reason, free)
+		// A run waiting for a slot asks every 250 ms while every builder is busy or none is registered: those answers are
+		// not logged, or the log would hold four lines a second for each waiting run.
+		if reason != ReasonAllBusy && reason != ReasonNoneRegistered {
+			s.logf("abcp builder pool no_builder run=%s reason=%s free=%d", reserve.RunID, reason, free)
+		}
 		conn.CloseAfter(&builderproto.NoBuilder{Reason: reason, Free: free}, 5*time.Second)
 		return
 	}
@@ -786,6 +794,15 @@ func (s *Server) reserve(request *builderproto.Reserve, pid int, conn *builderpr
 	}
 	if !pooled {
 		return ReasonLane, nil
+	}
+	if accounts := s.cfg.Pool.File.DispatchAccounts; len(accounts) > 0 {
+		named := false
+		for _, account := range accounts {
+			named = named || request.Account != "" && account == request.Account
+		}
+		if !named {
+			return ReasonAccount, nil
+		}
 	}
 	if err := s.cfg.OwnerCheck(request.RunID, request.OwnerLeaseID, pid); err != nil {
 		return ReasonNotOwner, nil

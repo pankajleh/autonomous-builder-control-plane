@@ -52,6 +52,10 @@ func startBuilderPool(ctx context.Context, path, serviceRoot string, wall *runct
 	if err != nil {
 		return notReady(err.Error())
 	}
+	if pool.File.Dispatch {
+		// Runs launched from now on may take a builder slot when no local one is free.
+		admissions.SetBuilderDispatchSocket(builderpool.SocketPath(serviceRoot))
+	}
 	return server
 }
 
