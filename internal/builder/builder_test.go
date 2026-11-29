@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/activity"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
 	runctl "github.com/pankajleh/autonomous-builder-control-plane/internal/run"
 )
@@ -170,6 +171,16 @@ type fakeServe struct {
 	window *builderproto.Window
 	frames chan builderproto.Frame
 	silent atomic.Bool
+
+	mu      sync.Mutex
+	brought []builderproto.Frame
+}
+
+// broughtBack answers the frames of what the builder brought back so far.
+func (f *fakeServe) broughtBack() []builderproto.Frame {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]builderproto.Frame(nil), f.brought...)
 }
 
 type served struct {
@@ -262,6 +273,21 @@ func (f *fakeServe) read() {
 			// serve's run gives the credit back as it keeps the output.
 			_ = f.conn.Send(&builderproto.Credit{Ref: message.Ref, Stream: message.Stream, Bytes: int64(len(frame.Body))}, nil)
 			f.frames <- frame
+		case *builderproto.Fetch, *builderproto.Data, *builderproto.End, *builderproto.Append:
+			// What the builder brings back: kept, each chunk credited, each fetch answered applied.
+			f.mu.Lock()
+			f.brought = append(f.brought, frame)
+			f.mu.Unlock()
+			switch message := message.(type) {
+			case *builderproto.Fetch:
+				_ = f.conn.Send(&builderproto.Fetched{Ref: message.Ref, Seq: message.Seq, Head: message.Head}, nil)
+			case *builderproto.Data:
+				_ = f.conn.Send(&builderproto.Credit{Ref: message.Ref, Stream: message.Stream, Bytes: int64(len(frame.Body))}, nil)
+			case *builderproto.Append:
+				if len(frame.Body) > 0 {
+					_ = f.conn.Send(&builderproto.Credit{Ref: message.Ref, Stream: builderproto.AppendStream(message.Kind, message.Name), Bytes: int64(len(frame.Body))}, nil)
+				}
+			}
 		default:
 			f.frames <- frame
 		}
@@ -671,7 +697,7 @@ type stubWorkspace struct{}
 func (stubWorkspace) Folder(spec builderproto.Dispatch) string { return spec.RunFolder }
 
 func (stubWorkspace) Prepare(ctx context.Context, staged Staged) ([]string, map[string]any, error) {
-	if err := MakeFolder(ctx, staged.Spec.RunFolder, staged); err != nil {
+	if err := PrepareFolder(ctx, staged.Spec.RunFolder, staged); err != nil {
 		return nil, nil, err
 	}
 	if _, err := StageMounts(staged); err != nil {
@@ -680,9 +706,16 @@ func (stubWorkspace) Prepare(ctx context.Context, staged Staged) ([]string, map[
 	return []string{}, map[string]any{"kind": "test"}, nil
 }
 
-func (stubWorkspace) Command(_ builderproto.Dispatch, argv []string, cwd string) ([]string, string) {
-	return argv, cwd
+func (stubWorkspace) Command(_ builderproto.Dispatch, argv []string, cwd string, env []string) ([]string, string, []string) {
+	return argv, cwd, env
 }
+
+func (stubWorkspace) Observer() activity.ObserverWall { return unwalled{} }
+
+// unwalled is an observer wall of no wall: the test's reads of the run's folder run as they are.
+type unwalled struct{}
+
+func (unwalled) ObserverArgs([]string, []string, bool) ([]string, error) { return []string{}, nil }
 
 func (stubWorkspace) Remove(spec builderproto.Dispatch) error { return removeTree(spec.RunFolder) }
 
@@ -989,5 +1022,128 @@ func TestAReleaseOfADroppedDispatchSaysWhetherItsFolderIsGone(t *testing.T) {
 	_ = f.conn.Send(&builderproto.Release{Ref: builderproto.Ref{DispatchID: strings.Repeat("9", 32), Epoch: 1}}, nil)
 	if released := expect[*builderproto.Released](f); !released.Removed {
 		t.Fatal("a release of a dispatch never held said not removed")
+	}
+}
+
+// committingRalphex works in the run's repository as Ralphex does: a worktree on the run's branch, two commits, its
+// progress file appended to as it goes, and a session log in the staged session folder ($SESSIONS: the test's stand-in
+// for the wall's bind).
+const committingRalphex = `#!/bin/sh
+branch=
+while [ "$#" -gt 0 ]; do case "$1" in --branch) branch=$2; shift 2 ;; *) shift ;; esac; done
+root=$(git rev-parse --show-toplevel) || exit 24
+mkdir -p "$root/.ralphex/progress"
+progress="$root/.ralphex/progress/progress-plan.txt"
+printf '# progress\nstarted\n' >> "$progress"
+git worktree add -q -b "$branch" "$root/.ralphex/worktrees/$branch" HEAD || exit 26
+cd "$root/.ralphex/worktrees/$branch" || exit 27
+echo one > one.txt && git add one.txt && git -c user.name=E -c user.email=e@example.test commit -qm one || exit 28
+printf 'one done\n' >> "$progress"
+sleep 1
+echo two > two.txt && git add two.txt && git -c user.name=E -c user.email=e@example.test commit -qm two || exit 29
+printf 'two done\n' >> "$progress"
+mkdir -p "$SESSIONS/2026/11/29" && printf '{"turn":1}\n' > "$SESSIONS/2026/11/29/rollout.jsonl"
+`
+
+// PR 3: while the engine's command runs, and once more before exit, the builder fetches the run's branch into a
+// shadow repository outside the run folder and sends what is new as a bundle on the last applied commit, reports the
+// worktree, and sends the progress file and the session log as appends; an applied fetch leaves its brought-back mark,
+// and move_ref moves the review base.
+func TestABuildersWorkComesBackAsBundlesAndAppends(t *testing.T) {
+	w := newWorld(t, "", committingRalphex)
+	config := w.config(&syncBuffer{})
+	config.Workspace = stubWorkspace{}
+	config.Timing.FetchEvery, config.Timing.ReportEvery, config.Timing.FinalWait = 100*time.Millisecond, 100*time.Millisecond, 5*time.Second
+	s := serveBuilder(t, config, nil)
+	f := s.next(t)
+	j := newJob(t, w, "run-commits")
+	f.send(j)
+	expect[*builderproto.Prepared](f)
+	start := w.start(j.spec, "--branch", j.spec.Repository.RunBranch)
+	staging := filepath.Join(w.state, "runs", runKey(j.spec.RunID))
+	start.Env = append(start.Env, "SESSIONS="+filepath.Join(staging, "folders", builderproto.RoleSessions))
+	_ = f.conn.Send(start, nil)
+	_, exit := f.output()
+	if exit.Outcome != "succeeded" {
+		t.Fatalf("exit = %#v\n%s", exit, s.log)
+	}
+	repository := filepath.Join(j.spec.RunFolder, "repo")
+	head := git(t, repository, "rev-parse", "refs/heads/"+j.spec.Repository.RunBranch)
+	if exit.Head != head {
+		t.Fatalf("exit's head = %q, want %s", exit.Head, head)
+	}
+	// The bundles, each on the last applied commit, end at the branch's head; the shadow is outside the run folder.
+	var fetches []*builderproto.Fetch
+	bundles := map[string]*bytes.Buffer{}
+	appends := map[string]*bytes.Buffer{}
+	for _, frame := range f.broughtBack() {
+		switch message := frame.Message.(type) {
+		case *builderproto.Fetch:
+			fetches = append(fetches, message)
+		case *builderproto.Data:
+			if bundles[message.Stream] == nil {
+				bundles[message.Stream] = &bytes.Buffer{}
+			}
+			bundles[message.Stream].Write(frame.Body)
+		case *builderproto.Append:
+			key := message.Kind + "/" + message.Name
+			if appends[key] == nil {
+				appends[key] = &bytes.Buffer{}
+			}
+			if message.Offset != int64(appends[key].Len()) || message.PrefixSHA256 != digest(appends[key].Bytes()) {
+				t.Fatalf("an append of %s at %d after %d bytes", key, message.Offset, appends[key].Len())
+			}
+			appends[key].Write(frame.Body)
+		}
+	}
+	previous, last := j.start, ""
+	for _, fetch := range fetches {
+		if fetch.Previous != previous {
+			t.Fatalf("fetch %d builds on %s, the last applied was %s", fetch.Seq, fetch.Previous, previous)
+		}
+		if fetch.Bundle {
+			bundle := filepath.Join(t.TempDir(), "fetch.bundle")
+			os.WriteFile(bundle, bundles[builderproto.FetchStream(fetch.Seq)].Bytes(), 0o600)
+			if heads := git(t, repository, "bundle", "list-heads", bundle); heads != fetch.Head+" refs/heads/"+j.spec.Repository.RunBranch {
+				t.Fatalf("bundle %d lists %q", fetch.Seq, heads)
+			}
+			last = fetch.Head
+		}
+		previous = fetch.Head
+	}
+	if last != head || len(fetches) < 2 {
+		t.Fatalf("%d fetches, the last bundle at %s, the branch at %s", len(fetches), last, head)
+	}
+	report := fetches[len(fetches)-1].Worktree
+	if report == nil || report.State != builderproto.WorktreePresent || report.Head != head || !report.Clean ||
+		report.Path != filepath.Join(repository, ".ralphex", "worktrees", j.spec.Repository.RunBranch) {
+		t.Fatalf("the last worktree report = %+v", report)
+	}
+	if _, err := os.Stat(filepath.Join(staging, "shadow.git")); err != nil || strings.HasPrefix(filepath.Join(staging, "shadow.git"), j.spec.RunFolder) {
+		t.Fatalf("the shadow repository: %v", err)
+	}
+	if got := appends["progress/progress-plan.txt"]; got == nil || got.String() != "# progress\nstarted\none done\ntwo done\n" {
+		t.Fatalf("the progress appends = %q", got)
+	}
+	if got := appends["sessions/2026/11/29/rollout.jsonl"]; got == nil || got.String() != "{\"turn\":1}\n" {
+		t.Fatalf("the session log's appends = %q", got)
+	}
+	// The applied fetch left the brought-back mark, so the rewrite guard refuses dropping it here.
+	if mark, _ := os.ReadFile(filepath.Join(repository, ".git", "abcp-brought-back")); strings.TrimSpace(string(mark)) != head {
+		t.Fatalf("the brought-back mark = %q, want %s", mark, head)
+	}
+	// The plan copy went once the command ended, as on df-live-1.
+	if _, err := os.Stat(filepath.Dir(j.spec.Files[0].Target)); !os.IsNotExist(err) {
+		t.Fatalf("the plan copy is still there: %v", err)
+	}
+	// move_ref moves the review base; another branch is refused.
+	_ = f.conn.Send(&builderproto.MoveRef{Ref: j.spec.Ref, Branch: "abcp-review-base", SHA: head}, nil)
+	waitFor(t, func() bool {
+		data, _ := os.ReadFile(filepath.Join(repository, ".git", "refs", "heads", "abcp-review-base"))
+		return strings.TrimSpace(string(data)) == head
+	})
+	_ = f.conn.Send(&builderproto.MoveRef{Ref: j.spec.Ref, Branch: "main", SHA: head}, nil)
+	if failed := expect[*builderproto.Failed](f); failed.Code != "protocol" {
+		t.Fatalf("a move of another branch = %#v", failed)
 	}
 }

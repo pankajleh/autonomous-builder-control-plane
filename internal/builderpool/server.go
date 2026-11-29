@@ -602,7 +602,10 @@ func (s *Server) runSession(b *session) {
 			s.lose(b, lostBye)
 			return
 		case *builderproto.Credit, *builderproto.Prepared, *builderproto.Started, *builderproto.Output, *builderproto.Exit,
-			*builderproto.Failed, *builderproto.Released, *builderproto.Stale:
+			*builderproto.Failed, *builderproto.Released, *builderproto.Stale,
+			*builderproto.Fetch, *builderproto.Data, *builderproto.End, *builderproto.Append:
+			// What the builder brings back (PR 3) is relayed like its output: the run holds each stream to its credit, and
+			// a run that stops reading overflows only its own connection's queue.
 			s.fromBuilder(b, frame)
 		default:
 			s.logf("abcp builder closed instance=%s reason=protocol detail=%q", b.hello.InstanceID, "a "+builderproto.TypeOf(frame.Message)+" frame from a builder")
@@ -877,7 +880,8 @@ func (s *Server) reserve(request *builderproto.Reserve, pid int, conn *builderpr
 	return "", l
 }
 
-var fromRun = map[string]bool{"dispatch": true, "data": true, "end": true, "credit": true, "start": true, "cancel": true, "release": true, "stale": true}
+var fromRun = map[string]bool{"dispatch": true, "data": true, "end": true, "credit": true, "start": true, "cancel": true, "release": true, "stale": true,
+	"fetched": true, "move_ref": true, "attempt": true}
 
 // relayFromRun relays the run's dispatch frames to its builder, only for the run's current lease; a frame for another
 // dispatch or epoch is answered stale and dropped. A run whose socket closes has its command cancelled and its slot
@@ -944,6 +948,19 @@ func (s *Server) relayFromRun(l *lease, conn *builderproto.Conn) {
 			l.declared = declared
 			s.mu.Unlock()
 			s.setState(l, leaseDispatched)
+		case *builderproto.Attempt:
+			// R3's fresh attempt declares its own files' streams beside the dispatch's.
+			s.mu.Lock()
+			dispatched := l.record.State == leaseDispatched
+			for _, file := range message.Files {
+				if l.declared != nil {
+					l.declared[builderproto.FileStream(file.ID)] = true
+				}
+			}
+			s.mu.Unlock()
+			if !dispatched {
+				return
+			}
 		case *builderproto.Release:
 			s.mu.Lock()
 			undispatched := l.record.State == leaseReserved

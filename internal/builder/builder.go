@@ -82,10 +82,14 @@ type Timing struct {
 	BackoffMin, BackoffMax, NoticeEvery time.Duration
 	// Heartbeat overrides welcome's heartbeat_seconds (tests).
 	Heartbeat time.Duration
+	// FetchEvery is how often a running build's work is brought back (§5.1); ReportEvery how often its worktree is
+	// reported when its branch has not moved; FinalWait how long the last fetch-back waits for its answer before exit.
+	FetchEvery, ReportEvery, FinalWait time.Duration
 }
 
-// DefaultTiming is §3.3 and §3.5's.
-var DefaultTiming = Timing{ControllerGone: 60 * time.Second, BackoffMin: time.Second, BackoffMax: 30 * time.Second, NoticeEvery: time.Second}
+// DefaultTiming is §3.3, §3.5 and §5.1's.
+var DefaultTiming = Timing{ControllerGone: 60 * time.Second, BackoffMin: time.Second, BackoffMax: 30 * time.Second, NoticeEvery: time.Second,
+	FetchEvery: 2 * time.Second, ReportEvery: 10 * time.Second, FinalWait: 2 * time.Minute}
 
 // InstanceV1 is root's instance file, /run/abcp-builder/instance.json: {instance_id, private_ip, market}, with
 // schema_version 1 or none.
@@ -150,6 +154,15 @@ func (c *Config) defaults() {
 	}
 	if c.Timing == (Timing{}) {
 		c.Timing = DefaultTiming
+	}
+	if c.Timing.FetchEvery <= 0 {
+		c.Timing.FetchEvery = DefaultTiming.FetchEvery
+	}
+	if c.Timing.ReportEvery <= 0 {
+		c.Timing.ReportEvery = DefaultTiming.ReportEvery
+	}
+	if c.Timing.FinalWait <= 0 {
+		c.Timing.FinalWait = DefaultTiming.FinalWait
 	}
 }
 

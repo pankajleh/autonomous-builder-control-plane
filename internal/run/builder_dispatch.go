@@ -1,11 +1,12 @@
 package run
 
-// Builds on builder machines (docs/plans/builder-pool-protocol.md, builder pool PR 2): only the engine's command moves
-// to a builder, never the run's state. abcp run keeps the run's lifecycle, its ledger, evidence, catalog and owner
-// lease; it makes the run's folder here as for a local build, describes it in a dispatch, and runs the engine's command
-// through a builder lease, a second CommandRunner used for that command only. Acceptance and every other command stay
-// on r.processes. In PR 2 a remote run brings nothing back, so it fails after the engine's command with
-// BUILDER_BRING_BACK_UNAVAILABLE and never starts acceptance; PR 3 brings the branch back.
+// Builds on builder machines (docs/plans/builder-pool-protocol.md, builder pool PRs 2 and 3): only the engine's command
+// moves to a builder, never the run's state. abcp run keeps the run's lifecycle, its ledger, evidence, catalog and
+// owner lease; it makes the run's folder here as for a local build, describes it in a dispatch, and runs the engine's
+// command through a builder lease, a second CommandRunner used for that command only. Acceptance and every other
+// command stay on r.processes. The builder brings the branch, the progress and the session logs back as the command
+// runs (builder_bringback.go), so after the command a remote run goes on as a local walled run does after its
+// bring-back; one whose bring-back failed stops BUILDER_BRING_BACK_UNAVAILABLE.
 
 import (
 	"bytes"
@@ -34,12 +35,11 @@ import (
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/ledger"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/runfailure"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/runtimecatalog"
-	"github.com/pankajleh/autonomous-builder-control-plane/internal/supervisor"
 )
 
 const (
-	// ReasonBuilderBringBackUnavailable is the PR 2 stop: the engine's command ran on a builder, and nothing is brought
-	// back yet.
+	// ReasonBuilderBringBackUnavailable: the engine's command ran on a builder and its work did not come back whole (a
+	// bundle that did not apply for another reason than a rewrite, or a last commit that never arrived).
 	ReasonBuilderBringBackUnavailable = "BUILDER_BRING_BACK_UNAVAILABLE"
 	// ReasonBuilderLost: the run's builder was lost (PR 4 dispatches it again).
 	ReasonBuilderLost = "BUILDER_LOST"
@@ -422,23 +422,69 @@ func startBundle(ctx context.Context, repository, branch string) (io.ReadCloser,
 	return &bundleStream{stdout: stdout, command: command, stderr: stderr}, nil
 }
 
-// builderProcessV1 is the process metadata's builder: where the engine's command ran and what came back of it.
+// builderProcessV1 is the process metadata's builder: where the engine's command ran, what came back of its output,
+// the branch brought back and the fetch-backs applied, and the mirror's refusals.
 type builderProcessV1 struct {
-	Kind       string                     `json:"kind"`
-	InstanceID string                     `json:"instance_id"`
-	Slot       int                        `json:"slot"`
-	DispatchID string                     `json:"dispatch_id"`
-	Epoch      uint64                     `json:"epoch"`
-	AbcpSHA256 string                     `json:"abcp_sha256"`
-	Stdout     builderproto.StreamSummary `json:"stdout"`
-	Stderr     builderproto.StreamSummary `json:"stderr"`
+	Kind          string                     `json:"kind"`
+	InstanceID    string                     `json:"instance_id"`
+	Slot          int                        `json:"slot"`
+	DispatchID    string                     `json:"dispatch_id"`
+	Epoch         uint64                     `json:"epoch"`
+	AbcpSHA256    string                     `json:"abcp_sha256"`
+	Stdout        builderproto.StreamSummary `json:"stdout"`
+	Stderr        builderproto.StreamSummary `json:"stderr"`
+	Head          string                     `json:"head,omitempty"`
+	BroughtBack   string                     `json:"brought_back"`
+	Fetches       int                        `json:"fetches"`
+	MirrorRefused int                        `json:"mirror_refused"`
 }
 
-func builderProcess(lease builderproto.Lease) *builderProcessV1 {
+func builderProcess(lease builderproto.Lease, remote *remoteBringBack) *builderProcessV1 {
 	reserved := lease.Reserved()
 	stdout, stderr := lease.Output()
-	return &builderProcessV1{Kind: "builder", InstanceID: reserved.InstanceID, Slot: reserved.Slot, DispatchID: reserved.DispatchID,
-		Epoch: reserved.Epoch, AbcpSHA256: reserved.AbcpSHA256, Stdout: stdout, Stderr: stderr}
+	process := &builderProcessV1{Kind: "builder", InstanceID: reserved.InstanceID, Slot: reserved.Slot, DispatchID: reserved.DispatchID,
+		Epoch: reserved.Epoch, AbcpSHA256: reserved.AbcpSHA256, Stdout: stdout, Stderr: stderr, Head: lease.Head()}
+	if remote != nil {
+		remote.w.mu.Lock()
+		process.BroughtBack = remote.w.fetched
+		remote.w.mu.Unlock()
+		process.Fetches, process.MirrorRefused = remote.counts()
+	}
+	return process
+}
+
+// attemptOf answers R3's fresh attempt from the dispatch the attempt would have: its plan copy and Ralphex's settings
+// folder and files only (the rest is the builder's already), each file under an ID of the attempt's own.
+func attemptOf(spec builderproto.Dispatch, streams []builderproto.StreamSource, attempt int) (builderproto.Attempt, []builderproto.StreamSource) {
+	out := builderproto.Attempt{Attempt: attempt, Files: []builderproto.FileSpec{}, Folders: []builderproto.FolderSpec{}}
+	byName := map[string]builderproto.StreamSource{}
+	for _, stream := range streams {
+		byName[stream.Name] = stream
+	}
+	var sources []builderproto.StreamSource
+	for _, file := range spec.Files {
+		if file.Role != builderproto.RolePlanCopy && file.Role != builderproto.RoleRalphexConfig {
+			continue
+		}
+		source := byName[builderproto.FileStream(file.ID)]
+		file.ID = fmt.Sprintf("a%d-%s", attempt, file.ID)
+		source.Name = builderproto.FileStream(file.ID)
+		out.Files = append(out.Files, file)
+		sources = append(sources, source)
+	}
+	for _, folder := range spec.Folders {
+		if folder.Role == builderproto.RoleRalphexConfig {
+			out.Folders = append(out.Folders, folder)
+		}
+	}
+	return out, sources
+}
+
+// builderFailure reports whether a remote command's error is the builder's: lost, its output incomplete, its folder or
+// wall not made, or its bring-back failed. Any other (a rewritten branch among them) is handled as a local run's.
+func builderFailure(err error) bool {
+	return errors.Is(err, builderproto.ErrBuilderLost) || errors.Is(err, builderproto.ErrOutputIncomplete) ||
+		errors.Is(err, builderproto.ErrPrepareFailed) || errors.Is(err, builderproto.ErrBringBackFailed)
 }
 
 // remoteIsolation is a remote run's start evidence: the builder's own wall, the run's folder as walled.evidence names it
@@ -473,6 +519,8 @@ func (r *Runner) failOnBuilder(ctx context.Context, result Result, from domain.S
 		code = ReasonBuilderOutputIncomplete
 	case errors.Is(cause, builderproto.ErrPrepareFailed):
 		code, failure = ReasonBuilderPrepareFailed, runfailure.CauseSandbox
+	case errors.Is(cause, builderproto.ErrBringBackFailed):
+		code = ReasonBuilderBringBackUnavailable
 	default:
 		return r.fail(ctx, result, from, "ralphex-adapter", cause, refs)
 	}
@@ -482,33 +530,4 @@ func (r *Runner) failOnBuilder(ctx context.Context, result Result, from domain.S
 		return result, errors.Join(cause, err)
 	}
 	return result, cause
-}
-
-// stopRemote is PR 2's stop after the engine's command on a builder: a cancelled command ends CANCELLED (no resume on
-// a builder in PR 2), and every other ends FAILED with BUILDER_BRING_BACK_UNAVAILABLE, since nothing is brought back.
-// Acceptance never starts.
-func (r *Runner) stopRemote(ctx context.Context, result Result, process supervisor.Result, refs []ledger.EvidenceRef) (Result, error) {
-	_, api := APICancelProvenance(ctx)
-	payload := map[string]any{"outcome": process.Outcome, "exit_code": process.ExitCode, "signal": process.TerminatingSignal}
-	if process.Outcome == supervisor.OutcomeCanceled || api || ctx.Err() != nil {
-		result.State, result.FailureReason = domain.StateCancelled, fmt.Sprintf("Ralphex ended with outcome %s on its builder", process.Outcome)
-		detail, body := r.ralphexEnding(ctx, process, classificationOfRalphexFailure(process, nil), true)
-		payload, refs = r.withFailureDetail(payload, detail, body, refs)
-		if err := r.transition(ctx, domain.StateImplementing, domain.StateCancelled, "ralphex-adapter", payload, refs); err != nil {
-			return result, err
-		}
-		return result, nil
-	}
-	payload["reason"] = ReasonBuilderBringBackUnavailable
-	detail, body := r.failureDetail(runfailure.CauseControllerError, runfailure.PhaseFrom(domain.StateImplementing)), (*runfailure.Evidence)(nil)
-	if process.Outcome != supervisor.OutcomeSucceeded {
-		detail, body = r.ralphexEnding(ctx, process, classificationOfRalphexFailure(process, nil), false)
-	}
-	words := "builder_bring_back_unavailable: the engine's command ran on a builder, and a build on a builder brings nothing back until PR 3"
-	result.State, result.FailureReason = domain.StateFailed, words
-	payload, refs = r.withFailureDetail(payload, detail, body, refs)
-	if err := r.transition(ctx, domain.StateImplementing, domain.StateFailed, "ralphex-adapter", payload, r.withFailureWords(words, refs)); err != nil {
-		return result, err
-	}
-	return result, nil
 }

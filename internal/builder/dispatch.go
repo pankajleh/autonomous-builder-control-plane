@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/gitexec"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/ledger"
+	runctl "github.com/pankajleh/autonomous-builder-control-plane/internal/run"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/supervisor"
 )
 
@@ -47,6 +49,15 @@ type dispatch struct {
 	received int64
 	ctx      context.Context
 	cancel   context.CancelFunc
+
+	// window holds the streams the builder sends the run (its output, the fetch-back bundles, the appends), each to its
+	// credit and all together to what one slot may queue on the connection.
+	window *builderproto.Window
+	// mirror brings the work back while the command runs (PR 3); attempt is R3's fresh attempt being staged, next the
+	// dispatch as it becomes with the attempt's files.
+	mirror  *mirror
+	attempt *builderproto.Attempt
+	next    builderproto.Dispatch
 
 	mu          sync.Mutex
 	state       string
@@ -95,7 +106,8 @@ func (s *session) startDispatch(ctx context.Context, spec *builderproto.Dispatch
 		failed("spec", err.Error())
 		return
 	}
-	d := &dispatch{s: s, ref: spec.Ref, spec: *spec, key: runKey(spec.RunID), streams: map[string]*inbound{}, state: "receiving", removed: make(chan struct{})}
+	d := &dispatch{s: s, ref: spec.Ref, spec: *spec, key: runKey(spec.RunID), streams: map[string]*inbound{}, state: "receiving", removed: make(chan struct{}),
+		window: builderproto.NewLeaseWindow(builderproto.WindowBytes, int64(builderproto.DefaultMaxQueued/2/max(s.b.cfg.Slots, 1)))}
 	d.ctx, d.cancel = context.WithCancel(context.Background())
 	d.staging, d.secrets = filepath.Join(s.b.stateRun, d.key), filepath.Join(s.b.runtimeRun, d.key)
 	if err := d.makeStaging(); err != nil {
@@ -123,20 +135,10 @@ func (d *dispatch) makeStaging() error {
 	if err := os.Mkdir(d.secrets, 0o700); err != nil {
 		return err
 	}
-	streams := filepath.Join(d.staging, "streams")
-	if err := os.Mkdir(streams, 0o700); err != nil {
+	if err := os.Mkdir(filepath.Join(d.staging, "streams"), 0o700); err != nil {
 		return err
 	}
-	open := func(name string, limit int64, spec *builderproto.FileSpec) error {
-		path := filepath.Join(streams, strings.ReplaceAll(name, ":", "-"))
-		file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
-		if err != nil {
-			return err
-		}
-		d.streams[name] = &inbound{receiver: builderproto.NewReceiver(name, limit), file: file, path: path, spec: spec}
-		d.pending++
-		return nil
-	}
+	open := d.openStream
 	if err := open(builderproto.StreamBundle, MaxDispatchBytes, nil); err != nil {
 		return err
 	}
@@ -151,6 +153,21 @@ func (d *dispatch) makeStaging() error {
 			return err
 		}
 	}
+	return nil
+}
+
+// openStream makes the staging file one of the dispatch's streams arrives in.
+func (d *dispatch) openStream(name string, limit int64, spec *builderproto.FileSpec) error {
+	if _, known := d.streams[name]; known {
+		return fmt.Errorf("the stream %s is named twice", name)
+	}
+	path := filepath.Join(d.staging, "streams", strings.ReplaceAll(name, ":", "-"))
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
+	d.streams[name] = &inbound{receiver: builderproto.NewReceiver(name, limit), file: file, path: path, spec: spec}
+	d.pending++
 	return nil
 }
 
@@ -201,6 +218,7 @@ func (d *dispatch) handle(ctx context.Context, frame builderproto.Frame) error {
 		d.pending--
 		if d.pending == 0 {
 			d.mu.Lock()
+			attempting := d.state == "attempting"
 			d.state = "preparing"
 			done := make(chan struct{})
 			d.prepareDone = done
@@ -209,12 +227,32 @@ func (d *dispatch) handle(ctx context.Context, frame builderproto.Frame) error {
 			go func() {
 				defer d.s.wg.Done()
 				defer close(done)
-				d.prepare()
+				if attempting {
+					d.reprepare()
+				} else {
+					d.prepare()
+				}
 			}()
 		}
 		return nil
 	case *builderproto.Credit:
-		return d.s.window.Credit(d.ref.DispatchID+"/"+message.Stream, message.Bytes)
+		return d.window.Credit(message.Stream, message.Bytes)
+	case *builderproto.Fetched:
+		if d.mirror == nil {
+			return errors.New("fetched before any fetch")
+		}
+		return d.mirror.fetched(message)
+	case *builderproto.MoveRef:
+		// The review base moved on df-live-1 after a fetch: the builder's own follows it.
+		if d.spec.ReviewBase == nil || message.Branch != d.spec.ReviewBase.Branch || !commitSHA.MatchString(message.SHA) {
+			return errors.New("move_ref names another branch than the dispatch's review base, or no commit")
+		}
+		if err := runctl.PointBuilderReviewBase(d.s.b.workspace.Folder(d.spec), message.Branch, message.SHA); err != nil {
+			d.s.logf("abcp builder dispatch %s review base not moved: %v", shortID(d.ref.DispatchID), err)
+		}
+		return nil
+	case *builderproto.Attempt:
+		return d.takeAttempt(message)
 	case *builderproto.Start:
 		d.mu.Lock()
 		ready := d.state == "prepared"
@@ -271,6 +309,10 @@ func (d *dispatch) prepare() {
 		staged.Reads[read.ID] = d.streams[builderproto.ReadStream(read.ID)].path
 	}
 	prefix, isolation, err := d.s.b.workspace.Prepare(d.ctx, staged)
+	if err == nil {
+		// The shadow repository the fetch-back bundles are made from, outside the run folder.
+		d.mirror, err = newMirror(d.ctx, d)
+	}
 	if err != nil {
 		d.s.logf("abcp builder dispatch %s did not prepare: %v", shortID(d.ref.DispatchID), err)
 		d.mu.Lock()
@@ -372,12 +414,12 @@ func (d *dispatch) run(start *builderproto.Start) {
 	}
 	d.mu.Unlock()
 	defer cancel()
-	argv, cwd := d.s.b.workspace.Command(d.spec, argv, start.Cwd)
+	argv, cwd, env := d.s.b.workspace.Command(d.spec, argv, start.Cwd, start.Env)
 	// Each stream's Live runs in that stream's own copy, so each keeps its own offset.
 	var stdoutOffset, stderrOffset int64
 	sinks := &memorySink{data: map[string][]byte{}}
 	command := supervisor.Command{
-		Argv: argv, Cwd: cwd, Env: start.Env,
+		Argv: argv, Cwd: cwd, Env: env,
 		Timeout: time.Duration(start.TimeoutMS) * time.Millisecond, WaitDelay: time.Duration(start.WaitDelayMS) * time.Millisecond,
 		OutputLimitBytes: start.OutputLimitBytes,
 		Stdout:           supervisor.EvidenceSink{Writer: sinks, Name: "stdout", Kind: "ralphex-stdout"},
@@ -393,7 +435,7 @@ func (d *dispatch) run(start *builderproto.Start) {
 			for len(kept) > 0 {
 				chunk := kept[:min(len(kept), builderproto.ChunkBytes)]
 				kept = kept[len(chunk):]
-				if d.s.window.Acquire(d.ctx, d.ref.DispatchID+"/"+stream, int64(len(chunk))) != nil {
+				if d.window.Acquire(d.ctx, stream, int64(len(chunk))) != nil {
 					return
 				}
 				_ = d.s.conn.Send(&builderproto.Output{Ref: d.ref, CommandID: start.CommandID, Stream: stream, Offset: *offset}, append([]byte(nil), chunk...))
@@ -401,13 +443,21 @@ func (d *dispatch) run(start *builderproto.Start) {
 			}
 		},
 	}
+	stopMirror := d.mirror.watch(d.ctx)
 	result, err := supervisor.New().Run(ctx, command)
+	stopMirror()
+	// The work comes back once more before exit, the last fetch answered, as a local walled run brings its branch back
+	// once more after Ralphex exits; then the attempt's plan copy goes, as on df-live-1.
+	if d.ctx.Err() == nil {
+		d.mirror.pass(d.ctx, true)
+	}
+	d.removePlanCopy()
 	if err != nil && ctx.Err() != nil {
 		// Cancelled before it could start: the command ends cancelled, as a local one cancelled then would.
 		now := builderproto.FormatTime(time.Now())
 		empty := builderproto.StreamSummary{Bytes: 0, SHA256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
 		_ = d.s.conn.Send(&builderproto.Exit{Ref: d.ref, CommandID: start.CommandID, Outcome: string(supervisor.OutcomeCanceled), ExitCode: -1,
-			StartedAt: now, EndedAt: now, Stdout: empty, Stderr: empty}, nil)
+			StartedAt: now, EndedAt: now, Stdout: empty, Stderr: empty, Head: d.mirror.Head()}, nil)
 		return
 	}
 	if err != nil {
@@ -420,7 +470,7 @@ func (d *dispatch) run(start *builderproto.Start) {
 	}
 	_ = d.s.conn.Send(&builderproto.Exit{Ref: d.ref, CommandID: start.CommandID, Outcome: string(result.Outcome), ExitCode: result.ExitCode,
 		Signal: result.TerminatingSignal, StartedAt: builderproto.FormatTime(result.StartedAt), EndedAt: builderproto.FormatTime(result.EndedAt),
-		Stdout: summary("stdout", result.StdoutTruncated), Stderr: summary("stderr", result.StderrTruncated)}, nil)
+		Stdout: summary("stdout", result.StdoutTruncated), Stderr: summary("stderr", result.StderrTruncated), Head: d.mirror.Head()}, nil)
 }
 
 // remove kills what is left, removes the run's folder, its staging and its secrets, and, when answer, says released.
@@ -431,6 +481,7 @@ func (d *dispatch) remove(answer bool) {
 		// The dispatch's context ends first, so a prepare under way stops (it makes no folder once it has ended) and a
 		// command is killed; both are waited for before anything is removed.
 		d.cancel()
+		d.window.Close()
 		d.mu.Lock()
 		prepared, done := d.prepareDone, d.commandDone
 		d.mu.Unlock()
@@ -489,4 +540,156 @@ func (m *memorySink) WriteBytes(name, kind string, data []byte) (ledger.Evidence
 	m.data[name] = append([]byte(nil), data...)
 	sum := sha256.Sum256(data)
 	return ledger.EvidenceRef{URI: "builder:" + name, SHA256: hex.EncodeToString(sum[:]), Kind: kind}, nil
+}
+
+// takeAttempt stages R3's fresh attempt (§5.4): once the command has ended, the attempt's files are checked as a
+// dispatch's are and their streams opened; when they have arrived, reprepare removes the worktree and builds the wall
+// again.
+func (d *dispatch) takeAttempt(attempt *builderproto.Attempt) error {
+	d.mu.Lock()
+	ready := d.state == "ended"
+	if ready {
+		d.state = "attempting"
+	}
+	d.mu.Unlock()
+	if !ready {
+		return errors.New("an attempt before the last command ended")
+	}
+	next := d.spec
+	next.Files, next.Folders = nil, nil
+	for _, file := range d.spec.Files {
+		if file.Role != builderproto.RolePlanCopy && file.Role != builderproto.RoleRalphexConfig {
+			next.Files = append(next.Files, file)
+		}
+	}
+	for _, folder := range d.spec.Folders {
+		if folder.Role != builderproto.RoleRalphexConfig {
+			next.Folders = append(next.Folders, folder)
+		}
+	}
+	for _, file := range attempt.Files {
+		if file.Role != builderproto.RolePlanCopy && file.Role != builderproto.RoleRalphexConfig {
+			return fmt.Errorf("an attempt's file of role %q", file.Role)
+		}
+		next.Files = append(next.Files, file)
+	}
+	for _, folder := range attempt.Folders {
+		if folder.Role != builderproto.RoleRalphexConfig {
+			return fmt.Errorf("an attempt's folder of role %q", folder.Role)
+		}
+		next.Folders = append(next.Folders, folder)
+	}
+	if attempt.Attempt < 2 || attempt.Attempt > 16 {
+		return errors.New("an attempt's number")
+	}
+	if err := d.s.b.validateSpec(&next, false); err != nil {
+		return err
+	}
+	for _, file := range attempt.Files {
+		// The attempt's plan copy is new in the run's repository; its Ralphex settings are staged, shown at their /tmp path.
+		if _, err := os.Lstat(d.local(file.Target)); file.Role == builderproto.RolePlanCopy && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("the attempt's %s is there already", file.Target)
+		}
+	}
+	d.attempt, d.next = attempt, next
+	for index := range attempt.Files {
+		file := &attempt.Files[index]
+		if err := d.openStream(builderproto.FileStream(file.ID), file.Size, file); err != nil {
+			return err
+		}
+	}
+	if len(attempt.Files) == 0 {
+		return errors.New("an attempt carries its Ralphex settings and plan")
+	}
+	return nil
+}
+
+// local answers where a path of the dispatch's run folder is here.
+func (d *dispatch) local(path string) string {
+	folder := d.s.b.workspace.Folder(d.spec)
+	if path == d.spec.RunFolder || strings.HasPrefix(path, d.spec.RunFolder+"/") {
+		return folder + strings.TrimPrefix(path, d.spec.RunFolder)
+	}
+	return path
+}
+
+// reprepare removes the run's worktree inside the wall, as abcp run removes a local walled run's for its fresh
+// attempt, then makes the attempt's files, builds the wall again and answers prepared.
+func (d *dispatch) reprepare() {
+	fail := func(code string, err error) {
+		d.s.logf("abcp builder dispatch %s did not prepare its attempt: %v", shortID(d.ref.DispatchID), err)
+		d.mu.Lock()
+		d.state = "failed"
+		d.mu.Unlock()
+		_ = d.s.conn.Send(&builderproto.Failed{Ref: d.ref, Stage: "prepare", Code: code, Words: bounded(err.Error())}, nil)
+	}
+	if err := d.removeWorktree(d.ctx); err != nil {
+		fail("worktree", err)
+		return
+	}
+	staged := Staged{Spec: d.next, Attempt: d.attempt.Attempt, Staging: d.staging, Secrets: d.secrets, Bundle: d.streams[builderproto.StreamBundle].path,
+		Files: map[string]string{}, Reads: map[string]string{}}
+	for _, file := range d.next.Files {
+		staged.Files[file.ID] = d.streams[builderproto.FileStream(file.ID)].path
+	}
+	prefix, isolation, err := d.s.b.workspace.Prepare(d.ctx, staged)
+	if err != nil {
+		fail("prepare", err)
+		return
+	}
+	d.mu.Lock()
+	d.spec, d.state, d.prefix = d.next, "prepared", prefix
+	d.mu.Unlock()
+	_ = d.s.conn.Send(&builderproto.Prepared{Ref: d.ref, ArgvPrefix: prefix, Isolation: isolation}, nil)
+}
+
+// removeWorktree removes the first attempt's worktree with Git's own "worktree remove --force" and "worktree prune",
+// inside the wall: the run's repository is the build's to write. The branch keeps every commit.
+func (d *dispatch) removeWorktree(ctx context.Context) error {
+	repository := filepath.Join(d.spec.RunFolder, "repo")
+	worktree := filepath.Join(repository, ".ralphex", "worktrees", filepath.FromSlash(d.spec.Repository.RunBranch))
+	commands := [][]string{{"git", "worktree", "prune"}}
+	if _, err := os.Lstat(d.local(worktree)); err == nil {
+		commands = [][]string{{"git", "worktree", "remove", "--force", worktree}, {"git", "worktree", "prune"}}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	env := append(gitexec.Environment(), "HOME="+d.s.b.wall.Home(), "TMPDIR=/tmp")
+	for _, args := range commands {
+		d.mu.Lock()
+		argv := append(append([]string{}, d.prefix...), args...)
+		d.mu.Unlock()
+		argv, cwd, env := d.s.b.workspace.Command(d.spec, argv, repository, env)
+		sinks := &memorySink{data: map[string][]byte{}}
+		result, err := supervisor.New().Run(ctx, supervisor.Command{Argv: argv, Cwd: cwd, Env: env, Timeout: 2 * time.Minute,
+			Stdout: supervisor.EvidenceSink{Writer: sinks, Name: "stdout", Kind: "fresh-attempt-worktree-stdout"},
+			Stderr: supervisor.EvidenceSink{Writer: sinks, Name: "stderr", Kind: "fresh-attempt-worktree-stderr"}})
+		if err != nil || result.Outcome != supervisor.OutcomeSucceeded {
+			return fmt.Errorf("remove the first attempt's worktree inside the wall: %s exit %d: %v: %s", result.Outcome, result.ExitCode, err, bounded(string(sinks.data["stderr"])))
+		}
+	}
+	if _, err := os.Lstat(d.local(worktree)); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("the first attempt's worktree is still there after its removal: %v", err)
+	}
+	return nil
+}
+
+// removePlanCopy removes the attempt's plan copy from the run's repository once the command has ended, as abcp run
+// removes a local walled run's; never through a link the build may have put in its place.
+func (d *dispatch) removePlanCopy() {
+	for _, file := range d.spec.Files {
+		if file.Role != builderproto.RolePlanCopy {
+			continue
+		}
+		if runctl.RealFolder(d.local(filepath.Join(d.spec.RunFolder, "repo"))) != nil {
+			return
+		}
+		dir := d.local(filepath.Dir(file.Target))
+		if filepath.Dir(dir) != d.local(filepath.Join(d.spec.RunFolder, "repo")) {
+			continue
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			d.s.logf("abcp builder dispatch %s plan copy not removed: %v", shortID(d.ref.DispatchID), err)
+		}
+	}
 }

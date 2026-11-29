@@ -64,6 +64,14 @@ func everyMessage() []Message {
 		&Released{Ref: ref, Removed: true},
 		&Lost{Ref: ref, Reason: "heartbeat"},
 		&Stale{Ref: ref},
+		&Fetch{Ref: ref, Seq: 1, Head: strings.Repeat("d", 40), Previous: strings.Repeat("8", 40), Bundle: true,
+			Worktree: &WorktreeReport{State: WorktreePresent, Path: "/b/admission-1/repo/.ralphex/worktrees/abcp/x", Branch: "refs/heads/abcp/x",
+				Head: strings.Repeat("d", 40), Clean: true, Listed: []string{"/b/admission-1/repo"}, BranchHead: strings.Repeat("d", 40)}},
+		&Fetched{Ref: ref, Seq: 1, Head: strings.Repeat("d", 40)},
+		&MoveRef{Ref: ref, Branch: "abcp-review-base", SHA: strings.Repeat("d", 40)},
+		&Append{Ref: ref, Kind: AppendProgress, Name: "progress-plan.txt", Offset: 0, Size: 4, PrefixSHA256: strings.Repeat("e", 64)},
+		&Attempt{Ref: ref, Attempt: 2, Files: []FileSpec{{ID: "a2-f0", Role: RolePlanCopy, Target: "/b/admission-1/repo/p/plan.md", Size: 3, SHA256: strings.Repeat("a", 64)}},
+			Folders: []FolderSpec{{Role: RoleRalphexConfig, Target: "/tmp/abcp-ralphex-config-2"}}},
 	}
 }
 

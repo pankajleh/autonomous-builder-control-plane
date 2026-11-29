@@ -125,7 +125,8 @@ func (s *session) run(ctx context.Context) {
 			return
 		case *builderproto.Dispatch:
 			s.startDispatch(ctx, message)
-		case *builderproto.Data, *builderproto.End, *builderproto.Credit, *builderproto.Start, *builderproto.Cancel, *builderproto.Release, *builderproto.Stale:
+		case *builderproto.Data, *builderproto.End, *builderproto.Credit, *builderproto.Start, *builderproto.Cancel, *builderproto.Release, *builderproto.Stale,
+			*builderproto.Fetched, *builderproto.MoveRef, *builderproto.Attempt:
 			ref := frame.Message.(builderproto.DispatchMessage).DispatchRef()
 			s.mu.Lock()
 			d := s.dispatches[ref.DispatchID]

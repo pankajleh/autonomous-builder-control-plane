@@ -28,6 +28,25 @@ var ErrOutputIncomplete = errors.New("builder_output_incomplete")
 // ErrPrepareFailed says the builder could not make the run's folder or start its wall.
 var ErrPrepareFailed = errors.New("builder_prepare_failed")
 
+// ErrBringBackFailed says the build's work did not come back whole (PR 3): a fetch-back bundle that did not apply for
+// another reason than a rewrite, or a last commit of the branch that never arrived. The run stops
+// BUILDER_BRING_BACK_UNAVAILABLE; a rewrite stops it BRANCH_REWRITTEN, as a local walled run's does.
+var ErrBringBackFailed = errors.New("builder_bring_back_unavailable")
+
+// MaxFetchBundleBytes bounds one fetch-back bundle.
+const MaxFetchBundleBytes = 2 << 30
+
+// BringBack is what abcp run does with what its builder brings back while the engine's command runs (PR 3, §5).
+type BringBack interface {
+	// Fetch applies a fetch-back bundle (the file bundle, "" when the fetch carries none) into the product repository
+	// under the setup lease, only while current answers true there, and writes the fetch's worktree report. It answers
+	// the run's branch in the product repository after it, why the fetch was refused ("" when it applied), and the
+	// review base's move when it moved.
+	Fetch(ctx context.Context, fetch Fetch, bundle string, current func() bool) (head, refused string, move *MoveRef)
+	// Append mirrors one append of a progress file or a session log on df-live-1; an error refuses it.
+	Append(message Append, body []byte) error
+}
+
 // StreamSource is one of a dispatch's data streams, opened when it is sent.
 type StreamSource struct {
 	Name  string
@@ -51,4 +70,10 @@ type Lease interface {
 	Output() (stdout, stderr StreamSummary)
 	// Release gives the slot back: the builder removes the run's folder, its staging and the secrets.
 	Release(ctx context.Context) error
+	// SetBringBack names what the run does with what the builder brings back (PR 3); set before Run.
+	SetBringBack(BringBack)
+	// Attempt sends R3's fresh attempt (the worktree's removal and the attempt's files) and answers prepared again.
+	Attempt(ctx context.Context, attempt Attempt, streams []StreamSource) (Prepared, error)
+	// Head answers the run's branch on the builder at the last command's exit, "" when it named none.
+	Head() string
 }
