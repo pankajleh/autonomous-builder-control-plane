@@ -1880,7 +1880,9 @@ The relay and the Codex home files, nothing else.
 - **Its log** is `<staging>/relay/relay.log` (0600, made new), outside the run folder, **capped at 4 MiB**
   (`builderproto.MaxRelayLogBytes`, Stream B's point 6): past it each line is dropped and counted, never moved aside (no
   rotation on the builder), and the count is logged once when the relay closes (`abcp builder dispatch <8 hex> relay log
-  capped at 4194304 bytes: N lines dropped`). It comes back with the existing bring-back as appends of the new kind
+  capped at 4194304 bytes: N lines dropped`). Once the engine has ended, the builder waits (at most 5 s,
+  `Relay.Quiet`) until its relay serves no request, so the last request's line is in the log before the last pass reads
+  it. It comes back with the existing bring-back as appends of the new kind
   `relay` (one name, `relay.log`) to **`<codex_home>/relay-logs/<run>.log`** on df-live-1 (`relay-logs` 0700, the file
   0600), which no build is shown (its `usage=lost` lines matter to metering). It is one file per run: a later dispatch's
   log (a recovery on another builder) is appended after what the earlier ones left, its appends checked at its own
@@ -1937,7 +1939,8 @@ open-model dispatch and refuses `OPENAI_API_KEY` beside it (the refusal names th
 
 - **openmodel:** a deferred relay serves nothing and names the provider's `base_url`, then `StartRelay` serves it and
   rewrites `config.toml`; `CodexHomeFiles` are `UseHome`'s bytes; a build on a builder records the builder's relay, and
-  `StartRelay` refuses it; the capped log drops and counts past its cap and is never moved aside; the relay refuses a
+  `StartRelay` refuses it; the capped log drops and counts past its cap and is never moved aside; the relay is quiet only
+  once each request's line is logged; a build slot released from two goroutines is released once; the relay refuses a
   request without its token or with another, and never logs either; 32 builds of a model at once, 33 refused (in
   validation and in the slots); `ValidatePublic`.
 - **builderproto:** strict round trips of `hello`'s `open_models`, `reserve`'s `provider` and `model`, `dispatch`'s

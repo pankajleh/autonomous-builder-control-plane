@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/openmodel"
@@ -154,6 +155,21 @@ func (d *dispatch) preparedOpenModel() *builderproto.PreparedOpenModel {
 	}
 	made := d.openModel.made
 	return &made
+}
+
+// relayQuietFor bounds how long a builder waits, once the engine has ended, for its relay's requests to end and be
+// logged: Codex is gone, so each ends at once.
+const relayQuietFor = 5 * time.Second
+
+// relayQuiet waits for the dispatch's relay to serve no request, so the last one's line is in its log before the last
+// bring-back pass reads it.
+func (d *dispatch) relayQuiet() {
+	d.mu.Lock()
+	home := d.openModel
+	d.mu.Unlock()
+	if home != nil && home.relay != nil && !home.relay.Quiet(relayQuietFor) {
+		d.s.logf("abcp builder dispatch %s relay still serving a request %s after the engine ended", shortID(d.ref.DispatchID), relayQuietFor)
+	}
 }
 
 // closeRelay stops the dispatch's relay and closes its log, once the engine can never run again; the lines it dropped

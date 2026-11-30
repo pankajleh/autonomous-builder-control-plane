@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -56,12 +57,13 @@ func AcquireNumberedSlot(ctx context.Context, dir string, capacity int, deadline
 				return nil, 0, errors.New("a build slot is not a private file of the controller's user")
 			}
 			if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
-				released := false
+				// Released once, from whichever goroutine comes first: a build gives its slot back as it ends, and its run
+				// again on its way out.
+				var released atomic.Bool
 				return func() error {
-					if released {
+					if !released.CompareAndSwap(false, true) {
 						return nil
 					}
-					released = true
 					return errors.Join(syscall.Flock(fd, syscall.LOCK_UN), syscall.Close(fd))
 				}, slot, nil
 			}

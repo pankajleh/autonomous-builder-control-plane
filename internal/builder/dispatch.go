@@ -534,6 +534,9 @@ func (d *dispatch) run(start *builderproto.Start) {
 	stopMirror := d.mirror.watch(d.ctx)
 	result, err := supervisor.New().Run(ctx, command)
 	stopMirror()
+	// An open-model dispatch's relay logs each request as it ends: its last line is in the log before the last pass reads
+	// it (PR 6).
+	d.relayQuiet()
 	// The work comes back once more before exit, the last fetch answered, as a local walled run brings its branch back
 	// once more after Ralphex exits; then the attempt's plan copy goes, as on df-live-1. A command stopped because the
 	// machine is going (PR 4) brings it back by the notice's time, and its exit says Moved.

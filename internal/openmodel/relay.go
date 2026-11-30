@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -74,6 +75,8 @@ type Relay struct {
 	logMu     sync.Mutex
 	closeOnce sync.Once
 	closeErr  error
+	// inflight counts the requests being served, each until its line is logged (Quiet).
+	inflight atomic.Int64
 }
 
 // StartRelay listens on a free port of 127.0.0.1 and serves the model's
@@ -138,6 +141,20 @@ func (r *Relay) withoutToken(requestPath string) (string, bool) {
 		return "", false
 	}
 	return requestPath[len(prefix):], true
+}
+
+// Quiet waits, at most timeout, until no request is being served and each one's line is logged, and reports whether
+// that came. A builder asks it once its engine has ended (builder pool PR 6), so the last request's line is in the log
+// its last bring-back reads.
+func (r *Relay) Quiet(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for r.inflight.Load() > 0 {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return true
 }
 
 // Close stops the relay; once is enough, more are harmless.
@@ -234,6 +251,8 @@ func refuse(w http.ResponseWriter, status int, code, message string) {
 
 // ServeHTTP relays one request.
 func (r *Relay) ServeHTTP(w http.ResponseWriter, request *http.Request) {
+	r.inflight.Add(1)
+	defer r.inflight.Add(-1)
 	line := relayLine{method: request.Method, path: "-", applied: Applied{}, started: time.Now()}
 	defer func() { r.logLine(line) }()
 	var fix *streamFix

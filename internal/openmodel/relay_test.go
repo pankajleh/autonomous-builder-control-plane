@@ -473,3 +473,36 @@ func mustText(text string) string {
 	data, _ := json.Marshal(text)
 	return string(data)
 }
+
+// Quiet (builder pool PR 6) answers once no request is being served and each one's line is logged, so a builder's last
+// bring-back of the relay's log holds the last request; while one is served, it waits at most its timeout.
+func TestTheRelayIsQuietOnceEachRequestIsLogged(t *testing.T) {
+	answer := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-answer
+		fmt.Fprint(w, `{"data":[]}`)
+	}))
+	defer server.Close()
+	log := &lockedBuffer{}
+	relay := startRelay(t, together(server.URL+"/v1"), 0, log)
+	if !relay.Quiet(time.Second) {
+		t.Fatal("a relay serving nothing is not quiet")
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if response, err := http.Get(relay.URL() + "/models"); err == nil {
+			response.Body.Close()
+		}
+	}()
+	for deadline := time.Now().Add(2 * time.Second); relay.inflight.Load() == 0 && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+	}
+	if relay.Quiet(50 * time.Millisecond) {
+		t.Fatal("a relay serving a request is quiet")
+	}
+	close(answer)
+	if !relay.Quiet(2*time.Second) || !strings.Contains(log.String(), " GET /v1/models model=- status=200 ") {
+		t.Fatalf("once its request ended: %q", log.String())
+	}
+	<-done
+}

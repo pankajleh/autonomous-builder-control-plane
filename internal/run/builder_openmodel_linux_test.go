@@ -366,7 +366,7 @@ func TestAnOpenModelRunsRecoveryTakesTheModelAgainBeforeTheNextBuilder(t *testin
 	fake := &deepseekFake{}
 	server := httptest.NewServer(fake)
 	defer server.Close()
-	edit, _ := openModelRun(t, server.URL+"/v1", func(p *openmodel.Provider) { p.Preflight = true }, recoverable)
+	edit, provider := openModelRun(t, server.URL+"/v1", func(p *openmodel.Provider) { p.Preflight = true }, recoverable)
 	f := runctl.NewDispatchFixture(t, "", engineScript(throughTheRelay("")+resumingEngine("echo waiting; exec sleep 60")), edit)
 	// As in PR 4's test: the second builder's one slot is held by another run's reservation until the first builder is
 	// lost, and the first's other slot by another, so the run goes to the first.
@@ -395,6 +395,12 @@ func TestAnOpenModelRunsRecoveryTakesTheModelAgainBeforeTheNextBuilder(t *testin
 	}()
 	implementingAgain(t, f, p, 1)
 	broughtBack(t, f, p, "build: one")
+	// The first builder's relay log came back before it goes.
+	relayLog := filepath.Join(provider.CodexHome, "relay-logs", f.RunID()+".log")
+	waitFor(t, func() bool {
+		logged, _ := os.ReadFile(relayLog)
+		return strings.Contains(string(logged), " POST /v1/responses ")
+	}, p.serveLog.String)
 	busy := hold("run-other-2")
 	if busy.Reserved().InstanceID != secondBuilder {
 		t.Fatalf("the second builder's slot was not the one held: %+v", busy.Reserved())
