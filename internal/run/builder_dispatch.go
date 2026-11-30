@@ -129,6 +129,9 @@ func (r *Runner) dispatchable() (BuilderCandidate, error) {
 		if local {
 			return not("a resumed run whose attempt ran on df-live-1")
 		}
+		if moves, err := r.builderMoves(); err != nil || moves > maxBuilderMoves {
+			return not("a run moved off draining builders more often than a run may be")
+		}
 	}
 	plan, err := readPlanHeader(r.governed.Plan().Path)
 	if err != nil {
@@ -271,7 +274,7 @@ func (r *Runner) attemptRanHere() (bool, error) {
 	if !ok {
 		return false, errors.New("durable ledger snapshot is required")
 	}
-	events, err := readRunEvents(snapshotter)
+	events, err := readAttemptEvents(snapshotter)
 	if err != nil {
 		return false, err
 	}
@@ -287,6 +290,9 @@ func (r *Runner) attemptRanHere() (bool, error) {
 	}
 	return false, nil
 }
+
+// readAttemptEvents reads the ledger attemptRanHere decides by (a seam: tests make it fail).
+var readAttemptEvents = readRunEvents
 
 // MaxBuilderLosses is the builder losses that fail a run (PR 4): its first loss starts the attempt again, its second
 // fails it as builder_lost. A move off a draining builder is never one.
@@ -306,18 +312,58 @@ func (r *Runner) builderLosses() (int, error) {
 	return InterruptionOf(events).BuilderLosses + r.prepareLosses, nil
 }
 
-// recoveryReason answers why a lost lease is recovered: serve's relay ended without a lost frame (a restart), or the
-// builder was lost.
+// recoveryReason answers why a lost lease is recovered: serve said it was stopping (a planned restart, never a loss),
+// serve's relay ended without a word (serve gone: a restart, counted), or the builder was lost.
 func recoveryReason(err error) string {
-	if errors.Is(err, builderproto.ErrRelayEnded) {
+	switch {
+	case errors.Is(err, builderproto.ErrServeStopping):
+		return builderproto.RecoveryStopping
+	case errors.Is(err, builderproto.ErrRelayEnded):
 		return builderproto.RecoveryRestart
 	}
 	return builderproto.RecoveryBuilderLost
 }
 
-// remoteRecovery answers how a remote command's end is recovered (PR 4), "" when it is not: a builder lost, or a relay
-// ended, with everything that came back applied; or a move off a builder whose machine is going, with everything that
-// came back applied, even when its last commit did not make it before the notice's time. A rewrite never is.
+// relayEndGrace is how long a run whose relay ended without serve's word waits for its own stop before it takes the end
+// for serve gone (a restart, counted): serve stopped with its runs would send them SIGTERM too.
+var relayEndGrace = 3 * time.Second
+
+// waitForOwnStop waits relayEndGrace at most for the run's own context to end.
+func (r *Runner) waitForOwnStop(ctx context.Context) {
+	timer := time.NewTimer(relayEndGrace)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+}
+
+// maxBuilderMoves (MaxBuilderMoves) is a variable for tests.
+var maxBuilderMoves = MaxBuilderMoves
+
+// MaxBuilderMoves is the moves off a draining builder a run may make on builders (PR 4): past it, its next attempt waits
+// for a local slot only. A move needs the builder's notice of termination (serve refuses a move from any other), and the
+// cap is the backstop that bounds the run's attempts whatever a builder says: at most 1 + R3's 1 + R6's 1 + one loss +
+// 5 moves (the fifth's attempt local), within the 16 a builder takes for R3's attempt on it.
+const MaxBuilderMoves = 4
+
+// builderMoves answers the run's moves off draining builders so far, from its ledger.
+func (r *Runner) builderMoves() (int, error) {
+	snapshotter, ok := r.events.(eventSnapshotter)
+	if !ok {
+		return 0, errors.New("durable ledger snapshot is required to count builder moves")
+	}
+	events, err := readRunEvents(snapshotter)
+	if err != nil {
+		return 0, err
+	}
+	return InterruptionOf(events).BuilderMoves, nil
+}
+
+// remoteRecovery answers how a remote command's end is recovered (PR 4), "" when it is not: a builder lost, a relay
+// ended or serve stopping, with everything that came back applied; or a move off a builder whose machine is going, with
+// everything that came back applied, even when its last commit did not make it before the notice's time. A rewrite never
+// is.
 func remoteRecovery(commandErr, bringBackErr error) string {
 	switch {
 	case errors.Is(commandErr, builderproto.ErrBuilderMoved):
@@ -339,6 +385,8 @@ func recoveryInterruption(how string) string {
 		return InterruptionBuilderMoved
 	case builderproto.RecoveryRestart:
 		return InterruptionBuilderRestart
+	case builderproto.RecoveryStopping:
+		return InterruptionServeStopping
 	}
 	return InterruptionBuilderLost
 }

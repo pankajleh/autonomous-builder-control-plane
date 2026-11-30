@@ -227,18 +227,21 @@ type NoBuilder struct {
 }
 
 // Recovery reasons (PR 4): why a run starts its attempt again in the same abcp run, its builder lost (a lost frame),
-// moved off a draining builder (a notice of termination), or serve's relay ended without a word (serve restarted while
-// the run lived).
+// moved off a draining builder (a notice of termination), serve's relay ended without a word (serve gone while the run
+// lived), or serve stopping (its bye on the relay first: a planned restart).
 const (
 	RecoveryBuilderLost = "builder_lost"
 	RecoveryDraining    = "draining"
 	RecoveryRestart     = "restart"
+	// RecoveryStopping: serve said it was stopping before the relay ended (a planned restart), never a loss.
+	RecoveryStopping = "stopping"
 )
 
 // Recovery (run, the first and only frame of its own socket connection): the run starts its attempt again after its
 // builder was lost, moved or its relay ended (PR 4). serve checks the caller as for reserve and logs it once, since
 // abcp run has no log of its own (its output goes nowhere). Attempt is the attempt the recovery starts; Losses the
-// builder losses the run has had, this one with them when it counts (a move never does); Limit the losses that fail it.
+// builder losses the run has had, this one with them when it counts (a move or a planned stop never does); Limit the
+// losses that fail it.
 type Recovery struct {
 	Base
 	RunID        string `json:"run_id"`

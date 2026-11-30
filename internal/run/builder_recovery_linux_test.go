@@ -23,6 +23,7 @@ import (
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/ledger"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/ralphex"
 	runctl "github.com/pankajleh/autonomous-builder-control-plane/internal/run"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/supervisor"
 )
 
 // Builder pool PR 4 (docs/plans/builder-pool-protocol.md §13): a lost builder, a Spot notice, a restart of serve and a
@@ -444,9 +445,10 @@ func TestASigtermedRunOnABuilderStopsAtRecoveryRequiredAndItsResumeIsDispatched(
 	}
 }
 
-// An ABCP restart while abcp run lives: serve's relay ends without a word, the builder loses serve and removes its
-// folder at once, the new serve's generation fences the old dispatch, and the run goes on, in the same abcp run, on the
-// builder registered again with the new serve, from what came back.
+// A planned ABCP restart while abcp run lives: serve says it stops on the run's relay, the builder loses serve and
+// removes its folder at once (the dispatch again on that builder makes the folder new), the new serve's generation fences
+// the old dispatch, and the run goes on, in the same abcp run, on the builder registered again with the new serve, from
+// what came back. A planned restart never costs the run a loss (SERVE_STOPPING).
 func TestARestartOfServeIsRecoveredOnTheNewGeneration(t *testing.T) {
 	f := runctl.NewDispatchFixture(t, "", engineScript(resumingEngine("echo waiting; exec sleep 60")), recoverable)
 	p := startPool(t, f)
@@ -470,8 +472,11 @@ func TestARestartOfServeIsRecoveredOnTheNewGeneration(t *testing.T) {
 	}
 	starts := startsOf(f.Events(t))
 	epoch, _ := runsOn(starts[len(starts)-1])["epoch"].(float64)
-	if len(starts) != 2 || starts[1].Payload[runctl.RecoveryOfKey] != runctl.InterruptionBuilderRestart || uint64(epoch)>>32 != p.server.Generation() || p.server.Generation() != old+1 {
+	if len(starts) != 2 || starts[1].Payload[runctl.RecoveryOfKey] != runctl.InterruptionServeStopping || uint64(epoch)>>32 != p.server.Generation() || p.server.Generation() != old+1 {
 		t.Fatalf("the starts = %v (generation %d, then %d)", starts, old, p.server.Generation())
+	}
+	if facts := runctl.InterruptionOf(f.Events(t)); facts.BuilderLosses != 0 {
+		t.Fatalf("a planned restart counted as a loss: %+v", facts)
 	}
 	if !strings.Contains(p.builderLog.String(), "abcp builder connection lost reason=connection") {
 		t.Fatalf("builder:\n%s", p.builderLog)
@@ -620,5 +625,257 @@ func TestABuilderLostWhileItPreparesIsReplacedAndCounted(t *testing.T) {
 	}
 	if !strings.Contains(p.serveLog.String(), "abcp builder pool recovery starting run="+f.RunID()+" reason=builder_lost attempt=1 losses=1 of 2") {
 		t.Fatalf("serve:\n%s", p.serveLog)
+	}
+}
+
+// wrapDispatcher wraps the leases a dispatcher reserves: the n-th by wrap (n from 1), the others as they are.
+type wrapDispatcher struct {
+	inner builderproto.Dispatcher
+	wrap  func(n int, lease builderproto.Lease) builderproto.Lease
+	mu    sync.Mutex
+	n     int
+}
+
+func (w *wrapDispatcher) NoteRecovery(ctx context.Context, recovery builderproto.Recovery) {
+	if noter, ok := w.inner.(builderproto.RecoveryNoter); ok {
+		noter.NoteRecovery(ctx, recovery)
+	}
+}
+
+func (w *wrapDispatcher) Reserve(ctx context.Context, reserve builderproto.Reserve) (builderproto.Lease, error) {
+	lease, err := w.inner.Reserve(ctx, reserve)
+	if err != nil {
+		return nil, err
+	}
+	w.mu.Lock()
+	w.n++
+	n := w.n
+	w.mu.Unlock()
+	return w.wrap(n, lease), nil
+}
+
+// losingLease is a lease whose builder is lost as the run is stopped: its command ends lost.
+type losingLease struct{ builderproto.Lease }
+
+func (l *losingLease) Run(ctx context.Context, command supervisor.Command) (supervisor.Result, error) {
+	result, err := l.Lease.Run(ctx, command)
+	if ctx.Err() != nil {
+		err = errors.Join(err, builderproto.ErrBuilderLost)
+	}
+	return result, err
+}
+
+// endingLease is a lease whose relay ends without serve's word (serve gone) once end is closed: its command never
+// starts.
+type endingLease struct {
+	builderproto.Lease
+	end chan struct{}
+}
+
+func (l *endingLease) Run(ctx context.Context, command supervisor.Command) (supervisor.Result, error) {
+	select {
+	case <-l.end:
+	case <-ctx.Done():
+	}
+	return supervisor.Result{ExitCode: -1}, fmt.Errorf("%w: %w", builderproto.ErrBuilderLost, builderproto.ErrRelayEnded)
+}
+
+// rewritingEngine commits, waits until the commit came back (the builder's brought-back mark), then moves the branch
+// back past it, its rewrite guard bypassed, and works on.
+const rewritingEngine = `
+branch=
+while [ "$#" -gt 0 ]; do case "$1" in --branch) branch=$2; shift 2 ;; *) shift ;; esac; done
+root=$(git rev-parse --show-toplevel) || exit 24
+git worktree add -q -b "$branch" "$root/.ralphex/worktrees/$branch" HEAD || exit 26
+cd "$root/.ralphex/worktrees/$branch" || exit 27
+echo one > one.txt && git add one.txt && git -c user.name=E -c user.email=e@example.test commit -qm 'build: one' || exit 28
+mark="$root/.git/abcp-brought-back"
+until [ "$(cat "$mark" 2>/dev/null)" = "$(git rev-parse HEAD)" ]; do sleep 0.1; done
+git -c core.hooksPath=/dev/null update-ref "refs/heads/$branch" HEAD~1 || exit 29
+echo rewritten
+exec sleep 60
+`
+
+// Review of PR 4, finding 1: a branch rewritten on the builder is BRANCH_REWRITTEN, whatever else happened to the
+// builder: a run stopped by SIGTERM whose builder is lost on the way out is never resumed with its rewrite.
+func TestARewriteOnABuilderIsNeverResumed(t *testing.T) {
+	f := runctl.NewDispatchFixture(t, "", engineScript(rewritingEngine), recoverable)
+	p := startPool(t, f)
+	release := runctl.HoldRunSlots(t, f.Repository())
+	defer release()
+	runner := f.Runner(t)
+	runner.SetBuilderDispatch(&wrapDispatcher{inner: p.reserves, wrap: func(_ int, lease builderproto.Lease) builderproto.Lease { return &losingLease{lease} }})
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	done := make(chan runctl.Result, 1)
+	go func() {
+		result, _ := runner.Run(ctx)
+		done <- result
+	}()
+	waitFor(t, func() bool { return strings.Contains(p.builderLog.String(), "refused: non_fast_forward") }, p.builderLog.String)
+	cancel(runctl.NewSignalCause(syscall.SIGTERM))
+	result := <-done
+	stop := lastTransition(t, f.Events(t))
+	if result.State != domain.StateFailed || stop.StateTo != domain.StateFailed || !strings.Contains(result.FailureReason, "BRANCH_REWRITTEN") {
+		t.Fatalf("a rewrite with a lost builder at a SIGTERM = %s %q, stop %s %v", result.State, result.FailureReason, stop.StateTo, stop.Payload)
+	}
+}
+
+// committingAnyEngine adds the run's worktree from its branch, or makes the branch, commits the plan and a file, and
+// succeeds.
+const committingAnyEngine = `
+branch=
+plan=
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--branch) branch=$2; shift 2 ;;
+		--*) shift ;;
+		*) plan=$1; shift ;;
+	esac
+done
+root=$(git rev-parse --show-toplevel) || exit 24
+rel=${plan#"$root"/}
+worktree="$root/.ralphex/worktrees/$branch"
+mkdir -p "$root/.ralphex/worktrees"
+if git rev-parse --verify -q "refs/heads/$branch" > /dev/null; then
+	git worktree add -q "$worktree" "$branch" || exit 26
+else
+	git worktree add -q -b "$branch" "$worktree" HEAD || exit 26
+fi
+mkdir -p "$worktree/$(dirname "$rel")" && cp "$plan" "$worktree/$rel" || exit 28
+cd "$worktree" || exit 29
+commit() { git -c user.name=E -c user.email=e@example.test commit -qm "$1"; }
+git add "$rel" && commit 'add execution plan' || exit 32
+echo done > done.txt && git add done.txt && commit 'build: done' || exit 33
+`
+
+// Review of PR 4, finding 9: a relay that ends without serve's word may be serve stopped with its runs; the run waits a
+// moment for its own stop, and a SIGTERM within it takes R6's path, uncounted. Without one, serve is taken for gone: a
+// restart, counted, recovered in the same abcp run.
+func TestARelayEndIsARestartOnlyWhenTheRunIsNotStoppedToo(t *testing.T) {
+	t.Run("stopped too", func(t *testing.T) {
+		f := runctl.NewDispatchFixture(t, "", engineScript(committingAnyEngine), recoverable)
+		p := startPool(t, f)
+		release := runctl.HoldRunSlots(t, f.Repository())
+		defer release()
+		end := make(chan struct{})
+		runner := f.Runner(t)
+		runner.SetBuilderDispatch(&wrapDispatcher{inner: p.reserves, wrap: func(n int, lease builderproto.Lease) builderproto.Lease {
+			if n == 1 {
+				return &endingLease{Lease: lease, end: end}
+			}
+			return lease
+		}})
+		ctx, cancel := context.WithCancelCause(context.Background())
+		defer cancel(nil)
+		done := make(chan runctl.Result, 1)
+		go func() {
+			result, _ := runner.Run(ctx)
+			done <- result
+		}()
+		implementingAgain(t, f, p, 1)
+		close(end)
+		time.Sleep(300 * time.Millisecond)
+		cancel(runctl.NewSignalCause(syscall.SIGTERM))
+		result := <-done
+		stop := lastTransition(t, f.Events(t))
+		if result.State != domain.StateRecoveryRequired || stop.Payload["interruption"] != runctl.InterruptionSIGTERM || runctl.InterruptionOf(f.Events(t)).BuilderLosses != 0 {
+			t.Fatalf("a relay end then SIGTERM = %s, stop %s %v", result.State, stop.Source, stop.Payload)
+		}
+	})
+	t.Run("not stopped", func(t *testing.T) {
+		defer runctl.SetRelayEndGraceForTests(200 * time.Millisecond)()
+		f := runctl.NewDispatchFixture(t, "", engineScript(committingAnyEngine), recoverable)
+		p := startPool(t, f)
+		release := runctl.HoldRunSlots(t, f.Repository())
+		defer release()
+		end := make(chan struct{})
+		close(end)
+		runner := f.Runner(t)
+		runner.SetBuilderDispatch(&wrapDispatcher{inner: p.reserves, wrap: func(n int, lease builderproto.Lease) builderproto.Lease {
+			if n == 1 {
+				return &endingLease{Lease: lease, end: end}
+			}
+			return lease
+		}})
+		result, err := runner.Run(context.Background())
+		if err != nil || !result.Accepted() {
+			t.Fatalf("a run whose relay ended = %s %q %v\nserve:\n%s", result.State, result.FailureReason, err, p.serveLog)
+		}
+		starts := startsOf(f.Events(t))
+		if len(starts) != 2 || starts[1].Payload[runctl.RecoveryOfKey] != runctl.InterruptionBuilderRestart || runctl.InterruptionOf(f.Events(t)).BuilderLosses != 1 {
+			t.Fatalf("the starts = %v", starts)
+		}
+	})
+}
+
+// Review of PR 4, findings 5 and 8: past the moves a run may make on builders, its next attempt waits for a local slot
+// only, however many builders are free: no builder's word can send it round the pool for ever. (The cap is 4; 0 here.)
+func TestARunMovedTooOftenGoesOnInALocalSlot(t *testing.T) {
+	bwrap := requireRealBwrap(t)
+	t.Setenv("PATH", "/usr/bin:/bin")
+	defer runctl.SetMaxBuilderMovesForTests(0)()
+	f := runctl.NewDispatchFixture(t, bwrap, engineScript(resumingEngine("echo waiting; exec sleep 60")), recoverable)
+	p := startPool(t, f)
+	p.addBuilder(t, f, secondBuilder, nil)
+	release := runctl.HoldRunSlots(t, f.Repository())
+	done := make(chan struct{})
+	var result runctl.Result
+	var runErr error
+	go func() {
+		defer close(done)
+		result, runErr = run(t, f, p, context.Background())
+	}()
+	implementingAgain(t, f, p, 1)
+	broughtBack(t, f, p, "build: one")
+	waitFor(t, func() bool {
+		data, _ := os.ReadFile(filepath.Join(f.Wall.RunFolder(f.RunID()), "repo", ".ralphex", "progress", "progress-plan.txt"))
+		return strings.Contains(string(data), "task 1 done")
+	}, p.serveLog.String)
+	writeNotice(t, p.runtime, "spot_interruption", time.Now().Add(2*time.Minute), os.Getuid())
+	// The move is recorded; the next attempt waits for a local slot, never asking serve again.
+	waitFor(t, func() bool { return lastTransition(t, f.Events(t)).StateTo == domain.StateRecoveryRequired }, p.serveLog.String)
+	time.Sleep(500 * time.Millisecond)
+	if p.reserves.count() != 1 {
+		t.Fatalf("a run past its moves asked serve %d times", p.reserves.count())
+	}
+	release()
+	<-done
+	if runErr != nil || !result.Accepted() {
+		stderr, _ := os.ReadFile(result.Ralphex.StderrRef.URI)
+		t.Fatalf("the run = %s %q %v\n%s\nserve:\n%s", result.State, result.FailureReason, runErr, stderr, p.serveLog)
+	}
+	starts := startsOf(f.Events(t))
+	if len(starts) != 2 || runsOn(starts[1]) != nil || starts[1].Payload[runctl.RecoveryOfKey] != runctl.InterruptionBuilderMoved || p.reserves.count() != 1 {
+		t.Fatalf("the starts = %v, %d reservations", starts, p.reserves.count())
+	}
+}
+
+// Review of PR 4, finding 4: an attempt here that goes on with a run whose attempts ran on builders starts from its
+// local repository brought to the branch df-live-1 holds; when the ledger that says where its attempts ran does not
+// read, the attempt fails (the wall's), rather than run on a repository that may lag the branch.
+func TestALocalResumeWhoseLedgerDoesNotReadFails(t *testing.T) {
+	bwrap := requireRealBwrap(t)
+	t.Setenv("PATH", "/usr/bin:/bin")
+	f := runctl.NewDispatchFixture(t, bwrap, engineScript(resumingEngine("echo 'human decision required: authority is unavailable' >&2; exit 17")), func(m *authority.Manifest) {
+		m.Ralphex.Timeout = "1m"
+	})
+	p := startPool(t, f)
+	release := runctl.HoldRunSlots(t, f.Repository())
+	paused, err := run(t, f, p, context.Background())
+	release()
+	if err != nil || paused.State != domain.StateHumanDecisionRequired {
+		t.Fatalf("the run = %s %q %v", paused.State, paused.FailureReason, err)
+	}
+	f.RecordDecision(t, "proceed")
+	defer runctl.FailAttemptLedgerReadsForTests()()
+	resumer := f.Runner(t)
+	if err := resumer.SetBuilderDispatch(p.reserves); err != nil {
+		t.Fatal(err)
+	}
+	result, _ := resumer.RunResume(context.Background())
+	stop := lastTransition(t, f.Events(t))
+	if result.State != domain.StateFailed || !strings.Contains(result.FailureReason, "where its attempts ran") || len(startsOf(f.Events(t))) != 1 {
+		t.Fatalf("a local resume whose ledger does not read = %s %q, stop %v", result.State, result.FailureReason, stop.Payload)
 	}
 }

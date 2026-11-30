@@ -32,6 +32,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/gitexec"
@@ -201,33 +202,51 @@ func (w *walledRun) applyBundle(ctx context.Context, fetch builderproto.Fetch, b
 		// The lease's epoch ended while the bundle waited for the setup lease: nothing of it is applied.
 		return fetched, builderproto.RefusedStale, nil
 	}
-	// Once it applies, a bundle applies whole, into both repositories, whatever ends the lease meanwhile: the product
-	// repository and the run's own then hold the same branch, for a dispatch that goes on with it (PR 4).
-	ctx = context.WithoutCancel(ctx)
-	if code, err := fetchBundle(ctx, w.product, bundle, ref); code != "" || err != nil {
+	// Once it applies, a bundle applies whole whatever ends the lease meanwhile (a stop, a loss), so the product
+	// repository's branch never moves past what the run knows, within applyBound for its size: a fetch that does not
+	// end by then is a bring-back that failed, and the run stops (PR 4). Should the lease end between the two fetches,
+	// the product repository holds the branch and the run's own lags it a step: the next attempt brings it up first
+	// (syncMirror), and this lease brings nothing more.
+	applyCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), applyBound(bundle))
+	defer stop()
+	if code, err := fetchBundle(applyCtx, w.product, bundle, ref); code != "" || err != nil {
 		if code == builderproto.RefusedNonFastForward {
 			w.rewrites++
 		}
 		return fetched, code, err
 	}
-	head, err := gitOutput(ctx, w.product, "rev-parse", "--verify", ref+"^{commit}")
+	head, err := gitOutput(applyCtx, w.product, "rev-parse", "--verify", ref+"^{commit}")
 	if err != nil || head != fetch.Head {
 		return fetched, builderproto.RefusedBundle, fmt.Errorf("the brought-back branch is at %q, not the fetch's %s", head, fetch.Head)
 	}
 	w.fetched = head
+	if !current() {
+		return head, "", nil
+	}
 	// The run's own repository on df-live-1 holds the branch too, as a local walled run's folder does.
 	if err := realDirectory(filepath.Join(w.repository, ".git")); err != nil {
 		return head, "", fmt.Errorf("the run's local repository: %w", err)
 	}
-	if code, err := fetchBundle(ctx, w.repository, bundle, ref); code != "" || err != nil {
+	if code, err := fetchBundle(applyCtx, w.repository, bundle, ref); code != "" || err != nil {
 		return head, "", errors.Join(err, fmt.Errorf("mirror the branch into the run's local repository: %s", code))
 	}
 	w.markBroughtBack(head)
 	return head, "", nil
 }
 
-// fetchBundle fetches ref from bundle into repository's ref, fast-forward only, every object checked.
-func fetchBundle(ctx context.Context, repository, bundle, ref string) (string, error) {
+// applyBound bounds applying a bundle of its size: two minutes, and a second more for each 16 MiB (a bundle is at most
+// 2 GiB, so at most about four minutes). A seam: tests shorten it.
+var applyBound = func(bundle string) time.Duration {
+	size := int64(0)
+	if info, err := os.Stat(bundle); err == nil {
+		size = min(info.Size(), builderproto.MaxFetchBundleBytes)
+	}
+	return 2*time.Minute + time.Duration(size/(16<<20))*time.Second
+}
+
+// fetchBundle fetches ref from bundle into repository's ref, fast-forward only, every object checked (a seam: tests make
+// one never end).
+var fetchBundle = func(ctx context.Context, repository, bundle, ref string) (string, error) {
 	fetch := exec.CommandContext(ctx, "git", "-c", "transfer.fsckObjects=true", "-c", "fetch.fsckObjects=true",
 		"fetch", "--no-progress", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--", bundle, ref+":"+ref)
 	fetch.Dir = repository
@@ -313,6 +332,9 @@ func (b *remoteBringBack) Append(message builderproto.Append, body []byte) error
 	if state != nil && state.refused {
 		return errors.New("the file's mirror was refused before")
 	}
+	// A file the mirror holds already (a dispatch that went on with the run seeded it, PR 4, even empty) is there to
+	// append to; only a new one is made.
+	held := state != nil
 	if state == nil {
 		count, limit := 0, builderproto.MaxSessionFiles
 		if message.Kind == builderproto.AppendProgress {
@@ -361,7 +383,7 @@ func (b *remoteBringBack) Append(message builderproto.Append, body []byte) error
 	if err != nil {
 		return b.refuseLocked(key, message, err.Error())
 	}
-	if err := appendAt(path, message.Offset, body); err != nil {
+	if err := appendAt(path, message.Offset, body, !held); err != nil {
 		return b.refuseLocked(key, message, err.Error())
 	}
 	state.digest.Write(body)
@@ -440,11 +462,11 @@ func (b *remoteBringBack) target(message builderproto.Append) (string, error) {
 	return filepath.Join(dir, filepath.Base(message.Name)), nil
 }
 
-// appendAt writes data at the end of path, which must be offset bytes long: made new for the first append, appended
-// in place after, never through a link.
-func appendAt(path string, offset int64, data []byte) error {
+// appendAt writes data at the end of path, which must be offset bytes long: made new (fresh) for a file the mirror did
+// not hold, appended in place after, never through a link.
+func appendAt(path string, offset int64, data []byte, fresh bool) error {
 	flags := os.O_WRONLY | os.O_APPEND | syscall.O_NOFOLLOW
-	if offset == 0 {
+	if fresh {
 		flags |= os.O_CREATE | os.O_EXCL
 	}
 	file, err := os.OpenFile(path, flags, 0o600)

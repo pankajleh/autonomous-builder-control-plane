@@ -558,6 +558,16 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 	var dispatchParallel int
 	var dispatchCandidate BuilderCandidate
 	slotAgain := func() error {
+		// Past the moves a run may make (MaxBuilderMoves), its next attempt waits for a local slot only: no builder's word
+		// can send it round the pool for ever (PR 4).
+		if moves, err := r.builderMoves(); err != nil || moves > maxBuilderMoves {
+			acquired, err := acquireExecutionSlots(ctx, r.governed.Repository().Path, max(dispatchParallel, 1), !r.governed.Worktree().Enabled)
+			if err != nil {
+				return fmt.Errorf("acquire run slot: %w", err)
+			}
+			slots, builderLease = acquired, nil
+			return nil
+		}
 		acquired, lease, err := r.acquireSlotOrBuilder(ctx, dispatchParallel, dispatchCandidate, true)
 		if err != nil {
 			return fmt.Errorf("acquire run slot: %w", err)
@@ -955,8 +965,13 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 					break
 				}
 			}
-			lost := errors.Is(prepareErr, builderproto.ErrBuilderLost)
-			if ctx.Err() != nil || !lost && !errors.Is(prepareErr, builderproto.ErrBuilderBusy) {
+			if errors.Is(prepareErr, builderproto.ErrRelayEnded) {
+				r.waitForOwnStop(ctx)
+			}
+			// serve said it was stopping (a planned restart): as a builder that refused the dispatch, never a loss.
+			stopping := errors.Is(prepareErr, builderproto.ErrServeStopping)
+			lost := errors.Is(prepareErr, builderproto.ErrBuilderLost) && !stopping
+			if ctx.Err() != nil || !lost && !stopping && !errors.Is(prepareErr, builderproto.ErrBuilderBusy) {
 				return r.failOnBuilder(ctx, result, startFrom, prepareErr, nil)
 			}
 			if lost {
@@ -1001,7 +1016,13 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 			// An attempt here that goes on with a run whose attempts all ran on builders (PR 4) starts from its local
 			// repository brought to the branch df-live-1 holds; once a build has run in it, it is the build's.
 			if r.resume || r.interrupted || recoveryOf != "" {
-				if here, err := r.attemptRanHere(); err == nil && !here {
+				here, err := r.attemptRanHere()
+				if err != nil {
+					// Whether the local repository is ABCP's mirror or a build's is the ledger's to say: without it the
+					// attempt cannot know it starts from the branch df-live-1 holds (as dispatchable refuses then too).
+					return r.fail(ctx, result, startFrom, "build-wall", fmt.Errorf("%w: read the run's ledger for where its attempts ran: %v", ErrBuildWallUnavailable, err), nil)
+				}
+				if !here {
 					if err := walled.startBranch(ctx); err != nil {
 						return r.fail(ctx, result, startFrom, "build-wall", err, nil)
 					}
@@ -1159,9 +1180,23 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 		// interruption, the builder's slot given back, then another slot, local or on another builder, by the same rules,
 		// and the next attempt from the run's branch as df-live-1 holds it and its mirrored progress. A loss counts: the
 		// run's second fails it as builder_lost, as before; a move never counts.
+		// A rewrite at any time is BRANCH_REWRITTEN, as for a local walled run, whatever else happened to the builder: it is
+		// never resumed nor started again.
+		if onBuilder != nil && errors.Is(processErr, ErrBranchRewritten) {
+			releaseBuilder()
+			if _, api := APICancelProvenance(ctx); api {
+				return r.cancel(ctx, result, domain.StateImplementing, "ralphex-adapter", processErr, processRefs(process))
+			}
+			return r.fail(ctx, result, domain.StateImplementing, "ralphex-adapter", processErr, processRefs(process))
+		}
+		// A relay that ended without serve's word may be serve stopped with its runs (SIGTERM to them all): the run's own
+		// stop is waited for a moment, so it takes R6's path rather than a loss.
+		if onBuilder != nil && errors.Is(commandErr, builderproto.ErrRelayEnded) {
+			r.waitForOwnStop(ctx)
+		}
 		if how := remoteRecovery(commandErr, bringBackErr); onBuilder != nil && how != "" && sideErr == nil && ctx.Err() == nil {
 			losses, lossErr := r.builderLosses()
-			counted := how != builderproto.RecoveryDraining
+			counted := how == builderproto.RecoveryBuilderLost || how == builderproto.RecoveryRestart
 			if counted {
 				losses++
 			}

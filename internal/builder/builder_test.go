@@ -1691,3 +1691,23 @@ func TestADispatchThatGoesOnWithTheRunStartsAtItsBranchAndProgress(t *testing.T)
 		t.Fatalf("a progress file elsewhere = %#v", failed)
 	}
 }
+
+// Review of PR 4, finding 7: a staged progress file of another size than the dispatch names says both sizes.
+func TestAStagedProgressFileOfAnotherSizeSaysBoth(t *testing.T) {
+	w := newWorld(t, "", "")
+	j, _ := resumeJob(t, w, "run-sizes", "# progress\nstarted\none done\n")
+	staging := t.TempDir()
+	d := &dispatch{s: &session{b: &Builder{workspace: stubWorkspace{}}}, spec: j.spec, staging: staging, streams: map[string]*inbound{}}
+	for name, data := range j.streams {
+		path := filepath.Join(staging, strings.ReplaceAll(name, ":", "-"))
+		os.WriteFile(path, data, 0o600)
+		d.streams[name] = &inbound{path: path}
+	}
+	// The staged file lost a byte after it was checked.
+	progress := d.streams[builderproto.FileStream("p0")].path
+	os.WriteFile(progress, []byte("# progress\nstarted\none done"), 0o600)
+	_, err := newMirror(context.Background(), d)
+	if err == nil || !strings.Contains(err.Error(), "holds 27 bytes, not the dispatch's 28") || strings.Contains(err.Error(), "<nil>") {
+		t.Fatalf("newMirror = %v", err)
+	}
+}

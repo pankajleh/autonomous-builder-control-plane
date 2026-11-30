@@ -88,8 +88,11 @@ func newMirror(ctx context.Context, d *dispatch) (*mirror, error) {
 		digest := sha256.New()
 		n, err := io.Copy(digest, staged)
 		staged.Close()
-		if err != nil || n != file.Size {
-			return nil, fmt.Errorf("the staged progress file %s: %v", file.Target, err)
+		if err != nil {
+			return nil, fmt.Errorf("read the staged progress file %s: %w", file.Target, err)
+		}
+		if n != file.Size {
+			return nil, fmt.Errorf("the staged progress file %s holds %d bytes, not the dispatch's %d", file.Target, n, file.Size)
 		}
 		m.files[builderproto.AppendProgress+"/"+filepath.Base(file.Target)] = &mirrored{sent: n, digest: digest}
 	}

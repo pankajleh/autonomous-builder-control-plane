@@ -53,12 +53,15 @@ func TestTheLedgerCountsBuilderLossesAndKeepsTheOneResume(t *testing.T) {
 		{domain.StateRecoveryRequired, map[string]any{"interruption": InterruptionBuilderMoved, "recovery": RecoveryResume}},
 	}
 	facts := InterruptionOf(recoveryEvents(t, steps...))
-	if facts.BuilderLosses != 1 || facts.Resumed || facts.Attempts != 2 || !facts.Resumable() || facts.Settled() {
+	if facts.BuilderLosses != 1 || facts.BuilderMoves != 1 || facts.Resumed || facts.Attempts != 2 || !facts.Resumable() || facts.Settled() {
 		t.Fatalf("waiting at a move's RECOVERY_REQUIRED: %+v", facts)
 	}
 	steps = append(steps, step{domain.StateExecutionStarting, recovered(InterruptionBuilderMoved)}, step{domain.StateImplementing, nil},
+		step{domain.StateRecoveryRequired, map[string]any{"interruption": InterruptionServeStopping, "recovery": RecoveryResume}},
+		step{domain.StateExecutionStarting, recovered(InterruptionServeStopping)}, step{domain.StateImplementing, nil},
 		step{domain.StateRecoveryRequired, map[string]any{"interruption": InterruptionBuilderRestart, "recovery": RecoveryResume}})
-	if facts := InterruptionOf(recoveryEvents(t, steps...)); facts.BuilderLosses != 2 || facts.Resumed {
+	// A planned restart (SERVE_STOPPING) is no loss; an unannounced one (BUILDER_RESTART) is.
+	if facts := InterruptionOf(recoveryEvents(t, steps...)); facts.BuilderLosses != 2 || facts.BuilderMoves != 1 || facts.Resumed {
 		t.Fatalf("after a restart: %+v", facts)
 	}
 	// R6's own resume, from a SIGTERM's RECOVERY_REQUIRED, is the run's one.
@@ -74,7 +77,7 @@ func TestTheLedgerCountsBuilderLossesAndKeepsTheOneResume(t *testing.T) {
 // repository is then ABCP's own mirror of its branch. One whose attempt ran here stays here, and one whose ledger does
 // not read is asked about again (not a final answer).
 func TestAResumedRunGoesToABuilderOnlyWhileNoAttemptRanHere(t *testing.T) {
-	for name, want := range map[string]bool{"on builders": true, "here": false, "no ledger": false} {
+	for name, want := range map[string]bool{"on builders": true, "here": false, "no ledger": false, "moved too often": false} {
 		t.Run(name, func(t *testing.T) {
 			f := NewDispatchFixture(t, "", "#!/bin/sh\nexit 0\n", nil)
 			if name != "no ledger" {
@@ -86,8 +89,15 @@ func TestAResumedRunGoesToABuilderOnlyWhileNoAttemptRanHere(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				for _, event := range recoveryEvents(t, step{domain.StateAuthorityValidated, nil}, step{domain.StateExecutionStarting, start},
-					step{domain.StateImplementing, nil}, step{domain.StateHumanDecisionRequired, nil}) {
+				steps := []step{{domain.StateAuthorityValidated, nil}, {domain.StateExecutionStarting, start}, {domain.StateImplementing, nil}}
+				if name == "moved too often" {
+					// One move more than a run may make on builders (MaxBuilderMoves): it goes on here.
+					for move := 0; move <= MaxBuilderMoves; move++ {
+						steps = append(steps, step{domain.StateRecoveryRequired, map[string]any{"interruption": InterruptionBuilderMoved, "recovery": RecoveryResume}},
+							step{domain.StateExecutionStarting, start}, step{domain.StateImplementing, nil})
+					}
+				}
+				for _, event := range recoveryEvents(t, append(steps, step{domain.StateHumanDecisionRequired, nil})...) {
 					if err := events.Append(event); err != nil {
 						t.Fatal(err)
 					}

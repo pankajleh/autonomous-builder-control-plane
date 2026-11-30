@@ -4,9 +4,11 @@ package run
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/authority"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/domain"
@@ -143,4 +145,26 @@ func (f *DispatchFixture) RecordDecision(t *testing.T, answer string) {
 	if err := events.Append(event); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// SetMaxBuilderMovesForTests sets the moves a run may make on builders (MaxBuilderMoves) until the answered restore.
+func SetMaxBuilderMovesForTests(moves int) func() {
+	old := maxBuilderMoves
+	maxBuilderMoves = moves
+	return func() { maxBuilderMoves = old }
+}
+
+// SetRelayEndGraceForTests sets how long a run whose relay ended waits for its own stop, until the answered restore.
+func SetRelayEndGraceForTests(grace time.Duration) func() {
+	old := relayEndGrace
+	relayEndGrace = grace
+	return func() { relayEndGrace = old }
+}
+
+// FailAttemptLedgerReadsForTests makes the ledger read that says where a run's attempts ran fail, until the answered
+// restore.
+func FailAttemptLedgerReadsForTests() func() {
+	old := readAttemptEvents
+	readAttemptEvents = func(eventSnapshotter) ([]ledger.Event, error) { return nil, errors.New("the ledger does not read") }
+	return func() { readAttemptEvents = old }
 }

@@ -28,6 +28,10 @@ var ErrBuilderLost = errors.New("builder_lost")
 // restart while abcp run lived). The run recovers as for a loss, with reason restart.
 var ErrRelayEnded = errors.New("serve's relay ended")
 
+// ErrServeStopping, with ErrBuilderLost, says serve told the run it was stopping (its bye: a planned ABCP restart) before
+// its relay ended: the run recovers, and it is never counted as a loss.
+var ErrServeStopping = errors.New("serve is stopping")
+
 // ErrBuilderMoved says the builder stopped the command itself because its machine is going (Spot's notice, the
 // termination hook), once its work came back (PR 4): the run starts the attempt again elsewhere, and the move never
 // counts as a loss.

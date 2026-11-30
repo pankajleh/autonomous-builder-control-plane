@@ -173,8 +173,21 @@ func (l *clientLease) read() {
 	for {
 		frame, err := l.conn.Receive()
 		if err != nil {
-			// serve's relay ended without a lost frame first: serve itself stopped (PR 4: recovered with reason restart).
-			l.setLost(fmt.Errorf("%w: %w", builderproto.ErrBuilderLost, builderproto.ErrRelayEnded))
+			if builderproto.ConnectionEnded(err) {
+				// serve's relay ended without a lost frame or its bye first: serve itself went (PR 4: recovered with
+				// reason restart, counted).
+				l.setLost(fmt.Errorf("%w: %w", builderproto.ErrBuilderLost, builderproto.ErrRelayEnded))
+			} else {
+				// A frame cut short, too large or that does not decode is the relay broken, not serve gone.
+				l.setLost(fmt.Errorf("%w: the relay broke: %w", builderproto.ErrBuilderLost, err))
+			}
+			return
+		}
+		if bye, ok := frame.Message.(*builderproto.Bye); ok {
+			// serve is stopping (its own SIGTERM, a planned restart) and says so before it closes the relay: the run
+			// recovers, never charged a loss (PR 4).
+			l.setLost(fmt.Errorf("%w: %w: %s", builderproto.ErrBuilderLost, builderproto.ErrServeStopping, bounded(bye.Reason, 64)))
+			l.conn.Close()
 			return
 		}
 		message, ok := frame.Message.(builderproto.DispatchMessage)

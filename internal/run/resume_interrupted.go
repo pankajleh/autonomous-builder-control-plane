@@ -44,6 +44,8 @@ const (
 	InterruptionBuilderLost    = "BUILDER_LOST"
 	InterruptionBuilderMoved   = "BUILDER_DRAINING"
 	InterruptionBuilderRestart = "BUILDER_RESTART"
+	// InterruptionServeStopping: serve said it was stopping (a planned ABCP restart): never a loss.
+	InterruptionServeStopping = "SERVE_STOPPING"
 )
 
 // builderInterruption reports whether a RECOVERY_REQUIRED's interruption is a builder's (PR 4), and whether it counts
@@ -52,7 +54,7 @@ func builderInterruption(interruption string) (builder, counted bool) {
 	switch interruption {
 	case InterruptionBuilderLost, InterruptionBuilderRestart:
 		return true, true
-	case InterruptionBuilderMoved:
+	case InterruptionBuilderMoved, InterruptionServeStopping:
 		return true, false
 	}
 	return false, false
@@ -110,8 +112,10 @@ type Interruption struct {
 	// FreshAttemptUsed: R3's fresh attempt ran (a RETRYING edge), so the resumed run gets none.
 	FreshAttemptUsed bool
 	// BuilderLosses counts the run's builder losses (PR 4): RECOVERY_REQUIRED edges whose interruption is BUILDER_LOST or
-	// BUILDER_RESTART. A move off a draining builder is not one.
+	// BUILDER_RESTART. A move off a draining builder is not one, nor a planned restart (SERVE_STOPPING). BuilderMoves
+	// counts the moves (BUILDER_DRAINING).
 	BuilderLosses int
+	BuilderMoves  int
 	// LastEvent is when the run's ledger last recorded anything.
 	LastEvent time.Time
 	// recoveryResume: the run's RECOVERY_REQUIRED names recovery RESUME (only this package records one).
@@ -151,6 +155,9 @@ func InterruptionOf(events []ledger.Event) Interruption {
 			interruption, _ := event.Payload["interruption"].(string)
 			if _, counted := builderInterruption(interruption); counted {
 				facts.BuilderLosses++
+			}
+			if interruption == InterruptionBuilderMoved {
+				facts.BuilderMoves++
 			}
 		}
 	}
