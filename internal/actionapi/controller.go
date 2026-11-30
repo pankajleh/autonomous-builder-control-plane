@@ -381,6 +381,14 @@ func (c *Controller) ProcessOperation(ctx context.Context, runID, operationID st
 	}
 	if decodeErr != nil {
 		_, appendErr := c.journal.AppendOutcome(ctx, runID, operationID, actioncontrol.StatusRejected, nil, rejectionCode(decodeErr))
+		if appendErr != nil {
+			// The journal refuses a rejection once a peer worker has claimed
+			// the operation after this worker's pre-claim read; that peer's
+			// effect may be what this later snapshot sees. Defer to the claim.
+			if current, readErr := c.journal.Read(ctx, runID, operationID); readErr == nil && current.Claim != nil {
+				return c.resolveDecision(ctx, runID, operationID, false)
+			}
+		}
 		return errors.Join(decodeErr, mapJournalError(appendErr))
 	}
 	_, created, err := c.journal.CreateClaim(ctx, runID, operationID, "", actioncontrol.DecisionEventDomain)

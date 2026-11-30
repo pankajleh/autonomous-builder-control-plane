@@ -428,7 +428,7 @@ func (c *Controller) ensureSealedSubmission(ctx context.Context, assembled assem
 	}
 	var seal githublifecycle.AuthorizationSealV1
 	if sealFound {
-		seal, err = githublifecycle.ParseCanonicalAuthorizationSealV1(sealData, input, c.contracts)
+		seal, err = c.parseDurableSeal(attempt, sealData, input)
 		if err != nil {
 			return sealed, submission, false, ledger.TransitionBarrier{}, err
 		}
@@ -507,6 +507,30 @@ func (c *Controller) ensureSealedSubmission(ctx context.Context, assembled assem
 	}
 	_, _, err = attempt.publish("target-submission.json", submission.CanonicalJSON())
 	return sealed, submission, false, barrier, err
+}
+
+// parseDurableSeal re-parses the persisted authorization seal on recovery. A
+// seal references any retained record above the 32-KiB inline cutoff by digest
+// only, so the bare seal cannot be parsed without its CanonicalRecordSetV1.
+// Once published, the self-contained sealed authorization carries exactly those
+// records; its seal must be byte-identical to the persisted seal.
+func (c *Controller) parseDurableSeal(attempt *attemptStore, sealData []byte, input githublifecycle.MergeInput) (githublifecycle.AuthorizationSealV1, error) {
+	sealedData, sealedFound, err := attempt.read("sealed-authorization.json")
+	if err != nil {
+		return githublifecycle.AuthorizationSealV1{}, err
+	}
+	if !sealedFound {
+		return githublifecycle.ParseCanonicalAuthorizationSealV1(sealData, input, c.contracts)
+	}
+	sealed, err := githublifecycle.ParseCanonicalSealedMergeAuthorizationV1(sealedData, c.contracts)
+	if err != nil {
+		return githublifecycle.AuthorizationSealV1{}, err
+	}
+	seal := sealed.Seal()
+	if sealed.MergeInput().SHA256() != input.SHA256() || !bytes.Equal(seal.CanonicalJSON(), sealData) {
+		return githublifecycle.AuthorizationSealV1{}, errors.New("durable authorization seal disagrees with the sealed authorization")
+	}
+	return seal, nil
 }
 
 func (c *Controller) reconcile(ctx context.Context, lease *ledger.RunTransitionLease, assembled assembledAuthority, attempt *attemptStore, sealed githublifecycle.SealedMergeAuthorizationV1, submission githublifecycle.TargetSubmissionV1, barrier ledger.TransitionBarrier) (Result, error) {
