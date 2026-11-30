@@ -102,8 +102,10 @@ func TestWhichRunsMayGoToABuilder(t *testing.T) {
 					CodexHome: filepath.Join(t.TempDir(), "lanes-groq"), QueueTimeout: "1s",
 					Models: []openmodel.Model{{Name: "gpt-oss-120b", ID: "openai/gpt-oss-120b", Origin: "US", ContextWindow: 131072, Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"}}}}
 		}},
-		{name: "a resumed run", runner: func(r *Runner) { r.resume = true }},
-		{name: "an interrupted run", runner: func(r *Runner) { r.interrupted = true }},
+		// PR 4: a resumed run goes afresh only while no attempt of it ran here, which its ledger says
+		// (TestAResumedRunGoesToABuilderOnlyWhileNoAttemptRanHere); one whose ledger does not read stays local.
+		{name: "a resumed run whose ledger does not read", runner: func(r *Runner) { r.resume = true }},
+		{name: "an interrupted run whose ledger does not read", runner: func(r *Runner) { r.interrupted = true }},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

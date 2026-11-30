@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -413,4 +414,327 @@ func freeLoopback(t *testing.T) string {
 	}
 	defer listener.Close()
 	return listener.Addr().String()
+}
+
+// realPool is serve's pool over real TLS on 127.0.0.1 and the real abcp builder processes registered with it (PR 4):
+// each in a mount namespace of its own, its own builds root bound over the wall's, its own runtime and state folders.
+type realPool struct {
+	t                     *testing.T
+	bwrap, bin            string
+	base                  *runctl.DispatchFixture
+	server                *builderpool.Server
+	serveLog              *syncBuffer
+	client                *builderpool.Client
+	listen, pin, manifest string
+	uid                   int
+	builders              map[string]*realBuilder
+}
+
+// realBuilder is one abcp builder process and its folders.
+type realBuilder struct {
+	*builderProcess
+	instance, builds, runtime, state, wall string
+}
+
+func startRealPool(t *testing.T, script string) *realPool {
+	t.Helper()
+	bwrap := requireRealBwrap(t)
+	bin := buildAbcp(t, shortTemp(t, "abcp-bin"))
+	t.Setenv("PATH", "/usr/bin:/bin")
+	base := runctl.NewDispatchFixture(t, bwrap, "#!/bin/sh\nexit 0\n", nil)
+	shareRalphex(t, base, script)
+	openTo(bin)
+	p := &realPool{t: t, bwrap: bwrap, bin: bin, base: base, uid: os.Getuid(), builders: map[string]*realBuilder{}}
+	if p.uid == 0 {
+		p.uid = 1000
+	}
+	facts, err := builder.ReadFacts(context.Background(), base.Wall, []string{base.Ralphex})
+	if err != nil {
+		t.Fatal(err)
+	}
+	facts.AbcpSHA256 = digestOf(t, bin)
+	p.manifest = filepath.Join(base.Root, "sync-manifest.json")
+	writePrivate(t, p.manifest, fmt.Sprintf(`{"schema_version":1,"packed_at":"2026-11-29T10:00:00Z","wall_file_sha256":%q,"folders":[],`+
+		`"files":[{"path":%q,"role":"ralphex","sha256":%q},{"path":%q,"role":"abcp","sha256":%q}]}`,
+		base.Wall.SHA256(), base.Ralphex, facts.Ralphex[0].SHA256, bin, facts.AbcpSHA256), 0o644)
+	for _, path := range []string{base.Home, filepath.Join(base.Home, ".nvm")} {
+		os.Chown(path, p.uid, p.uid)
+	}
+	for _, path := range []string{base.Ralphex, filepath.Join(base.Root, "runtime", "builds"), filepath.Join(base.Root, "vendor", "node", "x"),
+		filepath.Join(base.Root, "vendor", "versions", "x"), filepath.Join(base.Root, "vendor", "brands", "x"), p.manifest} {
+		openTo(path)
+	}
+	os.Chmod(base.Ralphex, 0o755)
+	_, key, _ := ed25519.GenerateKey(rand.Reader)
+	p.pin, _ = builderproto.KeySHA256(key.Public())
+	peers, _ := builderproto.AllowedPeers([]string{"127.0.0.0/8"})
+	serveRoot := shortTemp(t, "bpp")
+	p.listen = freeLoopback(t)
+	p.serveLog = &syncBuffer{}
+	p.server, err = builderpool.Start(context.Background(), builderpool.Config{
+		Pool: builderpool.Pool{File: builderpool.PoolFileV1{SchemaVersion: 1, Listen: p.listen, AllowedPeers: []string{"127.0.0.0/8"}, MaxBuilders: 3, SlotsPerBuilder: 2,
+			Lanes: []string{"codex-api"}, SyncManifestFile: p.manifest}, Key: key, KeySHA256: p.pin, Credentials: [][]byte{[]byte(poolCredential)}, Peers: peers},
+		Root: filepath.Join(serveRoot, builderpool.FolderName), Dispatch: true, Log: p.serveLog,
+		Facts:      func(context.Context) (builderproto.Facts, error) { return facts, nil },
+		OwnerCheck: func(string, string, int) error { return nil },
+		Timing:     builderpool.Timing{Hello: 10 * time.Second, Heartbeat: time.Second, LostAfter: 3 * time.Second, FactsEvery: time.Hour},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { p.server.Close() })
+	if p.client, err = builderpool.NewClient(builderpool.SocketPath(serveRoot), strings.Repeat("1", 64)); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// start starts (or starts again) the abcp builder of instance, and waits until it is registered.
+func (p *realPool) start(instance string) *realBuilder {
+	t := p.t
+	t.Helper()
+	b := p.builders[instance]
+	if b == nil {
+		b = &realBuilder{instance: instance, builds: filepath.Join(p.base.Root, "b-"+instance+"-builds"), runtime: filepath.Join(shmDir(t), "run"),
+			state: filepath.Join(p.base.Root, "b-"+instance+"-state")}
+		os.Chmod(filepath.Dir(b.runtime), 0o755)
+		for _, dir := range []string{b.builds, b.runtime, b.state} {
+			os.MkdirAll(dir, 0o700)
+		}
+		wallData, _ := os.ReadFile(p.base.WallFile)
+		b.wall = filepath.Join(b.state, "build-wall.json")
+		writePrivate(t, b.wall, string(wallData), 0o600)
+		writePrivate(t, filepath.Join(b.runtime, "pool.credential"), poolCredential+"\n", 0o400)
+		writePrivate(t, filepath.Join(b.runtime, "instance.json"), `{"schema_version":1,"instance_id":"`+instance+`","private_ip":"127.0.0.1","market":"spot"}`, 0o644)
+		for _, path := range []string{b.builds, b.runtime, b.state, b.wall, filepath.Join(b.runtime, "pool.credential"), filepath.Join(b.runtime, "instance.json")} {
+			os.Chown(path, p.uid, p.uid)
+		}
+		openTo(b.wall)
+		for _, dir := range []string{b.builds, b.runtime, b.state} {
+			os.Chmod(dir, 0o700)
+		}
+		p.builders[instance] = b
+	}
+	command := exec.Command(p.bwrap, "--dev-bind", "/", "/", "--bind", b.builds, p.base.Builds, "--die-with-parent", "--",
+		p.bin, "builder", "--controller", p.listen, "--server-key-sha256", p.pin, "--credential-file", filepath.Join(b.runtime, "pool.credential"),
+		"--instance-file", filepath.Join(b.runtime, "instance.json"), "--wall-file", b.wall, "--sync-manifest-file", p.manifest,
+		"--slots", "2", "--ralphex", p.base.Ralphex, "--runtime-dir", b.runtime, "--state-dir", b.state)
+	command.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + p.base.Home}
+	command.Dir = "/"
+	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if os.Getuid() == 0 {
+		command.SysProcAttr.Credential = &syscall.Credential{Uid: uint32(p.uid), Gid: uint32(p.uid)}
+	}
+	b.builderProcess = &builderProcess{command: command, log: &syncBuffer{}, exited: make(chan int, 1)}
+	command.Stdout, command.Stderr = b.log, b.log
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	process := b.builderProcess
+	go func() {
+		command.Wait()
+		process.exited <- command.ProcessState.ExitCode()
+	}()
+	t.Cleanup(func() { syscall.Kill(-command.Process.Pid, syscall.SIGKILL) })
+	waitFor(t, func() bool {
+		for _, registered := range p.server.Builders() {
+			if registered.InstanceID == instance {
+				return true
+			}
+		}
+		return false
+	}, func() string { return p.serveLog.String() + "\nbuilder:\n" + b.log.String() })
+	return b
+}
+
+// kill kills the builder's process group, as kill -9 would, and waits until serve has lost it.
+func (p *realPool) kill(b *realBuilder) {
+	p.t.Helper()
+	syscall.Kill(-b.command.Process.Pid, syscall.SIGKILL)
+	<-b.exited
+	waitFor(p.t, func() bool {
+		for _, registered := range p.server.Builders() {
+			if registered.InstanceID == b.instance {
+				return false
+			}
+		}
+		return true
+	}, p.serveLog.String)
+}
+
+// run starts a run of the shared Ralphex on the pool, its local slots held so it goes to a builder.
+func (p *realPool) run(f *runctl.DispatchFixture, resume func(*runctl.Runner) (runctl.Result, error)) chan runctl.Result {
+	p.t.Helper()
+	release := runctl.HoldRunSlots(p.t, f.Repository())
+	runner := f.Runner(p.t)
+	if err := runner.SetBuilderDispatch(p.client); err != nil {
+		p.t.Fatal(err)
+	}
+	done := make(chan runctl.Result, 1)
+	go func() {
+		defer release()
+		var result runctl.Result
+		if resume != nil {
+			result, _ = resume(runner)
+		} else {
+			result, _ = runner.Run(context.Background())
+		}
+		done <- result
+	}()
+	return done
+}
+
+func (p *realPool) wait(done chan runctl.Result, f *runctl.DispatchFixture) runctl.Result {
+	p.t.Helper()
+	select {
+	case result := <-done:
+		return result
+	case <-time.After(3 * time.Minute):
+		p.t.Fatalf("the run did not end:\n%s", p.serveLog)
+	}
+	return runctl.Result{}
+}
+
+func (p *realPool) builderOf(f *runctl.DispatchFixture, start int) *realBuilder {
+	p.t.Helper()
+	var instance string
+	waitFor(p.t, func() bool {
+		starts := startsOf(f.Events(p.t))
+		if len(starts) < start {
+			return false
+		}
+		instance, _ = runsOn(starts[start-1])["instance_id"].(string)
+		return instance != ""
+	}, p.serveLog.String)
+	return p.builders[instance]
+}
+
+// recoveryScript is the Ralphex every run of the PR 4 two-process test shares, by its folder's name: a first start that
+// is lost works on until it is killed; one that moves works on until its builder's machine goes; one that pauses asks
+// for a person. Each start that goes on with its run checks its branch and progress came with it, and finishes.
+func recoveryScript() string {
+	return engineScript(`
+lost() {` + resumingEngine("echo waiting; exec sleep 60") + `}
+pause() {` + resumingEngine("echo 'human decision required: authority is unavailable' >&2; exit 17") + `}
+case "$PWD" in
+	*/run-lost-*/repo|*/run-move-*/repo) lost "$@"; exit $? ;;
+	*/run-pause-*/repo) pause "$@"; exit $? ;;
+esac
+exit 64`)
+}
+
+func (p *realPool) accepted(result runctl.Result, f *runctl.DispatchFixture, what string) {
+	p.t.Helper()
+	if !result.Accepted() {
+		stderr, _ := os.ReadFile(result.Ralphex.StderrRef.URI)
+		var logs strings.Builder
+		for name, b := range p.builders {
+			fmt.Fprintf(&logs, "\nbuilder %s:\n%s", name, b.log)
+		}
+		p.t.Fatalf("%s = %s %q\n%s\nserve:\n%s%s", what, result.State, result.FailureReason, stderr, p.serveLog, logs.String())
+	}
+	if log := runGitOut(p.t, f.Repository(), "log", "--format=%s", "refs/heads/abcp/run-fixture"); !strings.HasPrefix(log, "build: two\nadd execution plan\nbuild: one\nadd execution plan") {
+		p.t.Fatalf("%s: the product repository's branch:\n%s", what, log)
+	}
+	progress := filepath.Join(f.Wall.RunFolder(f.RunID()), "repo", ".ralphex", "progress", "progress-plan.txt")
+	if data, _ := os.ReadFile(progress); string(data) != "# Ralphex progress plan.md\nstarted\ntask 1 done\nresumed\ntask 2 done\n" {
+		p.t.Fatalf("%s: the mirrored progress = %q", what, data)
+	}
+}
+
+// PR 4 with real builders: the real abcp builder binary, its walls inside its own mount namespace, over TLS.
+//   - a builder killed mid-run (kill -9): the run goes on, in the same abcp run, on the second builder, from the branch
+//     and progress that came back, intact;
+//   - Spot's notice: the builder stops the engine once its last bundle and progress came back, and the run goes on on
+//     the other builder with nothing lost and no loss counted; the builder drains to 0;
+//   - a pause for a person: its slot given back, nothing left on its builder; its resume is dispatched to another
+//     builder, with a plan copy of its own, from the branch and progress that came back.
+func TestRealBuildersRecoverALostBuilderASpotNoticeAndAPause(t *testing.T) {
+	p := startRealPool(t, recoveryScript())
+	first := p.start("i-0123456789abcdef0")
+	second := p.start("i-0fedcba9876543210")
+	edit := func(m *authority.Manifest) {
+		recoverable(m)
+		m.Ralphex.BinaryPath, m.Ralphex.BinarySHA256 = p.base.Ralphex, digestOf(t, p.base.Ralphex)
+	}
+
+	// A builder killed mid-run.
+	lost := p.base.Another(t, "run-lost-1", "", edit)
+	done := p.run(lost, nil)
+	ran := p.builderOf(lost, 1)
+	waitFor(t, func() bool {
+		out, _ := exec.Command("git", "-C", lost.Repository(), "log", "--format=%s", "refs/heads/abcp/run-fixture").Output()
+		data, _ := os.ReadFile(filepath.Join(lost.Wall.RunFolder(lost.RunID()), "repo", ".ralphex", "progress", "progress-plan.txt"))
+		return strings.Contains(string(out), "build: one") && strings.Contains(string(data), "task 1 done")
+	}, p.serveLog.String)
+	p.kill(ran)
+	result := p.wait(done, lost)
+	p.accepted(result, lost, "a run whose builder was killed")
+	if other := p.builderOf(lost, 2); other == ran || !strings.Contains(p.serveLog.String(), "abcp builder pool recovery starting run=run-lost-1 reason=builder_lost attempt=2 losses=1 of 2") {
+		t.Fatalf("the recovery ran on %v:\n%s", other, p.serveLog)
+	}
+	p.start(ran.instance)
+
+	// Spot's notice.
+	moved := p.base.Another(t, "run-move-1", "", edit)
+	done = p.run(moved, nil)
+	ran = p.builderOf(moved, 1)
+	onBuilder := filepath.Join(ran.builds, moved.RunID(), "repo", ".ralphex", "progress", "progress-plan.txt")
+	waitFor(t, func() bool {
+		data, _ := os.ReadFile(onBuilder)
+		return strings.Contains(string(data), "task 1 done")
+	}, ran.log.String)
+	// Root's helper writes it; the builder's own user owns it here, since root is no user in the builder's namespace.
+	writeNotice(t, ran.runtime, "spot_interruption", time.Now().Add(2*time.Minute), p.uid)
+	result = p.wait(done, moved)
+	p.accepted(result, moved, "a run moved off a Spot notice")
+	if other := p.builderOf(moved, 2); other == ran {
+		t.Fatal("the moved run went back to its draining builder")
+	}
+	for _, line := range []string{"abcp builder pool dispatch moved run=run-move-1 instance=" + ran.instance + " slot=0 reason=spot_interruption",
+		"abcp builder pool recovery starting run=run-move-1 reason=draining attempt=2 losses=0 of 2"} {
+		if strings.Count(p.serveLog.String(), line) != 1 {
+			t.Fatalf("%q:\n%s", line, p.serveLog)
+		}
+	}
+	if facts := runctl.InterruptionOf(moved.Events(t)); facts.BuilderLosses != 0 {
+		t.Fatalf("the move counted as a loss: %+v", facts)
+	}
+	waitFor(t, func() bool { return strings.Contains(ran.log.String(), "abcp builder drained") }, ran.log.String)
+	var state builder.StateV1
+	if data, err := os.ReadFile(filepath.Join(ran.runtime, "state.json")); err != nil || json.Unmarshal(data, &state) != nil || !state.Draining || state.Dispatches != 0 {
+		t.Fatalf("the drained builder's state = %s %v", data, err)
+	}
+	draining := ran
+
+	// A pause for a person: on the builder not draining.
+	paused := p.base.Another(t, "run-pause-1", "", edit)
+	done = p.run(paused, nil)
+	result = p.wait(done, paused)
+	if result.State != domain.StateHumanDecisionRequired {
+		stderr, _ := os.ReadFile(result.Ralphex.StderrRef.URI)
+		t.Fatalf("the paused run = %s %q\n%s\nserve:\n%s", result.State, result.FailureReason, stderr, p.serveLog)
+	}
+	ran = p.builderOf(paused, 1)
+	if ran == draining || strings.Count(p.serveLog.String(), "abcp builder pool slot given back run=run-pause-1 instance="+ran.instance) != 1 {
+		t.Fatalf("the paused run's slot on %s:\n%s", ran.instance, p.serveLog)
+	}
+	waitFor(t, func() bool {
+		_, err := os.Lstat(filepath.Join(ran.builds, paused.RunID()))
+		return os.IsNotExist(err)
+	}, ran.log.String)
+	// Elsewhere: its builder goes, and the drained one comes back without its notice.
+	p.kill(ran)
+	p.kill(draining)
+	os.Remove(filepath.Join(draining.runtime, "notice.json"))
+	p.start(draining.instance)
+	paused.RecordDecision(t, "proceed")
+	done = p.run(paused, func(r *runctl.Runner) (runctl.Result, error) { return r.RunResume(context.Background()) })
+	result = p.wait(done, paused)
+	p.accepted(result, paused, "a paused run's resume")
+	if other := p.builderOf(paused, 2); other == ran || other.instance != draining.instance {
+		t.Fatalf("the resume ran on %v", other)
+	}
+	_ = first
+	_ = second
 }

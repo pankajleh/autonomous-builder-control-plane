@@ -326,6 +326,10 @@ func expect[T builderproto.Message](f *fakeServe) T {
 			if _, notice := frame.Message.(*builderproto.Notice); notice {
 				continue
 			}
+			// A command's output streams as it comes, and may come before its started frame.
+			if _, output := frame.Message.(*builderproto.Output); output {
+				continue
+			}
 			var zero T
 			f.t.Fatalf("a %s frame came, not %T: %#v", builderproto.TypeOf(frame.Message), zero, frame.Message)
 		case <-time.After(15 * time.Second):
@@ -1470,5 +1474,220 @@ func TestANoticeWithAnExtraFieldIsSentAndARefusedOneSaidOnce(t *testing.T) {
 	writeSmall(t, filepath.Join(w.runtime, "notice.json"), `{"kind":"terminating","action_at":"2026-11-29T20:02:00Z","source":"asg-lifecycle-hook"}`, 0o644)
 	if notice := expect[*builderproto.Notice](f); notice.Kind != "terminating" {
 		t.Fatalf("notice = %#v", notice)
+	}
+}
+
+// movingRalphex commits once and writes its progress, then works on until it is stopped.
+const movingRalphex = `#!/bin/sh
+branch=
+while [ "$#" -gt 0 ]; do case "$1" in --branch) branch=$2; shift 2 ;; *) shift ;; esac; done
+root=$(git rev-parse --show-toplevel) || exit 24
+mkdir -p "$root/.ralphex/progress"
+progress="$root/.ralphex/progress/progress-plan.txt"
+printf '# progress\nstarted\n' >> "$progress"
+git worktree add -q -b "$branch" "$root/.ralphex/worktrees/$branch" HEAD || exit 26
+cd "$root/.ralphex/worktrees/$branch" || exit 27
+echo one > one.txt && git add one.txt && git -c user.name=E -c user.email=e@example.test commit -qm one || exit 28
+printf 'one done\n' >> "$progress"
+exec sleep 60
+`
+
+// PR 4: Spot's notice (or the termination hook's) moves a running dispatch: the builder stops the engine as a cancel
+// stops it, sends its last bundle and the progress (its periodic fetch-back is off here, so all of it comes in that last
+// pass), and its exit says it moved, with the branch's head. Logged once.
+func TestASpotNoticeStopsTheRunningCommandOnceItsWorkHasComeBack(t *testing.T) {
+	w := newWorld(t, "", movingRalphex)
+	config := bringBackConfig(w)
+	config.Timing.FetchEvery, config.Timing.ReportEvery = time.Hour, time.Hour
+	s := serveBuilder(t, config, nil)
+	f := s.next(t)
+	j := newJob(t, w, "run-move")
+	f.send(j)
+	expect[*builderproto.Prepared](f)
+	_ = f.conn.Send(w.start(j.spec, "--branch", j.spec.Repository.RunBranch), nil)
+	repository := filepath.Join(j.spec.RunFolder, "repo")
+	waitFor(t, func() bool {
+		data, _ := os.ReadFile(filepath.Join(repository, ".ralphex", "progress", "progress-plan.txt"))
+		return strings.Contains(string(data), "one done")
+	})
+	if len(fetchesOf(t, f)) != 0 {
+		t.Fatal("a fetch came before the notice: the test shows nothing")
+	}
+	head := git(t, repository, "rev-parse", "refs/heads/"+j.spec.Repository.RunBranch)
+	writeSmall(t, filepath.Join(w.runtime, "notice.json"), `{"kind":"spot_interruption","action_at":"`+time.Now().Add(2*time.Minute).UTC().Format(time.RFC3339)+`"}`, 0o644)
+	_, exit := f.output()
+	if exit.Moved != "spot_interruption" || exit.Outcome != "canceled" || exit.Head != head {
+		t.Fatalf("the moved exit = %#v (head %s)\n%s", exit, head, s.log)
+	}
+	fetches := fetchesOf(t, f)
+	if len(fetches) != 1 || !fetches[0].Bundle || fetches[0].Head != head || fetches[0].Previous != j.start {
+		t.Fatalf("the last pass's fetches = %+v", fetches)
+	}
+	progress := &bytes.Buffer{}
+	for _, frame := range f.broughtBack() {
+		if message, ok := frame.Message.(*builderproto.Append); ok && message.Kind == builderproto.AppendProgress {
+			progress.Write(frame.Body)
+		}
+	}
+	if progress.String() != "# progress\nstarted\none done\n" {
+		t.Fatalf("the progress that came back = %q", progress)
+	}
+	if got := strings.Count(s.log.String(), "abcp builder dispatch dddddddd moving run=run-move reason=spot_interruption within="); got != 1 {
+		t.Fatalf("the move logged %d times:\n%s", got, s.log)
+	}
+	_ = f.conn.Send(&builderproto.Release{Ref: j.spec.Ref}, nil)
+	expect[*builderproto.Released](f)
+	waitFor(t, func() bool { state := readState(t, w); return state.Draining && state.Dispatches == 0 })
+}
+
+// PR 4: a dispatch prepared but not started when its machine goes never starts there: its start is refused as draining,
+// and the run goes on elsewhere.
+func TestADispatchNotStartedWhenItsMachineGoesIsRefusedAsDraining(t *testing.T) {
+	w := newWorld(t, "", "#!/bin/sh\necho started\nexec sleep 60\n")
+	config := w.config(&syncBuffer{})
+	config.Workspace = stubWorkspace{}
+	s := serveBuilder(t, config, nil)
+	f := s.next(t)
+	j := newJob(t, w, "run-1")
+	f.send(j)
+	expect[*builderproto.Prepared](f)
+	writeSmall(t, filepath.Join(w.runtime, "notice.json"), `{"kind":"terminating","action_at":"`+time.Now().Add(time.Hour).UTC().Format(time.RFC3339)+`"}`, 0o644)
+	waitFor(t, func() bool { return strings.Contains(s.log.String(), "moving run=run-1 reason=terminating") })
+	_ = f.conn.Send(w.start(j.spec), nil)
+	if failed := expect[*builderproto.Failed](f); failed.Stage != "start" || failed.Code != "draining" {
+		t.Fatalf("a start once the machine goes = %#v", failed)
+	}
+}
+
+// PR 4: a move is done well before the notice's time: at most 90 s from now, and 30 s before action_at; never less than
+// 5 s; with no action_at, 90 s.
+func TestAMoveIsDoneWellBeforeTheNoticesTime(t *testing.T) {
+	b := &Builder{cfg: Config{Timing: DefaultTiming}}
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	for actionAt, want := range map[string]time.Duration{
+		now.Add(2 * time.Minute).Format(time.RFC3339):      90 * time.Second,
+		now.Add(time.Minute).Format(time.RFC3339):          30 * time.Second,
+		now.Add(10 * time.Second).Format(time.RFC3339Nano): 5 * time.Second,
+		now.Add(-time.Hour).Format(time.RFC3339):           5 * time.Second,
+		"":                                                 90 * time.Second,
+		"tomorrow":                                         90 * time.Second,
+	} {
+		if got := b.moveBy(actionAt, now).Sub(now); got != want {
+			t.Errorf("action_at %q: done within %s, want %s", actionAt, got, want)
+		}
+	}
+}
+
+// resumeJob is a dispatch that goes on with a run (PR 4): the run's branch, a commit past the start, bundled from the
+// product repository, with its progress file.
+func resumeJob(t *testing.T, w *world, runID, progress string) (job, string) {
+	t.Helper()
+	j := newJob(t, w, runID)
+	source := t.TempDir()
+	bundle := filepath.Join(t.TempDir(), "base.bundle")
+	os.WriteFile(bundle, j.streams[builderproto.StreamBundle], 0o600)
+	git(t, "", "clone", "-q", "--branch", "main", bundle, filepath.Join(source, "repo"))
+	repo := filepath.Join(source, "repo")
+	git(t, repo, "checkout", "-q", "-b", j.spec.Repository.RunBranch)
+	os.WriteFile(filepath.Join(repo, "one.txt"), []byte("one\n"), 0o600)
+	git(t, repo, "add", "one.txt")
+	git(t, repo, "-c", "user.name=E", "-c", "user.email=e@example.test", "commit", "-qm", "one")
+	head := git(t, repo, "rev-parse", "HEAD")
+	resume := filepath.Join(t.TempDir(), "resume.bundle")
+	git(t, repo, "bundle", "create", "-q", resume, "refs/heads/"+j.spec.Repository.RunBranch)
+	data, _ := os.ReadFile(resume)
+	j.streams[builderproto.StreamBundle] = data
+	j.spec.Repository.ResumeHead = head
+	j.spec.Repository.ResumeHistorySHA256 = runctl.HistorySetSHA256(git(t, repo, "rev-list", j.start, head))
+	j.spec.ReviewBase = nil
+	j.spec.Files = append(j.spec.Files, builderproto.FileSpec{ID: "p0", Role: builderproto.RoleProgress,
+		Target: filepath.Join(j.spec.RunFolder, "repo", ".ralphex", "progress", "progress-plan.txt"), Size: int64(len(progress)), SHA256: digest([]byte(progress))})
+	j.streams[builderproto.FileStream("p0")] = []byte(progress)
+	return j, head
+}
+
+// resumedRalphex goes on with the run's branch as the pinned Ralphex does (its worktree added from the branch), and
+// appends to its progress.
+const resumedRalphex = `#!/bin/sh
+branch=
+while [ "$#" -gt 0 ]; do case "$1" in --branch) branch=$2; shift 2 ;; *) shift ;; esac; done
+root=$(git rev-parse --show-toplevel) || exit 24
+progress="$root/.ralphex/progress/progress-plan.txt"
+grep -q 'one done' "$progress" || exit 40
+git worktree add -q "$root/.ralphex/worktrees/$branch" "$branch" || exit 26
+cd "$root/.ralphex/worktrees/$branch" || exit 27
+[ -f one.txt ] || exit 41
+echo two > two.txt && git add two.txt && git -c user.name=E -c user.email=e@example.test commit -qm two || exit 29
+printf 'two done\n' >> "$progress"
+`
+
+// PR 4: a dispatch that goes on with the run makes its folder with the run's branch at the head df-live-1 holds (the
+// start branch checked out at the start commit) and its progress file, marks that head brought back, and brings back
+// only what is new: the first bundle builds on that head, and the progress's appends start after the bytes it carried.
+// Another history than the dispatch names, or a progress file elsewhere, is refused.
+func TestADispatchThatGoesOnWithTheRunStartsAtItsBranchAndProgress(t *testing.T) {
+	w := newWorld(t, "", resumedRalphex)
+	s := serveBuilder(t, bringBackConfig(w), nil)
+	f := s.next(t)
+	seed := "# progress\nstarted\none done\n"
+	j, head := resumeJob(t, w, "run-resumed", seed)
+	f.send(j)
+	expect[*builderproto.Prepared](f)
+	repository := filepath.Join(j.spec.RunFolder, "repo")
+	if branch, at := git(t, repository, "symbolic-ref", "--short", "HEAD"), git(t, repository, "rev-parse", "HEAD"); branch != "main" || at != j.start {
+		t.Fatalf("the run's repository is on %s at %s", branch, at)
+	}
+	if got := git(t, repository, "rev-parse", "refs/heads/"+j.spec.Repository.RunBranch); got != head {
+		t.Fatalf("the run's branch = %s, want %s", got, head)
+	}
+	if mark, _ := os.ReadFile(filepath.Join(repository, ".git", "abcp-brought-back")); strings.TrimSpace(string(mark)) != head {
+		t.Fatalf("the brought-back mark = %q", mark)
+	}
+	_ = f.conn.Send(w.start(j.spec, "--branch", j.spec.Repository.RunBranch), nil)
+	_, exit := f.output()
+	if exit.Outcome != "succeeded" {
+		t.Fatalf("exit = %#v\n%s", exit, s.log)
+	}
+	fetches := fetchesOf(t, f)
+	if len(fetches) == 0 || fetches[0].Previous != head {
+		t.Fatalf("the first fetch builds on %+v, want %s", fetches, head)
+	}
+	var progress bytes.Buffer
+	first := int64(-1)
+	for _, frame := range f.broughtBack() {
+		if message, ok := frame.Message.(*builderproto.Append); ok && message.Kind == builderproto.AppendProgress {
+			if first < 0 {
+				first = message.Offset
+				if message.PrefixSHA256 != digest([]byte(seed)) {
+					t.Fatalf("the first append's prefix = %s", message.PrefixSHA256)
+				}
+			}
+			progress.Write(frame.Body)
+		}
+	}
+	if first != int64(len(seed)) || progress.String() != "two done\n" {
+		t.Fatalf("the progress appends from %d = %q", first, progress.String())
+	}
+	_ = f.conn.Send(&builderproto.Release{Ref: j.spec.Ref}, nil)
+	expect[*builderproto.Released](f)
+
+	for name, edit := range map[string]func(*job){
+		"another history": func(j *job) { j.spec.Repository.ResumeHistorySHA256 = strings.Repeat("0", 64) },
+		"another head":    func(j *job) { j.spec.Repository.ResumeHead = j.start },
+	} {
+		bad, _ := resumeJob(t, w, "run-bad", seed)
+		edit(&bad)
+		f.send(bad)
+		if failed := expect[*builderproto.Failed](f); failed.Stage != "prepare" || failed.Code != "prepare" {
+			t.Fatalf("%s: %#v", name, failed)
+		}
+		_ = f.conn.Send(&builderproto.Release{Ref: bad.spec.Ref}, nil)
+		expect[*builderproto.Released](f)
+	}
+	elsewhere, _ := resumeJob(t, w, "run-bad", seed)
+	elsewhere.spec.Files[len(elsewhere.spec.Files)-1].Target = filepath.Join(elsewhere.spec.RunFolder, "repo", ".git", "hooks", "progress-plan.txt")
+	_ = f.conn.Send(&elsewhere.spec, nil)
+	if failed := expect[*builderproto.Failed](f); failed.Code != "spec" {
+		t.Fatalf("a progress file elsewhere = %#v", failed)
 	}
 }

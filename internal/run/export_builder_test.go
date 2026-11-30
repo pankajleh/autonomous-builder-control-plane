@@ -11,6 +11,7 @@ import (
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/authority"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/domain"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/ledger"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/recovery"
 )
 
 // The builder pool's tests (package run_test, which may import internal/builder and internal/builderpool) reach the
@@ -123,4 +124,23 @@ func HoldRunSlots(t *testing.T, repository string) func() {
 		t.Fatal(err)
 	}
 	return func() { _ = slots.Close() }
+}
+
+// RecordDecision records a person's answer to the run's open blocker decision, as the action controller does.
+func (f *DispatchFixture) RecordDecision(t *testing.T, answer string) {
+	t.Helper()
+	blocker := findEventByType(t, readEvents(t, f.fixture.ledgerPath), recovery.EventBlockerDecision)
+	events, err := ledger.NewJSONLLedger(f.fixture.ledgerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer events.Close()
+	event, err := ledger.NewEvent(f.RunID(), "API_HUMAN_DECISION_RECORDED", "control-plane", "service-action-controller")
+	if err != nil {
+		t.Fatal(err)
+	}
+	event.Payload = map[string]any{"record_schema_version": 1, "decision_request_id": blocker.EventID, "answer": answer}
+	if err := events.Append(event); err != nil {
+		t.Fatal(err)
+	}
 }
