@@ -391,11 +391,14 @@ type Prepared struct {
 	Isolation  map[string]any `json:"isolation"`
 }
 
-// Start carries the engine's exact environment, the lane's key with it: kept in memory, never logged or written.
+// Start carries the engine's exact environment, the lane's key with it: kept in memory, never logged or written. Phase
+// (PR 5) is empty for the engine's command, else the acceptance phase the command is one of (PhaseAccept,
+// PhaseAcceptAgain): its environment is then acceptance-env-v1's, with no key.
 type Start struct {
 	Base
 	Ref
 	CommandID        string   `json:"command_id"`
+	Phase            string   `json:"phase,omitempty"`
 	Argv             []string `json:"argv"`
 	Cwd              string   `json:"cwd"`
 	Env              []string `json:"env"`
@@ -406,7 +409,7 @@ type Start struct {
 
 // String never shows the environment.
 func (s Start) String() string {
-	return fmt.Sprintf("start{dispatch=%s epoch=%d command=%s argv=%d env=%d}", s.DispatchID, s.Epoch, s.CommandID, len(s.Argv), len(s.Env))
+	return fmt.Sprintf("start{dispatch=%s epoch=%d command=%s phase=%q argv=%d env=%d}", s.DispatchID, s.Epoch, s.CommandID, s.Phase, len(s.Argv), len(s.Env))
 }
 
 // GoString never shows the environment.
@@ -423,6 +426,7 @@ type Started struct {
 	Base
 	Ref
 	CommandID string `json:"command_id"`
+	Phase     string `json:"phase,omitempty"`
 	PID       int    `json:"pid"`
 	PGID      int    `json:"pgid"`
 	StartedAt string `json:"started_at"`
@@ -432,6 +436,7 @@ type Output struct {
 	Base
 	Ref
 	CommandID string `json:"command_id"`
+	Phase     string `json:"phase,omitempty"`
 	Stream    string `json:"stream"`
 	Offset    int64  `json:"offset"`
 }
@@ -451,6 +456,7 @@ type Exit struct {
 	Base
 	Ref
 	CommandID string        `json:"command_id"`
+	Phase     string        `json:"phase,omitempty"`
 	Outcome   string        `json:"outcome"`
 	ExitCode  int           `json:"exit_code"`
 	Signal    string        `json:"signal,omitempty"`
@@ -459,7 +465,8 @@ type Exit struct {
 	Stdout    StreamSummary `json:"stdout"`
 	Stderr    StreamSummary `json:"stderr"`
 	// Head is the run's branch in the run's repository on the builder once its last fetch-back was answered (PR 3),
-	// empty when the build never made the branch: abcp run checks that it is what came back.
+	// empty when the build never made the branch: abcp run checks that it is what came back. An acceptance command's
+	// exit (PR 5) names none.
 	Head string `json:"head,omitempty"`
 	// Moved (PR 4) is the notice's kind when the builder stopped the command itself because its machine is going
 	// (spot_interruption, terminating), after its last fetch-back and appends: the run goes on elsewhere, nothing lost.
@@ -669,6 +676,42 @@ type Attempt struct {
 	Folders []FolderSpec `json:"folders"`
 }
 
+// Acceptance on builders (PR 5, docs/plans/builder-pool-protocol.md §15): a run whose engine's command ran on a builder
+// keeps its lease through its branch acceptance, and the acceptance's commands run on that builder, each phase in a
+// fresh checkout of its own and a wall of its own. The commands go through start, output and exit, marked with the
+// phase; one phase at a time.
+const (
+	// PhaseAccept is the acceptance's first run; PhaseAcceptAgain R5's second run on the same candidate.
+	PhaseAccept      = "accept"
+	PhaseAcceptAgain = "accept_again"
+)
+
+// AcceptancePhase reports whether phase is one of the acceptance's (the engine's command has none).
+func AcceptancePhase(phase string) bool { return phase == PhaseAccept || phase == PhaseAcceptAgain }
+
+// Accept (run): make the phase's folder beside the run's folder, a fresh clone of the run's repository at Head (the
+// candidate head df-live-1 holds after the bring-back; the builder refuses another than its own), and the phase's
+// wall, then answer accept_prepared. Sent once the engine's command has ended.
+type Accept struct {
+	Base
+	Ref
+	Phase string `json:"phase"`
+	Head  string `json:"head"`
+}
+
+// AcceptPrepared (builder): the phase's checkout (writable in its wall, at Head, detached, the run's branch at Head),
+// acceptance-env-v1's folders there (HOME, TMPDIR, XDG_CACHE_HOME, XDG_CONFIG_HOME and GOCACHE, each in the phase's
+// folder), its wall's arguments up to "--" and its wall's evidence.
+type AcceptPrepared struct {
+	Base
+	Ref
+	Phase      string            `json:"phase"`
+	Checkout   string            `json:"checkout"`
+	Folders    map[string]string `json:"folders"`
+	ArgvPrefix []string          `json:"argv_prefix"`
+	Isolation  map[string]any    `json:"isolation"`
+}
+
 var messageTypes = map[string]reflect.Type{}
 var typeNames = map[reflect.Type]string{}
 
@@ -711,6 +754,8 @@ func init() {
 	register("move_ref", &MoveRef{})
 	register("append", &Append{})
 	register("attempt", &Attempt{})
+	register("accept", &Accept{})
+	register("accept_prepared", &AcceptPrepared{})
 }
 
 // TypeOf answers a message's type name.

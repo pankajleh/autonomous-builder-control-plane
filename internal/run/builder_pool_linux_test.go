@@ -110,6 +110,16 @@ func (d doubleWorkspace) Remove(spec builderproto.Dispatch) error {
 	return os.RemoveAll(d.Folder(spec))
 }
 
+// AcceptFolder makes an acceptance's folder beside the double's run folder (PR 5).
+func (d doubleWorkspace) AcceptFolder(spec builderproto.Dispatch, phase string) string {
+	return filepath.Join(d.root, builder.AcceptFolderName(spec.RunID, phase))
+}
+
+// AcceptWall walls nothing: the acceptance's commands run as they are, in the phase's folder on the double.
+func (d doubleWorkspace) AcceptWall(context.Context, string) ([]string, map[string]any, error) {
+	return []string{}, map[string]any{"kind": runctl.BuildIsolationKindV1, "wall": "a test double", "binds": float64(0)}, nil
+}
+
 type pool struct {
 	server     *builderpool.Server
 	serveLog   *syncBuffer

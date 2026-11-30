@@ -288,9 +288,9 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	if cfg.Pool.Identity != nil {
 		identityWords = " identity=" + cfg.Pool.Identity.Region
 	}
-	fmt.Fprintf(cfg.Log, "abcp builder pool ready=true listen=%s key_sha256=%s max_builders=%d dispatch=%t dispatch_accounts=%d dispatch_tasks=%d prefer_builder=%t generation=%d%s\n",
+	fmt.Fprintf(cfg.Log, "abcp builder pool ready=true listen=%s key_sha256=%s max_builders=%d dispatch=%t dispatch_accounts=%d dispatch_tasks=%d prefer_builder=%t accept_on_builders=%t generation=%d%s\n",
 		s.listener.Addr(), cfg.Pool.KeySHA256, cfg.Pool.File.MaxBuilders, cfg.Dispatch, len(cfg.Pool.File.DispatchAccounts), len(cfg.Pool.File.DispatchTasks),
-		cfg.Dispatch && cfg.Pool.File.PreferBuilder, generation, identityWords)
+		cfg.Dispatch && cfg.Pool.File.PreferBuilder, cfg.Dispatch && cfg.Pool.File.AcceptOnBuilders, generation, identityWords)
 	s.wg.Add(2)
 	go s.acceptBuilders()
 	go s.refreshFacts()
@@ -748,9 +748,10 @@ func (s *Server) runSession(b *session) {
 			return
 		case *builderproto.Credit, *builderproto.Prepared, *builderproto.Started, *builderproto.Output, *builderproto.Exit,
 			*builderproto.Failed, *builderproto.Released, *builderproto.Stale,
-			*builderproto.Fetch, *builderproto.Data, *builderproto.End, *builderproto.Append:
+			*builderproto.Fetch, *builderproto.Data, *builderproto.End, *builderproto.Append, *builderproto.AcceptPrepared:
 			// What the builder brings back (PR 3) is relayed like its output: the run holds each stream to its credit, and
-			// a run that stops reading overflows only its own connection's queue.
+			// a run that stops reading overflows only its own connection's queue. An acceptance's accept_prepared (PR 5)
+			// goes as prepared does.
 			s.fromBuilder(b, frame)
 		default:
 			s.logf("abcp builder closed instance=%s reason=protocol detail=%q", b.hello.InstanceID, "a "+builderproto.TypeOf(frame.Message)+" frame from a builder")
@@ -1237,7 +1238,7 @@ func (s *Server) tellLeases(b *session) {
 }
 
 var fromRun = map[string]bool{"dispatch": true, "data": true, "end": true, "credit": true, "start": true, "cancel": true, "release": true, "stale": true,
-	"fetched": true, "move_ref": true, "attempt": true}
+	"fetched": true, "move_ref": true, "attempt": true, "accept": true}
 
 // relayFromRun relays the run's dispatch frames to its builder, only for the run's current lease; a frame for another
 // dispatch or epoch is answered stale and dropped. A run whose socket closes has its command cancelled and its slot
@@ -1313,6 +1314,14 @@ func (s *Server) relayFromRun(l *lease, conn *builderproto.Conn) {
 					l.declared[builderproto.FileStream(file.ID)] = true
 				}
 			}
+			s.mu.Unlock()
+			if !dispatched {
+				return
+			}
+		case *builderproto.Accept:
+			// The run's acceptance on the same builder (PR 5): only once its dispatch reached the builder.
+			s.mu.Lock()
+			dispatched := l.record.State == leaseDispatched
 			s.mu.Unlock()
 			if !dispatched {
 				return

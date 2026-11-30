@@ -332,6 +332,9 @@ type Runner struct {
 	builders builderproto.Dispatcher
 	// preferBuilder asks for a builder slot before a local one (SetBuilderPreferred).
 	preferBuilder bool
+	// acceptOnBuilders runs the branch acceptance of a run whose engine ran on a builder on that builder (PR 5,
+	// SetBuilderAcceptance).
+	acceptOnBuilders bool
 	// prepareLosses counts the builders lost here before anything started on them (PR 4): they count toward
 	// MaxBuilderLosses with the ledger's.
 	prepareLosses int
@@ -1351,9 +1354,16 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 			// BRANCH_ACCEPTED-equivalent authority require a derived exact-head C.
 			return result, nil
 		}
-		// A remote run gives its builder back before acceptance, which runs here as for a local run (PR 5 moves it).
-		releaseBuilder()
-		return r.acceptBranch(ctx, result, implementationRefs, r.ownValidationPassed(process))
+		// A remote run keeps its builder through its acceptance when the pool accepts on builders (PR 5): the acceptance
+		// runs there, and the slot is given back once it ends. Otherwise it gives its builder back first, and its
+		// acceptance runs here as a local run's.
+		var acceptOn builderproto.Lease
+		if r.acceptOnBuilders && builderLease != nil {
+			acceptOn = builderLease
+		} else {
+			releaseBuilder()
+		}
+		return r.acceptBranch(ctx, result, implementationRefs, r.ownValidationPassed(process), acceptOn)
 	}
 }
 
@@ -1362,7 +1372,11 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 // run on it, and the run ends BRANCH_ACCEPTED, FAILED, VALIDATION_UNAVAILABLE
 // or CANCELLED. ownValidation says the run's own governed checks last passed,
 // which lets a failing acceptance run once more when the profile allows it (R5).
-func (r *Runner) acceptBranch(ctx context.Context, result Result, implementationRefs []ledger.EvidenceRef, ownValidation bool) (Result, error) {
+// onBuilder, when set, is the lease of the builder the run's engine ran on: the
+// acceptance runs there, in a checkout of its own, or again here from its start
+// when that builder cannot (builder pool PR 5). The candidate's checks, and its
+// checkout here, are made here either way.
+func (r *Runner) acceptBranch(ctx context.Context, result Result, implementationRefs []ledger.EvidenceRef, ownValidation bool, onBuilder builderproto.Lease) (Result, error) {
 	target, cleanup, err := r.prepareAcceptanceTarget(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -1382,23 +1396,32 @@ func (r *Runner) acceptBranch(ctx context.Context, result Result, implementation
 	}
 	result.State = domain.StateBranchAcceptancePending
 
-	accepted, acceptanceErr := acceptance.New(r.processes, r.artifacts).Run(ctx, r.governed, target)
+	accepted, partial, here, acceptanceErr := r.acceptOn(ctx, acceptance.New(r.processes, r.artifacts), onBuilder, builderproto.PhaseAccept, target)
 	cleanupErr := cleanup()
 	if cleanupErr != nil {
 		acceptanceErr = errors.Join(acceptanceErr, cleanupErr)
 	}
 	result.Acceptance = accepted
-	acceptanceRefs := collectAcceptanceRefs(accepted)
+	// What a builder lost partway wrote stays in the ledger's evidence, beside the acceptance that decides.
+	acceptanceRefs := append(partial, collectAcceptanceRefs(accepted)...)
 	acceptanceRefs = append(acceptanceRefs, candidateRef)
+	if here != "" {
+		// The builder could not finish it: the second run, if any, runs here too.
+		onBuilder = nil
+	}
 	// R5: a required command the run's own validation passed fails by its exit; the acceptance runs once more, and its
 	// second run decides.
 	var flaky *acceptance.CommandResult
 	runs := 1
 	if failing, byExit := acceptanceFailedByExit(accepted); ctx.Err() == nil && acceptanceErr == nil && byExit &&
 		ownValidation && r.governed.AcceptanceReruns() > 0 {
-		again, againErr := r.acceptAgain(ctx, target)
+		again, againPartial, againHere, againErr := r.acceptAgain(ctx, target, onBuilder)
 		accepted, acceptanceErr, runs = again, againErr, 2
+		if againHere != "" {
+			here = againHere
+		}
 		result.Acceptance = accepted
+		acceptanceRefs = append(acceptanceRefs, againPartial...)
 		acceptanceRefs = append(acceptanceRefs, collectAcceptanceRefs(accepted)...)
 		if againErr == nil && accepted.Passed() {
 			flaky = &failing
@@ -1407,9 +1430,9 @@ func (r *Runner) acceptBranch(ctx context.Context, result Result, implementation
 	if ctx.Err() != nil {
 		result.State = domain.StateCancelled
 		result.FailureReason = ctx.Err().Error()
-		payload, refs := r.withFailureDetail(map[string]any{
+		payload, refs := r.withFailureDetail(withAcceptanceHere(map[string]any{
 			"status": accepted.Status(), "reason": ledgerReason("acceptance-controller", ctx.Err(), true),
-		}, r.stopDetail(ctx, domain.StateBranchAcceptancePending, "acceptance-controller", ctx.Err(), true), nil, acceptanceRefs)
+		}, here), r.stopDetail(ctx, domain.StateBranchAcceptancePending, "acceptance-controller", ctx.Err(), true), nil, acceptanceRefs)
 		if err := r.transition(ctx, domain.StateBranchAcceptancePending, domain.StateCancelled, "acceptance-controller", payload, r.withFailureWords(result.FailureReason, refs)); err != nil {
 			return result, errors.Join(acceptanceErr, err)
 		}
@@ -1423,9 +1446,9 @@ func (r *Runner) acceptBranch(ctx context.Context, result Result, implementation
 		}
 		// The reason's words can carry Git's or a process's error, with paths: the ledger keeps a code, the evidence the
 		// words.
-		payload, refs := r.withFailureDetail(acceptanceRuns(map[string]any{
+		payload, refs := r.withFailureDetail(withAcceptanceHere(acceptanceRuns(map[string]any{
 			"status": accepted.Status(), "reason": "ACCEPTANCE_UNAVAILABLE",
-		}, runs), r.failureDetail(runfailure.CauseAcceptanceUnavailable, runfailure.PhaseAcceptance), nil, acceptanceRefs)
+		}, runs), here), r.failureDetail(runfailure.CauseAcceptanceUnavailable, runfailure.PhaseAcceptance), nil, acceptanceRefs)
 		if err := r.transition(ctx, domain.StateBranchAcceptancePending, domain.StateValidationUnavailable, "acceptance-controller", payload, r.withFailureWords(result.FailureReason, refs)); err != nil {
 			return result, errors.Join(acceptanceErr, err)
 		}
@@ -1437,17 +1460,17 @@ func (r *Runner) acceptBranch(ctx context.Context, result Result, implementation
 		// The built branch did not pass its acceptance checks: the request was
 		// built and checked, and building it again the same way ends the same.
 		detail, body := r.acceptanceEnding(accepted)
-		payload, refs := r.withFailureDetail(acceptanceRuns(map[string]any{
+		payload, refs := r.withFailureDetail(withAcceptanceHere(acceptanceRuns(map[string]any{
 			"status": accepted.Status(), "reason": "ACCEPTANCE_FAILED",
 			"failure_class": string(blocker.ClassTaskNotCompleted), "retryability": string(blocker.RetryableAfterChange),
-		}, runs), detail, body, acceptanceRefs)
+		}, runs), here), detail, body, acceptanceRefs)
 		if err := r.transition(ctx, domain.StateBranchAcceptancePending, domain.StateFailed, "acceptance-controller", payload, r.withFailureWords(result.FailureReason, refs)); err != nil {
 			return result, err
 		}
 		return result, nil
 	}
 
-	accept := map[string]any{"status": accepted.Status()}
+	accept := withAcceptanceHere(map[string]any{"status": accepted.Status()}, here)
 	if flaky != nil {
 		flakyRef, err := r.writeAcceptanceFlaky(*flaky)
 		if err != nil {

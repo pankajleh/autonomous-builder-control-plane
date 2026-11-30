@@ -65,8 +65,12 @@ type dispatch struct {
 	commandDone chan struct{}
 	prepareDone chan struct{}
 	cancelRun   context.CancelFunc
-	// cancelAsked: a cancel came before the command's context was made; the command is cancelled as it starts.
-	cancelAsked bool
+	// cancelAsked: a cancel came before the command's context was made, for that command (anyCommand: serve's, for
+	// whatever runs); the command is cancelled as it starts.
+	cancelAsked string
+	// accepted are the acceptance phases asked for (PR 5), and phase the one prepared: one at a time, each once.
+	accepted map[string]bool
+	phase    *acceptPhase
 	// moving is the notice's kind once the builder's machine is going (PR 4), moveBy when its work must have come
 	// back: its command is stopped, its last bundle and appends sent, and its exit says Moved.
 	moving     string
@@ -75,12 +79,20 @@ type dispatch struct {
 	removed    chan struct{}
 }
 
+// anyCommand is a cancel that names no command (serve's, when the run's socket closed): whatever runs or starts next.
+const anyCommand = "*"
+
+// emptySummary is an empty stream's.
+var emptySummary = builderproto.StreamSummary{Bytes: 0, SHA256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
+
 func (d *dispatch) stage() string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	switch d.state {
 	case "running", "ended":
 		return "run"
+	case "accept_preparing", "accept_ready", "accept_running", "accept_failed":
+		return "accept"
 	default:
 		return "prepare"
 	}
@@ -306,7 +318,13 @@ func (d *dispatch) handle(ctx context.Context, frame builderproto.Frame) error {
 		return nil
 	case *builderproto.Attempt:
 		return d.takeAttempt(message)
+	case *builderproto.Accept:
+		return d.takeAccept(message)
 	case *builderproto.Start:
+		if message.Phase != "" || d.accepting() {
+			// An acceptance's command (PR 5); once the acceptance has begun, the engine's command never starts again.
+			return d.startAccept(message)
+		}
 		d.mu.Lock()
 		ready := d.state == "prepared"
 		if ready {
@@ -327,7 +345,10 @@ func (d *dispatch) handle(ctx context.Context, frame builderproto.Frame) error {
 		d.mu.Lock()
 		cancel := d.cancelRun
 		if cancel == nil {
-			d.cancelAsked = true
+			d.cancelAsked = message.CommandID
+			if d.cancelAsked == "" {
+				d.cancelAsked = anyCommand
+			}
 		}
 		d.mu.Unlock()
 		if cancel != nil {
@@ -459,7 +480,7 @@ func (d *dispatch) run(start *builderproto.Start) {
 	argv := append(append([]string{}, d.prefix...), start.Argv...)
 	ctx, cancel := context.WithCancel(d.ctx)
 	d.cancelRun = cancel
-	if d.cancelAsked {
+	if d.cancelAsked == anyCommand || d.cancelAsked == start.CommandID {
 		cancel()
 	}
 	movedBefore := d.moving != ""
@@ -471,8 +492,6 @@ func (d *dispatch) run(start *builderproto.Start) {
 		return
 	}
 	argv, cwd, env := d.s.b.workspace.Command(d.spec, argv, start.Cwd, start.Env)
-	// Each stream's Live runs in that stream's own copy, so each keeps its own offset.
-	var stdoutOffset, stderrOffset int64
 	sinks := &memorySink{data: map[string][]byte{}}
 	command := supervisor.Command{
 		Argv: argv, Cwd: cwd, Env: env,
@@ -483,21 +502,7 @@ func (d *dispatch) run(start *builderproto.Start) {
 		Started: func(pid, group int, at time.Time) {
 			_ = d.s.conn.Send(&builderproto.Started{Ref: d.ref, CommandID: start.CommandID, PID: pid, PGID: group, StartedAt: builderproto.FormatTime(at)}, nil)
 		},
-		Live: func(stream string, kept []byte) {
-			offset := &stdoutOffset
-			if stream == "stderr" {
-				offset = &stderrOffset
-			}
-			for len(kept) > 0 {
-				chunk := kept[:min(len(kept), builderproto.ChunkBytes)]
-				kept = kept[len(chunk):]
-				if d.window.Acquire(d.ctx, stream, int64(len(chunk))) != nil {
-					return
-				}
-				_ = d.s.conn.Send(&builderproto.Output{Ref: d.ref, CommandID: start.CommandID, Stream: stream, Offset: *offset}, append([]byte(nil), chunk...))
-				*offset += int64(len(chunk))
-			}
-		},
+		Live: d.liveOutput(start),
 	}
 	stopMirror := d.mirror.watch(d.ctx)
 	result, err := supervisor.New().Run(ctx, command)
@@ -525,22 +530,39 @@ func (d *dispatch) run(start *builderproto.Start) {
 	if err != nil && ctx.Err() != nil {
 		// Cancelled before it could start: the command ends cancelled, as a local one cancelled then would.
 		now := builderproto.FormatTime(time.Now())
-		empty := builderproto.StreamSummary{Bytes: 0, SHA256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
 		_ = d.s.conn.Send(&builderproto.Exit{Ref: d.ref, CommandID: start.CommandID, Outcome: string(supervisor.OutcomeCanceled), ExitCode: -1,
-			StartedAt: now, EndedAt: now, Stdout: empty, Stderr: empty, Head: head, Moved: moved}, nil)
+			StartedAt: now, EndedAt: now, Stdout: emptySummary, Stderr: emptySummary, Head: head, Moved: moved}, nil)
 		return
 	}
 	if err != nil {
 		fail("start", err)
 		return
 	}
-	summary := func(name string, truncated bool) builderproto.StreamSummary {
-		sum := sha256.Sum256(sinks.data[name])
-		return builderproto.StreamSummary{Bytes: int64(len(sinks.data[name])), SHA256: hex.EncodeToString(sum[:]), Truncated: truncated}
-	}
 	_ = d.s.conn.Send(&builderproto.Exit{Ref: d.ref, CommandID: start.CommandID, Outcome: string(result.Outcome), ExitCode: result.ExitCode,
 		Signal: result.TerminatingSignal, StartedAt: builderproto.FormatTime(result.StartedAt), EndedAt: builderproto.FormatTime(result.EndedAt),
-		Stdout: summary("stdout", result.StdoutTruncated), Stderr: summary("stderr", result.StderrTruncated), Head: head, Moved: moved}, nil)
+		Stdout: sinks.summary("stdout", result.StdoutTruncated), Stderr: sinks.summary("stderr", result.StderrTruncated), Head: head, Moved: moved}, nil)
+}
+
+// liveOutput streams a command's kept output as it comes, each stream from its own offset, under the dispatch's
+// window, marked with the command's phase. Each stream's Live runs in that stream's own copy, so each keeps its own
+// offset.
+func (d *dispatch) liveOutput(start *builderproto.Start) func(stream string, kept []byte) {
+	var stdoutOffset, stderrOffset int64
+	return func(stream string, kept []byte) {
+		offset := &stdoutOffset
+		if stream == "stderr" {
+			offset = &stderrOffset
+		}
+		for len(kept) > 0 {
+			chunk := kept[:min(len(kept), builderproto.ChunkBytes)]
+			kept = kept[len(chunk):]
+			if d.window.Acquire(d.ctx, stream, int64(len(chunk))) != nil {
+				return
+			}
+			_ = d.s.conn.Send(&builderproto.Output{Ref: d.ref, CommandID: start.CommandID, Phase: start.Phase, Stream: stream, Offset: *offset}, append([]byte(nil), chunk...))
+			*offset += int64(len(chunk))
+		}
+	}
 }
 
 // remove kills what is left, removes the run's folder, its staging and its secrets, and, when answer, says released.
@@ -566,10 +588,11 @@ func (d *dispatch) remove(answer bool) {
 				stream.file.Close()
 			}
 		}
-		err := d.s.b.workspace.Remove(d.spec)
+		// The acceptance's folders (PR 5) go with the run's.
+		err := errors.Join(d.s.b.workspace.Remove(d.spec), d.removeAcceptFolders())
 		if _, statErr := os.Lstat(d.s.b.workspace.Folder(d.spec)); err == nil && errors.Is(statErr, os.ErrNotExist) {
-			// The marker in the staging goes only once the run's folder is gone: a folder left keeps its marker, so the
-			// next start removes it rather than refusing it as not its own.
+			// The marker in the staging goes only once the run's folder and its acceptance's are gone: a folder left keeps
+			// its marker, so the next start removes it rather than refusing it as not its own.
 			err = errors.Join(removeTree(d.staging), removeTree(d.secrets))
 		} else {
 			err = errors.Join(err, errors.New("the run's folder is still there; its staging and marker are kept"), removeTree(d.secrets))
@@ -610,6 +633,14 @@ func (m *memorySink) WriteBytes(name, kind string, data []byte) (ledger.Evidence
 	m.data[name] = append([]byte(nil), data...)
 	sum := sha256.Sum256(data)
 	return ledger.EvidenceRef{URI: "builder:" + name, SHA256: hex.EncodeToString(sum[:]), Kind: kind}, nil
+}
+
+// summary answers what an exit counts of the stream kept as name: its bytes and SHA-256.
+func (m *memorySink) summary(name string, truncated bool) builderproto.StreamSummary {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sum := sha256.Sum256(m.data[name])
+	return builderproto.StreamSummary{Bytes: int64(len(m.data[name])), SHA256: hex.EncodeToString(sum[:]), Truncated: truncated}
 }
 
 // takeAttempt stages R3's fresh attempt (§5.4): once the command has ended, the attempt's files are checked as a

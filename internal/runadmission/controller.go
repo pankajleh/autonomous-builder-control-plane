@@ -205,6 +205,8 @@ type Controller struct {
 	// builderPrefer, with prefer_builder, says which runs ask for a builder slot before a local one.
 	builderSocket atomic.Pointer[string]
 	builderPrefer atomic.Pointer[func(runctl.BuilderCandidate) bool]
+	// builderAccept, with accept_on_builders, runs the acceptance of a run whose engine ran on a builder on that builder.
+	builderAccept atomic.Bool
 }
 
 // runArgs is the argv of a launched run, with the parallel run count when runs may execute at once.
@@ -219,6 +221,11 @@ func (c *Controller) runArgs(args []string) []string {
 	if socket := c.builderSocket.Load(); socket != nil {
 		// A dispatchable run takes a builder slot there when no local slot is free (docs/plans/builder-pool-protocol.md).
 		args = append(args, "--builder-dispatch-socket", *socket)
+		if c.builderAccept.Load() {
+			// accept_on_builders (PR 5): a run whose engine runs on a builder is accepted there; one that runs here is
+			// accepted here, whichever way it was launched (a new run, a resume, an interrupted one).
+			args = append(args, "--builder-accept")
+		}
 	}
 	return args
 }
@@ -231,6 +238,16 @@ func (c *Controller) SetBuilderDispatchSocket(path string) {
 		return
 	}
 	c.builderSocket.Store(&path)
+}
+
+// SetBuilderAcceptance makes every run launched with the dispatch socket from now on run its branch acceptance on the
+// builder its engine ran on (abcp run --builder-accept): the pool file's accept_on_builders. A run whose engine runs
+// here is accepted here as before.
+func (c *Controller) SetBuilderAcceptance() {
+	if c == nil {
+		return
+	}
+	c.builderAccept.Store(true)
 }
 
 // SetBuilderPreference makes every new run the pool would take (prefer answers true for what abcp run would dispatch

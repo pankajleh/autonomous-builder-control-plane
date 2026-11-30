@@ -491,7 +491,7 @@ func (r *Runner) runExactEdit(ctx context.Context, result Result, edit authority
 		return result, err
 	}
 	result.State = domain.StateImplementationCompleted
-	return r.acceptBranch(ctx, result, implementationRefs, false)
+	return r.acceptBranch(ctx, result, implementationRefs, false, nil)
 }
 
 // templateWrites answers the template whose copy the run's exact edit writes

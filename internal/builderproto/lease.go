@@ -101,7 +101,9 @@ type RecoveryNoter interface {
 	NoteRecovery(ctx context.Context, recovery Recovery)
 }
 
-// Lease is one builder slot for one run, with its epoch. It runs the engine's command only (a run.CommandRunner).
+// Lease is one builder slot for one run, with its epoch. It runs the engine's command (a run.CommandRunner) and, when
+// the pool accepts on builders (PR 5), the commands of the run's branch acceptance, each phase in its own checkout and
+// wall on the same builder.
 type Lease interface {
 	Reserved() Reserved
 	// Prepare sends the dispatch and its streams, and answers the builder's prepared.
@@ -118,8 +120,16 @@ type Lease interface {
 	SetBringBack(BringBack)
 	// Attempt sends R3's fresh attempt (the worktree's removal and the attempt's files) and answers prepared again.
 	Attempt(ctx context.Context, attempt Attempt, streams []StreamSource) (Prepared, error)
-	// Head answers the run's branch on the builder at the last command's exit, "" when it named none.
+	// Head answers the run's branch on the builder at the last engine command's exit, "" when it named none.
 	Head() string
+	// Accept asks the builder for an acceptance phase once the engine's command has ended (PR 5): a fresh clone of the
+	// run's repository at accept.Head in a folder and a wall of the phase's own; it answers accept_prepared. A builder
+	// that refuses it answers ErrPrepareFailed (or ErrBuilderMoved when its machine is going).
+	Accept(ctx context.Context, accept Accept) (AcceptPrepared, error)
+	// RunPhase runs one command of the acceptance phase Accept prepared on the builder: command.Argv after the phase's
+	// wall, in its checkout, with acceptance-env-v1 (no key). Its output goes to the command's sinks at exit, checked
+	// by byte count and SHA-256 as the engine's is.
+	RunPhase(ctx context.Context, phase string, command supervisor.Command) (supervisor.Result, error)
 }
 
 // ParseAdmissionPlan answers whom and what a run is for, from the lines admission writes in the governed plan's header

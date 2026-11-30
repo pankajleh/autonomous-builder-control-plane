@@ -7,7 +7,8 @@ Exact base: `e18f30d` (PR #215), with `main` at `1059ae3` (#216, `GET /v1/capaci
 Status: **agreed by Stream B (2026-11-29); PR 2 is live since 17:47Z with `"dispatch": false` (§11); PR 3 (the
 fetch-back, the mirror, dispatch and the capacity numbers, §12) is merged as #219 (`3c07d7a`) and live; PR 4's code (a
 lost builder, Spot's notice, a restart and a paused run recover, §13) is merged as #220 (`4df366e`) and live; the signed
-identity document check (§14) is on its branch, not live.** Merging and any
+identity document check (§14) is on its branch, not live; PR 5 (acceptance on builders, §15) is on its branch, not live,
+behind `accept_on_builders`, off by default.** Merging and any
 restart need the owner's word. Repo C design note `BUILDER_POOL.md`: §4 is ABCP's side, §5 is AWS's. PR 1 of the five is
 `GET /v1/capacity` (#216, live). Stream B's review and the facts measured on `df-live-1` are folded in below; §10's
 questions are settled.
@@ -353,7 +354,9 @@ own, §4.4).
 (run: the `head` it applied), `move_ref` (run: `branch`, `sha`, for the review base), `progress` (builder: a file name
 and an append, as a stream), and `sessions` (builder: the engine's session log appends). **PR 4 adds** the `notice`
 behaviour (a moved `exit`), a dispatch that goes on with a run (`repository.resume_head`, `progress` files), `recovery`
-and `release`'s `reason` (§13.7). It resumes no dispatch after a reconnect: every recovery dispatches afresh.
+and `release`'s `reason` (§13.7). It resumes no dispatch after a reconnect: every recovery dispatches afresh. **PR 5
+adds** `accept` (run: `phase`, `head`) and `accept_prepared` (builder: `phase`, `checkout`, `folders`, `argv_prefix`,
+`isolation`), and a `phase` on `start`, `started`, `output` and `exit`, absent for the engine's command (§15.2).
 
 ### 3.8 Limits
 
@@ -379,7 +382,8 @@ and `release`'s `reason` (§13.7). It resumes no dispatch after a reconnect: eve
   list (`claude-api`, `codex-api`). It must name no open-model provider. Its lane's home must hold no sign-in (§4.2).
   Every other run (the server's sign-ins, account lanes, open models, exact edits) takes a local slot only, as today.
 - The lease is itself a `run.CommandRunner`. It is used for the engine's command only. `r.processes` stays the local
-  supervisor for everything else: acceptance, template checks, review checks.
+  supervisor for everything else: acceptance, template checks, review checks. (PR 5: with `accept_on_builders`, the
+  acceptance of a run whose engine ran on a builder goes through the same lease, §15.)
 - **It never implements `RunContained`.** The cgroup handoff is only for V3 bounds (`run.go:921-935`), and V3 is never
   walled (`walled.go:179-181`). So a V3 run is never dispatched.
 
@@ -739,7 +743,8 @@ In PR 2 each of these ends the run. `builder_lost` fails it, and the builder's f
   `abcp-config` (0600, devagent). `sync_manifest_file` is the packer's manifest (§3.4), that path when not given.
 - `lanes` must be API-key engine lanes that a profile names, and never account lanes.
 - **PR 2 refused `"dispatch": true`;** PR 3 accepts it, with `dispatch_tasks` and `dispatch_accounts` to limit it
-  (§12.1).
+  (§12.1). PR 5 adds `"accept_on_builders"` (only with dispatch; false by default): a run whose engine ran on a
+  builder is accepted on it (§15).
 - **Without the flag, nothing changes:**
   - no listener and no socket;
   - no `builders/` folder in the service root;
@@ -1240,7 +1245,7 @@ Only with the pool, so the answer without it is #216's:
 - The mirror trusts a session log's bytes before its end (no re-read); a progress file is re-read at each growth.
 - A human-decision resume of a remote run runs here from the mirrored branch without its worktree, as R3's fresh
   attempt does after removing one; it has not run against a real Ralphex.
-- Acceptance still runs on df-live-1 (PR 5).
+- Acceptance still runs on df-live-1 (PR 5). Built since, behind `accept_on_builders`: §15.
 
 ## 13. PR 4 as built
 
@@ -1469,7 +1474,7 @@ uid, the run's owner) and answers nothing. Both ends are the same binary.
 - **The signed instance identity document** in `hello` (§3.3, §10 question 3): left out until Stream B agrees its exact
   form (the fields serve checks, and where root puts the document and its signature for `abcp builder`). Built since:
   §14.
-- **Acceptance on builders** (PR 5): acceptance still runs on df-live-1.
+- **Acceptance on builders** (PR 5): acceptance still runs on df-live-1. Built since, behind `accept_on_builders`: §15.
 - A run that stops between the two fetches of one bundle leaves its local repository a step behind the product
   repository; the next attempt brings it up first (`syncMirror`), so nothing builds on the old head.
 - A move whose last commit missed its time goes on without it; Spot's 2 minutes make that unlikely, the termination hook's
@@ -1627,3 +1632,161 @@ replace builders in a paid loop.
 - Checked once by hand, not in the tests: documents signed by OpenSSL 3.0 with SHA-256 (`smime -sign`, DER; `cms -sign
   -stream`, BER with indefinite lengths, which begins as AWS's documents do) check; its `-noattr` one is refused for no
   signed attributes, and its forged one, which `openssl smime -verify -noverify` accepts, for its signature.
+
+## 15. PR 5 as built: acceptance on builders
+
+What PR 5's code does (the design: Repo C `BUILDER_POOL.md` §5.8, agreed with Stream B on 2026-11-30), and what it
+decided where the design was silent. Everything stays behind the pool file's `accept_on_builders`: without it, every
+acceptance runs on df-live-1 exactly as before.
+
+### 15.1 Which runs, and the setting
+
+- **`"accept_on_builders": true`** in the pool file (a boolean, false by default) loads only with `"dispatch": true`
+  (`Load` refuses it otherwise, as `prefer_builder`). serve's ready line names `accept_on_builders=`.
+- **serve gives `--builder-accept`** to every run it launches with the dispatch socket (`runArgs`: a new run, its
+  `--resume` and its `--resume-interrupted` alike), which calls `Runner.SetBuilderAcceptance()`. **Decision: to every
+  run, not only those the pool takes** (unlike `--builder-prefer`): what it changes is only what happens after an
+  engine ran on a builder, and a run whose engine ran here keeps its acceptance here whatever it was given.
+  `abcp run --builder-accept` without `--builder-dispatch-socket` is a usage error.
+- **A run whose engine's command ran on a builder keeps its lease through its branch acceptance** (`run.go`: the release
+  before `acceptBranch` happens only without the setting or for a local run). Its slot is held through acceptance, so
+  the builder's scale-in protection stays on (`df-builder-watch` sees a dispatch), and is given back once acceptance
+  ends, by the run's usual release on its way out. A local run, an exact edit and a V3 run accept here as before.
+
+### 15.2 The messages (§3.7)
+
+| Message | From | Fields |
+|---|---|---|
+| `accept` | run | `phase` (`accept`, or `accept_again` for R5's second run), `head` (the candidate head df-live-1 holds after the bring-back) |
+| `accept_prepared` | builder | `phase`, `checkout` (the phase's checkout on the builder), `folders` (`HOME`, `TMPDIR`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `GOCACHE`: acceptance-env-v1's folders there), `argv_prefix` (its wall's arguments up to `--`), `isolation` (its `Wall.Evidence`) |
+
+- `start`, `started`, `output` and `exit` gain `phase`: empty (absent from the header) for the engine's command, so the
+  engine's frames are byte for byte as before; the phase for an acceptance's command. An acceptance's `exit` names no
+  `head`. A builder that refuses the acceptance answers `failed` with `stage: accept` (`head`, `checkout`, `wall`, or
+  `draining` once its machine is going).
+- serve relays `accept` from the run only once its lease is dispatched, and `accept_prepared` from the builder, by the
+  same epoch rules as every dispatch frame (§3.6).
+- The lease (`builderproto.Lease`) gains `Accept` and `RunPhase`. An acceptance's output goes to the command's own
+  sinks at exit and is checked by byte count and SHA-256 against the exit, as the engine's (`client.go` `finish`); the
+  lease's `Head` and `Output` stay the engine's.
+
+### 15.3 On the builder (`internal/builder/accept.go`)
+
+- **`accept`** is taken once the engine's command has ended (`accept`), or once the first phase is prepared
+  (`accept_again`), each phase once; anything else breaks the protocol. **The head must be the one this builder
+  brought back last** (the mirror's last applied head, which df-live-1 confirmed with `fetched`), else `failed` `head`.
+- **The folder:** `<builds_root>/.accept-<sha256(run)>` (and `.accept-again-<sha256(run)>`), beside the run's folder,
+  never in it, made new (0700) with `checkout`, `home`, `tmp`, `cache`, `config` and `go-build`. **Decision: a name
+  starting with a dot**, which no run ID can (a run ID starts with a letter or digit), so it never meets a run's own
+  folder; the run's staging (its `run` mark) marks it, so a restart removes one its runs marked and refuses any other
+  ("not a builder"), as for run folders (§3.4).
+- **The checkout:** `git clone --no-local --no-hardlinks --no-tags --no-checkout` of the dispatch's **shadow
+  repository** (ABCP's own, outside the run folder, which holds exactly what was bundled to df-live-1, §12.3), with
+  `transfer.fsckObjects`; then the run's branch made at the head, HEAD detached there (as a local acceptance's
+  `git worktree add --detach` checkout), the remote removed, no alternates. **Decision: from the shadow, not the run's
+  repository:** Git never runs in the build's repository outside a wall, and the shadow's objects are the ones that
+  came back.
+- **The wall** (`WallWorkspace.AcceptWall`, `Wall.Args`): the phase's folder writable at its own path (its `home`
+  shown as the wall file's home, its `tmp` as `/tmp`), **the system, tools and libraries read-only, exactly as the
+  engine's wall binds them**, and nothing else: no engine sign-in, sessions, Ralphex or its settings, read paths or
+  plan. It is started once (`Wall.Check`); its evidence is a wall's as for the engine's.
+  - **The tools stay read-only (Stream B's review asked about pnpm's store).** A per-run overlay of a tool folder needs
+    bubblewrap's overlay options (`--overlay-src`, `--tmp-overlay`), which came after 0.9.0, the version on df-live-1
+    and in the builder images: a first cut that used them was refused there (`bwrap: Unknown option --overlay-src`),
+    so every acceptance fell back here. So a command that must write into a tool folder, as pnpm writing its shared
+    store (`pnpm install --offline --store-dir …/store/v10`) or corepack its cache, **fails visibly on a builder**
+    (its command's exit and stderr, `FAILED`), never silently. Such a template's acceptance would need a writable
+    store of its own (in the checkout, or the phase's folder) before its runs are accepted on builders.
+  - **Which runs that touches (§5.8's template): none today.** The development template
+    (`deploy/local-integration/abcp-config/manifest-template-development.json`, profile `repo-c-development-v1`) names
+    `executor: codex` and no engine lane: it builds with the server's own Codex sign-in. `BuilderCandidateOf` keeps a
+    run with no engine lane local ("no engine lane"), and the pool's lanes are `claude-api` and `codex-api` only, so its
+    runs never reach a builder and their acceptance stays on df-live-1, where the store is writable. It would matter
+    only if that profile were moved to a pooled API-key lane.
+- **Its commands** (`start` with the phase) are refused (`failed`, `stage: start`, `code: refused`, the dispatch kept)
+  unless: of the phase under way (one phase at a time); the working folder in the phase's checkout; `argv[0]` a path the
+  wall shows (in the phase's folder, the system, the tools or the libraries, or behind one of the system's links such
+  as `/bin`; a bare name found on a `PATH` folder the wall shows) and never a Ralphex the builder holds, by its path or
+  where it leads; the environment acceptance-env-v1's keys (`acceptance.EnvironmentKey`) and the Git reads' keys
+  (`gitexec.Key`) alone, with its folders the phase's own; every `PATH` folder under a tool root here, as for the engine.
+  So no engine key reaches an acceptance. Once the acceptance has begun, the engine's command never starts again. The
+  engine's phase is unchanged: Ralphex only, in `<run>/repo`.
+- **The command** runs with the same supervisor as the engine's (its process group, timeout, wait delay and output
+  limit), its output streamed as it comes and counted at exit. A Spot notice stops it as it stops the engine's, and its
+  exit says `moved`; a command after the notice is refused `draining`.
+- **Release** removes the phase folders with the run's folder; the staging and its mark go only once all are gone.
+
+### 15.4 On df-live-1 (`internal/run/builder_accept.go`, `internal/acceptance`)
+
+- `acceptBranch` runs as before up to `BRANCH_ACCEPTANCE_PENDING`: `prepareAcceptanceTarget`'s checks on the product
+  repository, `candidate-branch.json`, and the candidate's checkout here. **Decision: the local checkout is still made**
+  (a `git worktree add`, cheap beside the acceptance): it keeps `candidate-branch.json` as it was and is the checkout
+  the acceptance falls back to (§15.5).
+- The acceptance then runs through `acceptOn`: `Accept` with the phase and the candidate's head, then the same
+  `acceptance.Executor` with the lease's runner (`acceptance.PlacedRunner`) on a target whose repository is the
+  builder's checkout. acceptance-env-v1 is the same keys and values, its five folders the builder's (`folders`), and the
+  Git reads' `TMPDIR` the builder's too (df-live-1's may be no folder there).
+- **The evidence** is the same files under the same names (`acceptance-command-NNN-{stdout,stderr}.log`,
+  `acceptance-command-NNN.json`, `acceptance-git-*`, `acceptance-final-git.json`); only each `acceptance-command-NNN.json`
+  gains `runs_on` (`kind: builder`, `instance_id`, `slot`, `dispatch_id`, `epoch`, `abcp_sha256`, `phase`, and
+  `isolation`: the acceptance wall's evidence from `accept_prepared`). The Git reads'
+  output is read back from local evidence as before. abcp run decides `BRANCH_ACCEPTED`, `FAILED` or
+  `VALIDATION_UNAVAILABLE` exactly as before.
+- **R5's second run** goes to the same builder (`accept_again`, a second folder, `-again` evidence), unless the first
+  ran here.
+- **A builder's refusal of one command** (an `argv[0]` its wall does not show, an environment it refuses) or output that
+  is not what its exit counted ends the acceptance `VALIDATION_UNAVAILABLE` with the builder's words, visibly: such a
+  command would fail on any builder, so it is not run again here.
+
+### 15.5 A builder lost during acceptance
+
+- **A lost builder** (its heartbeat, its connection, serve's relay ended or serve stopping: `ErrBuilderLost`) or a
+  **move** (a Spot notice or the termination hook: `ErrBuilderMoved`) while an acceptance runs there, and **a builder
+  that cannot prepare it** (`failed` at `accept`: another head, a checkout or wall not made), make the acceptance run
+  again **from its start here**, with today's local runner, on the candidate's checkout here.
+- **Never counted among the run's builder losses** (§13.2): no `RECOVERY_REQUIRED`, no `recovery` note, nothing in
+  `InterruptionOf`. An old epoch's frames are refused stale as before.
+- **Evidence is never written twice under one name:** when the builder wrote any evidence before it was lost, the
+  acceptance here names its own beside it with `-local` before the extension (`-again-local` for R5's second run);
+  otherwise under the usual names. What the builder wrote stays among the ending's evidence.
+- **The ending says why** in `acceptance_local_after`: `BUILDER_LOST` (lost or moved) or `BUILDER_PREPARE_FAILED`.
+
+### 15.6 Log lines
+
+- the builder: `abcp builder dispatch <8 hex> accepting run= phase=` (once per phase), `... did not prepare its <phase>:
+  <why>`, `... refused an acceptance command: <why>` (never a value of the environment);
+- serve: the ready line's `accept_on_builders=`.
+
+### 15.7 Tests
+
+- Unit: the new frames' round trip, an engine's frames naming no phase, a body or an unknown field on `accept` refused;
+  the client's `Accept` and `RunPhase` through serve's relay (the phase on every frame, the output to its own sinks and
+  counted, an exit naming a head or output not counted refused, a phase never prepared refused, a refused accept);
+  the builder: an acceptance in a fresh checkout beside the run's folder at the candidate head, detached, with its
+  folders, R5's second folder, both gone at release; another head refused; a working folder outside the checkout, one
+  that climbs out, Ralphex in an acceptance phase or with no phase once acceptance began, a phase not under way, a tool
+  the wall does not show, a name on no folder it shows, the lane's key, the engine's home, a home outside the phase and
+  a `PATH` folder it lacks each refused, the dispatch going on; an acceptance folder removed at restart only with its
+  run's mark; a Spot notice stopping an acceptance command (`moved`), the next refused `draining`; the acceptance's placed runner (its folders, the Git reads' `TMPDIR`, `runs_on`, the names, the
+  `-local` names); `gitexec.Key`; the pool file's `accept_on_builders` without dispatch refused and the ready line;
+  `--builder-accept` given to every launched run only with the setting and the socket; `abcp run --builder-accept`
+  without the socket refused.
+- In one process (serve, a builder whose folders are a double, abcp run's Runner): a run on the builder accepted from
+  acceptance that ran in the builder's acceptance checkout while its lease was held, evidence named as a local
+  acceptance's (compared with the same run's acceptance here with the setting off), the builder named in each command's
+  metadata only, the lane's key in no acceptance evidence and no acceptance command's environment; a failing required
+  command `FAILED`; the setting off leaving acceptance here; a builder lost mid-acceptance (after its first command
+  wrote its evidence) making the acceptance run again here, accepted, `acceptance_local_after: BUILDER_LOST`, no loss
+  counted, both runs' evidence kept under their names; R5's second run on the same builder in a folder of its own.
+- Two processes (the real `abcp builder`, bubblewrap): an acceptance command in the acceptance's own wall, the build's
+  work in its checkout, the run's folder, the engine's sign-in, Ralphex's settings and the lane's key not in it, and a
+  write into a tool folder failing inside the wall (read-only) with the shared folder unchanged afterwards; the run is
+  accepted. Skipped where bubblewrap is not installed, as the other two-process tests.
+
+### 15.8 Left for review, and for later
+
+- **A writable store for a template whose acceptance writes into a tool folder**, should one ever be dispatched (above):
+  a later change, with the template's own store, or overlays once the hosts' bubblewrap has them.
+- **The local acceptance is still unwalled** (Stream B's review): walling it the same way is a later step.
+- **Room on a builder:** an acceptance adds a second checkout and its `node_modules` per slot, and holds the lease
+  longer; the QA batch records each builder's free memory and disk.

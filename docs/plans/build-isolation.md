@@ -216,6 +216,13 @@ ralphex …`.
 - **Acceptance runs on the host, unwalled**: ABCP's acceptance commands run in a checkout of the build's branch as
   `devagent`, so a build's code that acceptance runs (a `package.json` script, a test) runs outside the wall. Repo C §5.2
   step 3 walls it.
+  - **On builders it is walled** (builder pool PR 5, `docs/plans/builder-pool-protocol.md` §15): with the pool file's
+    `accept_on_builders`, a run whose engine ran on a builder runs its acceptance there, in a fresh checkout and a
+    bubblewrap wall of the acceptance's own (the checkout writable, its home and tmp; the system, tools and libraries
+    read-only, as in the engine's wall; no engine sign-in, sessions, Ralphex settings or key). A command that must write
+    into a tool folder (pnpm into its shared store) fails visibly there: overlays need a later bubblewrap than the hosts'
+    0.9.0, so such a template would need a writable store of its own. Acceptance on `df-live-1` is still unwalled;
+    walling it the same way is a later step.
 - **The Ralphex settings folder** is writable by the build (ABCP's files in it are not).
 - **The shared kernel**; `devagent` in `sudo` (no setuid program works in the wall: `no_new_privs`).
 - **A Claude sign-in refresh** that replaces `.credentials.json` by renaming fails on the bound file (`EBUSY`); Codex
