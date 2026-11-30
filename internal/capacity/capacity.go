@@ -386,10 +386,11 @@ func (r *Reader) count(ctx context.Context, now time.Time) (serviceapi.CapacityV
 			continue
 		}
 		phase, since := phaseOf(snapshot, owner.WrittenAt)
-		// Only a new build's first slot may be a builder's (internal/run, acquireLease): a resumed run, or a fresh
-		// attempt of a local run, waits for a local slot.
-		forBuilder := phase == phaseWaiting && r.eligible != nil && domain.State(snapshot.Projection.CurrentState) == domain.StateRunCreated &&
-			pool.Asking[owner.RunID] && r.eligible(owner.RunID)
+		// A waiting run a builder could take, which asked serve and was told none is free: a new build, a run resumed
+		// after a decision or an interruption, or one whose builder was lost or moved waiting at its own RECOVERY_REQUIRED
+		// to be dispatched again (builder pool PR 4). A fresh attempt of a local run asks for a local slot only, so it
+		// never asks serve.
+		forBuilder := phase == phaseWaiting && r.eligible != nil && pool.Asking[owner.RunID] && r.eligible(owner.RunID)
 		for _, tally := range each(snapshot.Projection.RepositoryIdentityDigest) {
 			switch phase {
 			case phaseWaiting:
@@ -475,12 +476,14 @@ const (
 //   - a new build in RUN_CREATED, then it moves to AUTHORITY_VALIDATED with the slot held;
 //   - a build resumed after a human decision in AUTHORITY_VALIDATED (entered from the decision, not from RUN_CREATED);
 //   - a build resumed after an interruption in RECOVERY_REQUIRED;
+//   - a build whose builder machine was lost or moved, in the RECOVERY_REQUIRED it entered itself (builder pool PR 4,
+//     source builder-recovery), until it is dispatched again;
 //   - a build's fresh attempt in RETRYING.
 //
 // Without a slot in one of those, it waits. AUTHORITY_VALIDATED entered from RUN_CREATED without a slot is past it (an
 // exact edit lets its slot go before acceptance); so is EXECUTION_STARTING or IMPLEMENTING without one (the builder
-// exited and let it go). RECOVERY_REQUIRED that the run entered itself after its owner was installed is the run being
-// stopped, about to exit. A wait is counted from when the run entered its state, or from when its owner was installed
+// exited and let it go). RECOVERY_REQUIRED that the run entered itself (ralphex-adapter) after its owner was installed
+// is the run being stopped, about to exit. A wait is counted from when the run entered its state, or from when its owner was installed
 // if that is later: a run resumed after a long stop waits from its resume, not from its stop. CAPACITY_WAIT is never
 // entered.
 func phaseOf(snapshot readmodel.Snapshot, ownerWritten time.Time) (phase, time.Time) {

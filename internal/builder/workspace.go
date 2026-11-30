@@ -110,11 +110,13 @@ func (w WallWorkspace) Remove(spec builderproto.Dispatch) error {
 }
 
 // MakeFolder makes the run's folder at folder from the staged bundle (run.MakeBuilderFolder), then writes the plan
-// copy and the engine's settings in it, each new and never through a link.
+// copy, the engine's settings and, for a dispatch that goes on with the run (PR 4), its mirrored progress files in it,
+// each new and never through a link.
 func MakeFolder(ctx context.Context, folder string, staged Staged) error {
 	spec := staged.Spec
 	folderSpec := runctl.BuilderFolderSpec{RunID: spec.RunID, Folder: folder, Branch: spec.Repository.Branch, RunBranch: spec.Repository.RunBranch,
-		StartSHA: spec.Repository.StartSHA, HistorySHA256: spec.Repository.HistorySHA256, UserName: spec.Repository.UserName, UserEmail: spec.Repository.UserEmail}
+		StartSHA: spec.Repository.StartSHA, HistorySHA256: spec.Repository.HistorySHA256, UserName: spec.Repository.UserName, UserEmail: spec.Repository.UserEmail,
+		ResumeHead: spec.Repository.ResumeHead, ResumeHistorySHA256: spec.Repository.ResumeHistorySHA256}
 	if spec.ReviewBase != nil {
 		folderSpec.ReviewBase, folderSpec.ReviewBaseAt = spec.ReviewBase.Branch, spec.ReviewBase.At
 	}
@@ -122,7 +124,7 @@ func MakeFolder(ctx context.Context, folder string, staged Staged) error {
 		return err
 	}
 	for _, file := range spec.Files {
-		if file.Role != builderproto.RolePlanCopy && file.Role != builderproto.RoleEngineSettings {
+		if file.Role != builderproto.RolePlanCopy && file.Role != builderproto.RoleEngineSettings && file.Role != builderproto.RoleProgress {
 			continue
 		}
 		rel, err := filepath.Rel(spec.RunFolder, file.Target)

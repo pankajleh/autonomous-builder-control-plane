@@ -87,6 +87,8 @@ type Server struct {
 	// builder slot is free now (none registered, all busy): what GET /v1/capacity's waiting_for_builder counts.
 	preferred map[string]bool
 	asked     map[string]time.Time
+	// recoveries are the runs' recoveries logged (run/attempt), so each is logged once (PR 4).
+	recoveries map[string]bool
 }
 
 // AskedWithin is how recent a run's ask, answered no builder free, must be to count as waiting for a builder: a waiting
@@ -236,7 +238,7 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("serve's own facts: %w", err)
 	}
 	s := &Server{cfg: cfg, generation: generation, facts: facts, builders: map[string]*session{}, leases: map[string]*lease{}, byRun: map[string]*lease{}, runs: map[*builderproto.Conn]bool{},
-		preferred: map[string]bool{}, asked: map[string]time.Time{}}
+		preferred: map[string]bool{}, asked: map[string]time.Time{}, recoveries: map[string]bool{}}
 	s.ctx, s.cancel = context.WithCancel(ctx)
 	if cfg.Dispatch {
 		if s.socket, err = listenSocket(cfg.Root); err != nil {
@@ -332,13 +334,15 @@ func (s *Server) Close() error {
 	if s.socket != nil {
 		err = errors.Join(err, s.socket.Close())
 	}
+	// The runs' relays close first: a serve that stops tells no run its builder was lost, so each sees its relay end
+	// (PR 4: recovered with reason restart); then the builders', which fences every dispatch they hold.
 	s.mu.Lock()
 	var conns []*builderproto.Conn
-	for _, b := range s.builders {
-		conns = append(conns, b.conn)
-	}
 	for conn := range s.runs {
 		conns = append(conns, conn)
+	}
+	for _, b := range s.builders {
+		conns = append(conns, b.conn)
 	}
 	s.mu.Unlock()
 	for _, conn := range conns {
@@ -662,8 +666,8 @@ func (s *Server) runSession(b *session) {
 			s.startDraining(b, message.Draining)
 			_ = b.conn.Send(&builderproto.HeartbeatAck{Seq: message.Seq}, nil)
 		case *builderproto.Notice:
-			// PR 4 drains the builder and moves its dispatches; PR 2 records it. Only the three kinds are logged, quoted,
-			// so a builder never writes a line of its own in serve's log.
+			// serve drains the builder at once; the builder moves its running dispatches itself (PR 4), and each run goes on
+			// elsewhere. Only the three kinds are logged, quoted, so a builder never writes a line of its own in serve's log.
 			switch message.Kind {
 			case "spot_interruption", "rebalance", "terminating":
 				s.logf("abcp builder notice instance=%s kind=%q action_at=%q", b.hello.InstanceID, message.Kind, bounded(message.ActionAt, 64))
@@ -778,15 +782,29 @@ func (s *Server) fromBuilder(b *session, frame builderproto.Frame) {
 		}
 		s.mu.Unlock()
 	}
-	if run != nil {
-		_ = run.SendRaw(frame.Header, frame.Body)
+	if exit, ok := message.(*builderproto.Exit); ok && exit.Moved != "" {
+		// The builder stopped the command itself, its machine going, once its work came back (PR 4): logged once, as the
+		// exit is relayed once.
+		s.logf("abcp builder pool dispatch moved run=%s instance=%s slot=%d reason=%s", l.record.RunID, l.record.InstanceID, l.record.Slot, movedReason(exit.Moved))
 	}
 	// released frees the slot; so does stale from the lease's own builder: it no longer holds the dispatch (it refused
-	// it, or dropped it after a bad frame), so nothing of it is left there.
+	// it, or dropped it after a bad frame), so nothing of it is left there. The slot is freed before the run hears it, so
+	// a run that asks again at once (its dispatch moved, PR 4) is never told it holds a lease still.
 	switch message.(type) {
 	case *builderproto.Released, *builderproto.Stale:
 		s.free(l)
 	}
+	if run != nil {
+		_ = run.SendRaw(frame.Header, frame.Body)
+	}
+}
+
+// movedReason is a moved exit's notice kind as serve logs it: one of the two kinds that move, never the builder's words.
+func movedReason(kind string) string {
+	if kind == "spot_interruption" || kind == "terminating" {
+		return kind
+	}
+	return "unknown"
 }
 
 func (s *Server) free(l *lease) {
@@ -842,6 +860,11 @@ func (s *Server) serveRun(raw net.Conn) {
 		return
 	}
 	_ = raw.SetReadDeadline(time.Time{})
+	if recovery, ok := frame.Message.(*builderproto.Recovery); ok {
+		s.noteRecovery(recovery, pid)
+		raw.Close()
+		return
+	}
 	reserve, ok := frame.Message.(*builderproto.Reserve)
 	if !ok || runtimecatalog.ValidateIdentifier(reserve.RunID) != nil || !builderproto.ValidDigest(reserve.OwnerLeaseID) ||
 		!enginelane.ValidName(reserve.Lane) || !builderproto.ValidDigest(reserve.RepositoryIdentityDigest) ||
@@ -887,6 +910,35 @@ func (s *Server) serveRun(raw net.Conn) {
 		s.logf("abcp builder pool builder preferred: reserved run=%s instance=%s", l.record.RunID, l.record.InstanceID)
 	}
 	s.relayFromRun(l, conn)
+}
+
+// noteRecovery logs a run's recovery once (PR 4): its builder lost, moved off a draining builder, or its relay ended at
+// a restart. abcp run has no log of its own, so the line is serve's. Only the run's own owner is heard, and only fixed
+// words and numbers are written.
+func (s *Server) noteRecovery(recovery *builderproto.Recovery, pid int) {
+	switch recovery.Reason {
+	case builderproto.RecoveryBuilderLost, builderproto.RecoveryDraining, builderproto.RecoveryRestart:
+	default:
+		return
+	}
+	if runtimecatalog.ValidateIdentifier(recovery.RunID) != nil || !builderproto.ValidDigest(recovery.OwnerLeaseID) || recovery.Attempt < 1 || recovery.Attempt > 64 ||
+		recovery.Losses < 0 || recovery.Limit < 1 || recovery.Losses > recovery.Limit || s.cfg.OwnerCheck == nil ||
+		s.cfg.OwnerCheck(recovery.RunID, recovery.OwnerLeaseID, pid) != nil {
+		return
+	}
+	s.mu.Lock()
+	key := fmt.Sprintf("%s/%d", recovery.RunID, recovery.Attempt)
+	seen := s.recoveries[key]
+	if !seen {
+		if len(s.recoveries) >= maxPreferences {
+			s.recoveries = map[string]bool{}
+		}
+		s.recoveries[key] = true
+	}
+	s.mu.Unlock()
+	if !seen {
+		s.logf("abcp builder pool recovery starting run=%s reason=%s attempt=%d losses=%d of %d", recovery.RunID, recovery.Reason, recovery.Attempt, recovery.Losses, recovery.Limit)
+	}
 }
 
 // noteAsked records that a run asked now and was told no builder slot is free, or forgets it (it was reserved one, or
@@ -1117,6 +1169,10 @@ func (s *Server) relayFromRun(l *lease, conn *builderproto.Conn) {
 			s.mu.Lock()
 			undispatched := l.record.State == leaseReserved
 			s.mu.Unlock()
+			if message.Reason == builderproto.ReleasePaused {
+				// A run paused for a person gives its slot back once its branch and progress came back (PR 4).
+				s.logf("abcp builder pool slot given back run=%s instance=%s slot=%d reason=paused", l.record.RunID, l.record.InstanceID, l.record.Slot)
+			}
 			if undispatched {
 				// Nothing reached the builder: the slot is free at once.
 				s.free(l)

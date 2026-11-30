@@ -35,6 +35,8 @@ type session struct {
 	lostReason string
 	// leased is how many of this builder's slots serve holds leases on (its leases frame).
 	leased int
+	// moveKind is the notice's kind once the machine is going (PR 4): every dispatch is moved, and none more taken.
+	moveKind string
 }
 
 const maxGone = 64
@@ -74,7 +76,7 @@ func newSession(b *Builder, conn *builderproto.Conn, welcome builderproto.Welcom
 func (s *session) logf(format string, args ...any) { fmt.Fprintf(s.b.cfg.Log, format+"\n", args...) }
 
 // run reads serve's frames until the connection ends or the controller is gone; then every command is cancelled and
-// every run folder removed (PR 2 resumes nothing).
+// every run folder removed at once: the next serve's generation fences them, and each run goes on afresh (PR 4).
 func (s *session) run(ctx context.Context) {
 	s.b.writeState(func(state *StateV1) {
 		state.SessionID, state.Registered, state.Dispatches, state.Draining = s.welcome.SessionID, true, 0, s.b.draining.Load()
@@ -232,7 +234,8 @@ func (s *session) heartbeats(ctx context.Context, stop <-chan struct{}) {
 	}
 }
 
-// notices turns root's helper's notice file into a notice frame, once per notice (PR 4 acts on it).
+// notices turns root's helper's notice file into a notice frame, once per notice; a notice of termination or Spot's
+// interruption drains the builder and moves its dispatches (PR 4).
 func (s *session) notices(stop <-chan struct{}) {
 	ticker := time.NewTicker(s.b.cfg.Timing.NoticeEvery)
 	defer ticker.Stop()
@@ -259,10 +262,30 @@ func (s *session) notices(stop <-chan struct{}) {
 		if s.conn.Send(&builderproto.Notice{Kind: notice.Kind, ActionAt: notice.ActionAt}, nil) == nil {
 			s.logf("abcp builder notice sent kind=%q action_at=%q", notice.Kind, bounded(notice.ActionAt))
 		}
-		// The machine is going: it takes no new dispatch from now until it exits (moving the running ones is PR 4's).
+		// The machine is going: it takes no new dispatch from now until it exits, and its dispatches move (PR 4).
 		if notice.Kind == "terminating" || notice.Kind == "spot_interruption" {
 			s.b.startDraining(notice.Kind)
+			s.moveAll(notice)
 		}
+	}
+}
+
+// moveAll moves every dispatch off this builder, its machine going (PR 4): each running command stops as a cancel stops
+// it, once its last bundle and appends have come back, well before the notice's action_at; a dispatch not started is
+// refused as draining. The runs go on elsewhere, nothing lost, and the move never counts as a loss.
+func (s *session) moveAll(notice NoticeV1) {
+	by := s.b.moveBy(notice.ActionAt, time.Now())
+	s.mu.Lock()
+	if s.moveKind == "" {
+		s.moveKind = notice.Kind
+	}
+	all := make([]*dispatch, 0, len(s.dispatches))
+	for _, d := range s.dispatches {
+		all = append(all, d)
+	}
+	s.mu.Unlock()
+	for _, d := range all {
+		d.move(notice.Kind, by)
 	}
 }
 

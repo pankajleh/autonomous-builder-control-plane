@@ -59,18 +59,39 @@ type mirror struct {
 }
 
 // newMirror makes the dispatch's shadow repository from its base bundle, so the start commit is there for the first
-// fetch-back's bundle to build on.
+// fetch-back's bundle to build on. A dispatch that goes on with the run (PR 4) builds on the head it carried, and its
+// progress files' appends go on after the bytes it carried, as df-live-1's mirror of them holds them.
 func newMirror(ctx context.Context, d *dispatch) (*mirror, error) {
+	base, from := d.spec.Repository.StartSHA, d.spec.Repository.Branch
+	if head := d.spec.Repository.ResumeHead; head != "" {
+		base, from = head, d.spec.Repository.RunBranch
+	}
 	m := &mirror{d: d, shadow: filepath.Join(d.staging, "shadow.git"), folder: d.s.b.workspace.Folder(d.spec),
-		sessions: filepath.Join(d.staging, "folders", builderproto.RoleSessions), applied: d.spec.Repository.StartSHA,
-		lastSent: d.spec.Repository.StartSHA, answered: make(chan struct{}), files: map[string]*mirrored{}, logged: map[string]bool{}}
+		sessions: filepath.Join(d.staging, "folders", builderproto.RoleSessions), applied: base,
+		lastSent: base, answered: make(chan struct{}), files: map[string]*mirrored{}, logged: map[string]bool{}}
 	if _, err := m.git(ctx, "", "init", "--quiet", "--bare", m.shadow); err != nil {
 		return nil, err
 	}
 	bundle := d.streams[builderproto.StreamBundle].path
 	if _, err := m.git(ctx, m.shadow, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", bundle,
-		"refs/heads/"+d.spec.Repository.Branch+":refs/heads/abcp-start"); err != nil {
+		"refs/heads/"+from+":refs/heads/abcp-start"); err != nil {
 		return nil, err
+	}
+	for _, file := range d.spec.Files {
+		if file.Role != builderproto.RoleProgress {
+			continue
+		}
+		staged, err := os.Open(d.streams[builderproto.FileStream(file.ID)].path)
+		if err != nil {
+			return nil, err
+		}
+		digest := sha256.New()
+		n, err := io.Copy(digest, staged)
+		staged.Close()
+		if err != nil || n != file.Size {
+			return nil, fmt.Errorf("the staged progress file %s: %v", file.Target, err)
+		}
+		m.files[builderproto.AppendProgress+"/"+filepath.Base(file.Target)] = &mirrored{sent: n, digest: digest}
 	}
 	return m, nil
 }

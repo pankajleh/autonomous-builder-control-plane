@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,6 +61,69 @@ type mirroredFile struct {
 func newRemoteBringBack(w *walledRun) *remoteBringBack {
 	sessions, _ := w.evidence["sessions"].(string)
 	return &remoteBringBack{w: w, sessions: sessions, files: map[string]*mirroredFile{}, firstOf: map[string]string{}, refusals: map[string]bool{}}
+}
+
+// seed starts the mirror of a dispatch that goes on with the run (PR 4) at the progress files it carried: the builder
+// appends after the same bytes, so each file goes on growing here in place, with one identity.
+func (b *remoteBringBack) seed(resume *resumeBase) {
+	if resume == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, file := range resume.progress {
+		digest := sha256.New()
+		digest.Write(file.data)
+		b.files[builderproto.AppendProgress+"/"+file.name] = &mirroredFile{size: int64(len(file.data)), digest: digest}
+		first, _, _ := bytes.Cut(file.data, []byte("\n"))
+		b.firstOf[file.name] = string(first)
+	}
+}
+
+// mirroredProgress reads the run's progress files in its local folder (<run folder>/repo/.ralphex/progress) for a
+// dispatch that goes on with the run (PR 4): what the mirror brought back, or what a local attempt wrote. Each is a
+// regular file of a plain name, read without following a link and within the mirror's limits; anything else there is
+// not carried.
+func (w *walledRun) mirroredProgress() ([]mirroredProgressFile, error) {
+	if err := realDirectory(w.repository); err != nil {
+		return nil, fmt.Errorf("%w: the run's repository: %v", ErrBuildWallUnavailable, err)
+	}
+	dir := filepath.Join(w.repository, ".ralphex", "progress")
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err := realDirectory(dir); err != nil {
+		return nil, fmt.Errorf("%w: the run's progress folder: %v", ErrBuildWallUnavailable, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var files []mirroredProgressFile
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() || !builderproto.ValidAppendName(builderproto.AppendProgress, entry.Name()) {
+			continue
+		}
+		if len(files) >= builderproto.MaxProgressFiles {
+			return nil, fmt.Errorf("%w: more than %d progress files", ErrBuildWallUnavailable, builderproto.MaxProgressFiles)
+		}
+		file, err := os.OpenFile(filepath.Join(dir, entry.Name()), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+		if err != nil {
+			return nil, err
+		}
+		info, err := file.Stat()
+		if err != nil || !info.Mode().IsRegular() || info.Size() > builderproto.MaxProgressBytes {
+			file.Close()
+			return nil, fmt.Errorf("%w: the progress file %s is not a regular file within the mirror's limit", ErrBuildWallUnavailable, entry.Name())
+		}
+		data, err := io.ReadAll(io.LimitReader(file, builderproto.MaxProgressBytes+1))
+		file.Close()
+		if err != nil || int64(len(data)) > builderproto.MaxProgressBytes {
+			return nil, fmt.Errorf("%w: read the progress file %s: %v", ErrBuildWallUnavailable, entry.Name(), err)
+		}
+		files = append(files, mirroredProgressFile{name: entry.Name(), data: data})
+	}
+	return files, nil
 }
 
 // Fetch applies one fetch-back (builderproto.BringBack).
@@ -125,6 +189,11 @@ func (w *walledRun) applyBundle(ctx context.Context, fetch builderproto.Fetch, b
 	}
 	lease, err := acquireRepositoryExecutionLease(ctx, w.product)
 	if err != nil {
+		if ctx.Err() != nil {
+			// The lease ended (lost, moved, stopped) while the bundle waited for the setup lease: nothing of it is applied,
+			// and nothing failed (PR 4: the run goes on from what did come back).
+			return fetched, builderproto.RefusedStale, nil
+		}
 		return fetched, builderproto.RefusedUnavailable, fmt.Errorf("acquire repository execution lease to bring the run's branch back: %w", err)
 	}
 	defer lease.Close()
@@ -132,6 +201,9 @@ func (w *walledRun) applyBundle(ctx context.Context, fetch builderproto.Fetch, b
 		// The lease's epoch ended while the bundle waited for the setup lease: nothing of it is applied.
 		return fetched, builderproto.RefusedStale, nil
 	}
+	// Once it applies, a bundle applies whole, into both repositories, whatever ends the lease meanwhile: the product
+	// repository and the run's own then hold the same branch, for a dispatch that goes on with it (PR 4).
+	ctx = context.WithoutCancel(ctx)
 	if code, err := fetchBundle(ctx, w.product, bundle, ref); code != "" || err != nil {
 		if code == builderproto.RefusedNonFastForward {
 			w.rewrites++
@@ -405,10 +477,14 @@ func (b *remoteBringBack) finally(head string) error {
 	case failed != nil:
 		return fmt.Errorf("%w: %v", builderproto.ErrBringBackFailed, failed)
 	case head != "" && head != fetched:
-		return fmt.Errorf("%w: the branch's last commit %s on the builder did not come back (the product repository has %s)", builderproto.ErrBringBackFailed, head, fetched)
+		return fmt.Errorf("%w: %w: the branch's last commit %s on the builder did not come back (the product repository has %s)", builderproto.ErrBringBackFailed, errLastCommitMissing, head, fetched)
 	}
 	return nil
 }
+
+// errLastCommitMissing, with ErrBringBackFailed, says the builder's last commit did not come back, while everything
+// that came back applied. A dispatch moved off a builder whose machine was going goes on from what came back (PR 4).
+var errLastCommitMissing = errors.New("the last commit did not come back")
 
 // counts answers the fetches applied and the appends and reports refused, for the process metadata.
 func (b *remoteBringBack) counts() (int, int) {

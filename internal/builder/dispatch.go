@@ -67,8 +67,12 @@ type dispatch struct {
 	cancelRun   context.CancelFunc
 	// cancelAsked: a cancel came before the command's context was made; the command is cancelled as it starts.
 	cancelAsked bool
-	removeOnce  sync.Once
-	removed     chan struct{}
+	// moving is the notice's kind once the builder's machine is going (PR 4), moveBy when its work must have come
+	// back: its command is stopped, its last bundle and appends sent, and its exit says Moved.
+	moving     string
+	moveBy     time.Time
+	removeOnce sync.Once
+	removed    chan struct{}
 }
 
 func (d *dispatch) stage() string {
@@ -117,10 +121,59 @@ func (s *session) startDispatch(ctx context.Context, spec *builderproto.Dispatch
 		return
 	}
 	s.mu.Lock()
-	s.dispatches[spec.DispatchID] = d
+	moving := s.moveKind != ""
+	if !moving {
+		s.dispatches[spec.DispatchID] = d
+	}
 	s.mu.Unlock()
+	if moving {
+		// The machine started going while the dispatch was staged: it is refused as any after.
+		_ = removeTree(d.staging)
+		_ = removeTree(d.secrets)
+		failed("draining", "the builder takes no new dispatch")
+		return
+	}
 	s.changed()
 	s.logf("abcp builder dispatch %s run=%s slot=%d epoch=%d", shortID(spec.DispatchID), spec.RunID, spec.Slot, spec.Epoch)
+}
+
+// move stops the dispatch because its machine is going (PR 4: Spot's notice, the termination hook): a running command
+// is stopped as a cancel stops it, and its exit says Moved once its last bundle and appends came back, by moveBy; a
+// dispatch not started yet is refused as draining when it would prepare or start. Logged once.
+func (d *dispatch) move(kind string, by time.Time) {
+	d.mu.Lock()
+	if d.moving != "" {
+		d.mu.Unlock()
+		return
+	}
+	d.moving, d.moveBy = kind, by
+	cancel := d.cancelRun
+	d.mu.Unlock()
+	d.s.logf("abcp builder dispatch %s moving run=%s reason=%s within=%s", shortID(d.ref.DispatchID), d.spec.RunID, kind, time.Until(by).Round(time.Second))
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// prepared answers the dispatch's prepared, or, once its machine is going, refuses it as draining: the run gives the
+// slot back and waits for another.
+func (d *dispatch) prepared(prefix []string, isolation map[string]any, next *builderproto.Dispatch) {
+	d.mu.Lock()
+	moving := d.moving
+	if moving != "" {
+		d.state = "failed"
+	} else {
+		if next != nil {
+			d.spec = *next
+		}
+		d.state, d.prefix = "prepared", prefix
+	}
+	d.mu.Unlock()
+	if moving != "" {
+		_ = d.s.conn.Send(&builderproto.Failed{Ref: d.ref, Stage: "prepare", Code: "draining", Words: "the builder's machine is going"}, nil)
+		return
+	}
+	_ = d.s.conn.Send(&builderproto.Prepared{Ref: d.ref, ArgvPrefix: prefix, Isolation: isolation}, nil)
 }
 
 // makeStaging makes the dispatch's staging outside its run folder (never bound into a wall), marked with the run, and
@@ -321,10 +374,7 @@ func (d *dispatch) prepare() {
 		_ = d.s.conn.Send(&builderproto.Failed{Ref: d.ref, Stage: "prepare", Code: "prepare", Words: bounded(err.Error())}, nil)
 		return
 	}
-	d.mu.Lock()
-	d.state, d.prefix = "prepared", prefix
-	d.mu.Unlock()
-	_ = d.s.conn.Send(&builderproto.Prepared{Ref: d.ref, ArgvPrefix: prefix, Isolation: isolation}, nil)
+	d.prepared(prefix, isolation, nil)
 }
 
 // checkStart refuses anything but the engine's command: argv[0] is the dispatch's Ralphex, the working folder the run's
@@ -412,8 +462,14 @@ func (d *dispatch) run(start *builderproto.Start) {
 	if d.cancelAsked {
 		cancel()
 	}
+	movedBefore := d.moving != ""
 	d.mu.Unlock()
 	defer cancel()
+	if movedBefore {
+		// The machine is going: the command never starts here, and the run goes on elsewhere (PR 4).
+		fail("draining", errors.New("the builder's machine is going"))
+		return
+	}
 	argv, cwd, env := d.s.b.workspace.Command(d.spec, argv, start.Cwd, start.Env)
 	// Each stream's Live runs in that stream's own copy, so each keeps its own offset.
 	var stdoutOffset, stderrOffset int64
@@ -447,18 +503,31 @@ func (d *dispatch) run(start *builderproto.Start) {
 	result, err := supervisor.New().Run(ctx, command)
 	stopMirror()
 	// The work comes back once more before exit, the last fetch answered, as a local walled run brings its branch back
-	// once more after Ralphex exits; then the attempt's plan copy goes, as on df-live-1.
-	if d.ctx.Err() == nil {
-		d.mirror.pass(d.ctx, true)
+	// once more after Ralphex exits; then the attempt's plan copy goes, as on df-live-1. A command stopped because the
+	// machine is going (PR 4) brings it back by the notice's time, and its exit says Moved.
+	d.mu.Lock()
+	moving, by := d.moving, d.moveBy
+	d.mu.Unlock()
+	passCtx, stopPass := d.ctx, context.CancelFunc(func() {})
+	if moving != "" {
+		passCtx, stopPass = context.WithDeadline(d.ctx, by)
 	}
+	if d.ctx.Err() == nil {
+		d.mirror.pass(passCtx, true)
+	}
+	stopPass()
 	head := d.mirror.exitHead(d.ctx)
 	d.removePlanCopy()
+	moved := ""
+	if moving != "" && (err != nil && ctx.Err() != nil || err == nil && result.Outcome == supervisor.OutcomeCanceled) {
+		moved = moving
+	}
 	if err != nil && ctx.Err() != nil {
 		// Cancelled before it could start: the command ends cancelled, as a local one cancelled then would.
 		now := builderproto.FormatTime(time.Now())
 		empty := builderproto.StreamSummary{Bytes: 0, SHA256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
 		_ = d.s.conn.Send(&builderproto.Exit{Ref: d.ref, CommandID: start.CommandID, Outcome: string(supervisor.OutcomeCanceled), ExitCode: -1,
-			StartedAt: now, EndedAt: now, Stdout: empty, Stderr: empty, Head: head}, nil)
+			StartedAt: now, EndedAt: now, Stdout: empty, Stderr: empty, Head: head, Moved: moved}, nil)
 		return
 	}
 	if err != nil {
@@ -471,7 +540,7 @@ func (d *dispatch) run(start *builderproto.Start) {
 	}
 	_ = d.s.conn.Send(&builderproto.Exit{Ref: d.ref, CommandID: start.CommandID, Outcome: string(result.Outcome), ExitCode: result.ExitCode,
 		Signal: result.TerminatingSignal, StartedAt: builderproto.FormatTime(result.StartedAt), EndedAt: builderproto.FormatTime(result.EndedAt),
-		Stdout: summary("stdout", result.StdoutTruncated), Stderr: summary("stderr", result.StderrTruncated), Head: head}, nil)
+		Stdout: summary("stdout", result.StdoutTruncated), Stderr: summary("stderr", result.StderrTruncated), Head: head, Moved: moved}, nil)
 }
 
 // remove kills what is left, removes the run's folder, its staging and its secrets, and, when answer, says released.
@@ -638,10 +707,7 @@ func (d *dispatch) reprepare() {
 		fail("prepare", err)
 		return
 	}
-	d.mu.Lock()
-	d.spec, d.state, d.prefix = d.next, "prepared", prefix
-	d.mu.Unlock()
-	_ = d.s.conn.Send(&builderproto.Prepared{Ref: d.ref, ArgvPrefix: prefix, Isolation: isolation}, nil)
+	d.prepared(prefix, isolation, &d.next)
 }
 
 // removeWorktree removes the first attempt's worktree with Git's own "worktree remove --force" and "worktree prune",

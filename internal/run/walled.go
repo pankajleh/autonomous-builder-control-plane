@@ -129,6 +129,10 @@ type walledRun struct {
 	reviewBase   string
 	reviewBaseAt string
 	template     *authority.TemplateCopyManifest
+
+	// resumeOrdinal is a run resumed after a human decision's resume ordinal (Runner.resumeOrdinal), 0 otherwise: its
+	// plan copy is named for it.
+	resumeOrdinal int
 }
 
 // SetBuildWall walls every Ralphex run of this runner (Repo C design note BUILD_ISOLATION.md, phase 1). abcp run sets
@@ -191,6 +195,9 @@ func (r *Runner) prepareWalledRun(ctx context.Context) (*walledRun, error) {
 		home: filepath.Join(folder, "home"), tmp: filepath.Join(folder, "tmp"), engineHome: filepath.Join(folder, "engine-home"),
 		product: r.governed.Repository().Path, branch: r.governed.Worktree().Branch, startSHA: r.governed.Repository().StartSHA,
 		readPaths: isolation.ReadPaths, env: map[string]string{},
+	}
+	if r.resume {
+		w.resumeOrdinal = r.resumeOrdinal
 	}
 	if template, ok := r.governed.TemplateCopy(); ok && r.governed.Ralphex().Mode != ralphex.ModeReview {
 		w.reviewBase, w.template = reviewBaseBranch, &template
@@ -320,6 +327,11 @@ func (w *walledRun) executionPlanFor(ctx context.Context, plan authority.PlanMan
 	}
 	runSum := sha256.Sum256([]byte(w.runID))
 	name := ralphex.ExecutionPlanHandoffPrefixV1 + hex.EncodeToString(runSum[:])
+	if w.resumeOrdinal > 1 {
+		// A run resumed after a human decision (builder pool PR 4): the attempt before it committed its own copy on the
+		// branch, so this copy, like a fresh attempt's, has a folder of its own for Ralphex to commit.
+		name = fmt.Sprintf("%s-resume-%d", name, w.resumeOrdinal)
+	}
 	if attempt > 1 {
 		name = fmt.Sprintf("%s-fresh-%d", name, attempt)
 	}
