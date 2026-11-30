@@ -94,6 +94,7 @@ func builderCommand(args []string, stderr io.Writer) int {
 	flags.Var(&pins, "server-key-sha256", "the SHA-256 of serve's key's SubjectPublicKeyInfo (repeatable: two during a rotation)")
 	credentialFile := flags.String("credential-file", builder.DefaultRuntimeDir+"/pool.credential", "the pool credential, a 0400 file root wrote at boot")
 	instanceFile := flags.String("instance-file", builder.DefaultRuntimeDir+"/instance.json", "root's file of the instance's ID, private address and market")
+	identityFile := flags.String("identity-file", "", "optional: the instance's signed identity document root fetched at boot (AWS's rsa2048 PKCS#7, PEM), sent in hello; one that does not read exits 3")
 	wallFile := flags.String("wall-file", builder.DefaultStateDir+"/build-wall.json", "the builder's wall file, with the same bytes as df-live-1's (the boot sync's copy)")
 	syncManifestFile := flags.String("sync-manifest-file", "", "the packer's manifest the boot sync extracted the synced folders and files by (default <state-dir>/manifest.json)")
 	slots := flags.Int("slots", 2, "how many builds run here at once (1 to 8)")
@@ -106,14 +107,14 @@ func builderCommand(args []string, stderr io.Writer) int {
 		return builder.ExitUsage
 	}
 	if flags.NArg() != 0 || *controller == "" || len(pins) == 0 || len(ralphex) == 0 {
-		fmt.Fprintln(stderr, "usage: abcp builder --controller <ip:port> --server-key-sha256 <hex> [--server-key-sha256 <hex>] --ralphex <path>... [--slots <n>] [--credential-file <file>] [--instance-file <file>] [--wall-file <file>] [--sync-manifest-file <file>] [--runtime-dir <folder>] [--state-dir <folder>] [--state-file <file>] [--notice-file <file>]")
-		fmt.Fprintln(stderr, "exit codes: 0 stopped by a signal, 1 refused at start, 2 usage, 3 refused by serve for what a re-sync from df-live-1 fixes (abcp_mismatch, wall_mismatch, ralphex_mismatch, tools_mismatch, sync_mismatch), 4 refused for what only a new image fixes (bwrap_mismatch, canaries_present)")
+		fmt.Fprintln(stderr, "usage: abcp builder --controller <ip:port> --server-key-sha256 <hex> [--server-key-sha256 <hex>] --ralphex <path>... [--slots <n>] [--credential-file <file>] [--instance-file <file>] [--identity-file <file>] [--wall-file <file>] [--sync-manifest-file <file>] [--runtime-dir <folder>] [--state-dir <folder>] [--state-file <file>] [--notice-file <file>]")
+		fmt.Fprintln(stderr, "exit codes: 0 stopped by a signal, 1 refused at start, 2 usage, 3 refused by serve for what a re-sync from df-live-1 fixes (abcp_mismatch, wall_mismatch, ralphex_mismatch, tools_mismatch, sync_mismatch, identity_missing, identity) or an --identity-file that does not read, 4 refused for what only a new image fixes (bwrap_mismatch, canaries_present)")
 		return builder.ExitUsage
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return builder.Run(ctx, builder.Config{
-		Controller: *controller, Pins: pins, CredentialFile: *credentialFile, InstanceFile: *instanceFile, WallFile: *wallFile,
+		Controller: *controller, Pins: pins, CredentialFile: *credentialFile, InstanceFile: *instanceFile, IdentityFile: *identityFile, WallFile: *wallFile,
 		SyncManifestFile: *syncManifestFile, Slots: *slots, Ralphex: ralphex, RuntimeDir: *runtimeDir, StateDir: *stateDir,
 		StateFile: *stateFile, NoticeFile: *noticeFile, Log: stderr,
 	})

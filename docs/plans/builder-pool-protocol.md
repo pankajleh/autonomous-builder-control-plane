@@ -6,7 +6,8 @@ Exact base: `e18f30d` (PR #215), with `main` at `1059ae3` (#216, `GET /v1/capaci
 
 Status: **agreed by Stream B (2026-11-29); PR 2 is live since 17:47Z with `"dispatch": false` (§11); PR 3 (the
 fetch-back, the mirror, dispatch and the capacity numbers, §12) is merged as #219 (`3c07d7a`) and live; PR 4's code (a
-lost builder, Spot's notice, a restart and a paused run recover, §13) is in its draft PR, not live.** Merging and any
+lost builder, Spot's notice, a restart and a paused run recover, §13) is merged as #220 (`4df366e`) and live; the signed
+identity document check (§14) is on its branch, not live.** Merging and any
 restart need the owner's word. Repo C design note `BUILDER_POOL.md`: §4 is ABCP's side, §5 is AWS's. PR 1 of the five is
 `GET /v1/capacity` (#216, live). Stream B's review and the facts measured on `df-live-1` are folded in below; §10's
 questions are settled.
@@ -165,7 +166,7 @@ Why this, from what the codebase uses:
   canary to builds.
 - **Not in PR 2: the signed instance identity document.** Checking AWS's signature would prove the instance ID, the
   account and the address. It was to come in PR 4 (§10, question 3); PR 4 leaves it out until Stream B agrees its exact
-  form (§13.11).
+  form (§13.11). Built since, in the form Stream B agreed: §14 (`identity_missing`, `identity`).
 
 What is refused, with the code the builder is told (`refused`, then the connection closes):
 
@@ -177,6 +178,8 @@ What is refused, with the code the builder is told (`refused`, then the connecti
 | a credential that is not the pool's (the log says `reason=credential`, never the value) | `credential` |
 | an instance ID that is not `i-` and 8 or 17 hex digits | `instance_id` |
 | a `private_ip` other than the TCP peer's address | `address` |
+| with the pool file's `identity` block, a hello without `identity_document` (§14) | `identity_missing` |
+| with it, a document that does not check: PEM, PKCS#7, signature, messageDigest, account, region or instance (§14) | `identity` |
 | an instance already connected, until that session is lost (30 s) | `duplicate` |
 | more than `max_builders` connected | `pool_full` |
 | `slots` outside 1 to 8 | `slots` |
@@ -193,7 +196,8 @@ What is refused, with the code the builder is told (`refused`, then the connecti
 `detail` names what differed (a digest, a tool, a path), never a credential. **Exit codes of `abcp builder`:**
 - **3: refused for what a re-sync from `df-live-1` fixes:** `abcp_mismatch` above all (every ABCP deploy changes
   `abcp`'s SHA-256, and the packer packs serve's running binary), and `wall_mismatch`, `ralphex_mismatch`,
-  `tools_mismatch`, `sync_mismatch`. Stream B's unit re-syncs and restarts it on exactly this code.
+  `tools_mismatch`, `sync_mismatch`; `identity_missing`, `identity`, and an `--identity-file` that does not read at start
+  (§14). Stream B's unit re-syncs and restarts it on exactly this code.
 - **4: refused for what only a new image fixes:** `bwrap_mismatch` (bubblewrap is held at `0.9.0-1ubuntu0.3` on both
   sides), `canaries_present`.
 - 0 stopped by a signal, 1 refused at start (§3.4), 2 usage.
@@ -1443,7 +1447,8 @@ uid, the run's owner) and answers nothing. Both ends are the same binary.
 ### 13.11 Left for review, and for later
 
 - **The signed instance identity document** in `hello` (§3.3, §10 question 3): left out until Stream B agrees its exact
-  form (the fields serve checks, and where root puts the document and its signature for `abcp builder`).
+  form (the fields serve checks, and where root puts the document and its signature for `abcp builder`). Built since:
+  §14.
 - **Acceptance on builders** (PR 5): acceptance still runs on df-live-1.
 - A run that stops between the two fetches of one bundle leaves its local repository a step behind the product
   repository; the next attempt brings it up first (`syncMirror`), so nothing builds on the old head.
@@ -1451,3 +1456,139 @@ uid, the run's owner) and answers nothing. Both ends are the same binary.
   600 s more so.
 - A builder's `busy` refusal is still taken from any builder, as in PR 3 (serve leases only slots it holds free).
 - A resumed run whose earlier attempt ran on df-live-1 stays on df-live-1 for good (§13.3).
+
+## 14. The identity check, as built
+
+What this change does, in the form agreed with Stream B (2026-11-30), and what it decided where the plan was silent. It
+closes §3.3's and §10's question 3, left open in §13.11. Everything stays behind the pool file's new `identity` block:
+without it, nothing changes.
+
+### 14.1 What the builder sends
+
+- **`abcp builder --identity-file <file>`**, optional. Stream B's launcher passes `--identity-file
+  /run/abcp-builder/identity.p7` only when that file is not empty and `abcp builder -h` lists `-identity-file`.
+- The file is root's, written at boot from IMDS `dynamic/instance-identity/rsa2048` between `-----BEGIN PKCS7-----` and
+  `-----END PKCS7-----`: a PKCS#7 SignedData with the JSON identity document as its content. `abcp builder` still never
+  reads IMDS itself (§3.3).
+- It reads the file as it reads the instance file (root's or its own user's, a regular file with no link in its path,
+  written by its owner alone), at most 8 KiB (`MaxIdentityDocumentBytes`, so hello stays within its 16 KiB first
+  frame), holding one PEM `PKCS7` block and nothing else. It sends that block again in PEM (64-character lines, no
+  headers) in hello's new field **`identity_document`**. It checks nothing more: serve does.
+- **A file that is missing, unreadable, empty, too large or not one PEM `PKCS7` block stops it at start with exit 3**,
+  the exit of a refusal a re-sync fixes (`ExitResync`): Stream B's unit re-syncs, and its sync fetches the document
+  again. Every other start refusal is still exit 1. The log says `abcp builder refused at start: identity file: …`.
+- **Without the flag**, hello carries no `identity_document` (the field is left out), as before.
+
+### 14.2 The pool file's block
+
+```json
+"identity": {"certificate_file": "$R/abcp-config/builder-pool/aws-identity-rsa2048.pem",
+             "account_id": "<12 digits>",
+             "region": "ap-south-1"}
+```
+
+- `certificate_file` is AWS's public certificate for the region's rsa2048 documents: PEM X.509 holding an RSA key. It
+  is read like `tls_key_file` (an absolute clean path, 0600, devagent's, no link), since it is the only key serve
+  trusts. The file name above is an example.
+- `account_id` is 12 digits; `region` matches `^[a-z]{2}(-[a-z]+)+-[0-9]$`.
+- A bad block (a certificate that does not read, does not parse or holds no RSA key; an account or a region of another
+  form; a field missing or unknown) fails the pool file as any other bad field does: `ready=false`, and serve runs as
+  without the pool (§8).
+- With the block, the ready line ends `identity=<region>`. The account number is never logged and is not in this
+  repository: the tests use made-up ones.
+
+### 14.3 What serve checks
+
+With the block, serve checks the document right after the credential, the instance ID's form and the address (§3.3),
+before it compares any of its own facts, so a hello refused here learns none of serve's digests:
+
+1. hello carries `identity_document`; otherwise **`identity_missing`**.
+2. **PEM:** one block of type `PKCS7`, the document at most 8 KiB.
+3. **PKCS#7**, parsed with `encoding/asn1` and `crypto/x509`, no new module. AWS writes its documents in BER (indefinite
+   lengths, the content as a constructed OCTET STRING in pieces), which `encoding/asn1` does not read, so serve first
+   writes the element again in DER: definite lengths, the content one OCTET STRING. An element already in DER comes out
+   byte for byte, so the signed attributes keep the bytes they were signed as. Then: a ContentInfo of type SignedData
+   (1.2.840.113549.1.7.2); its content of type id-data, an OCTET STRING, which is the JSON; exactly one SignerInfo; its
+   digest SHA-256, SHA-1 or SHA-512, by OID; its signature algorithm `rsaEncryption` or that digest's "with RSA" OID.
+4. **Signed attributes**, when there are any: `messageDigest` equals the content's digest and `contentType` is id-data,
+   each named once with one value; the signature is over the attributes' DER as a SET (tag 0x31, not their `[0]
+   IMPLICIT` tag). Without signed attributes, the signature is over the content.
+5. **The signature, RSA PKCS#1 v1.5, is verified with the pinned certificate's key and nothing else.** The certificates
+   the PKCS#7 carries, and its signer's issuer and serial, are never read. A document signed by any other key is
+   refused, whether it carries its own certificate (Stream B found that `openssl smime -verify -noverify` accepts one),
+   the pinned one, or none.
+6. **The JSON:** `accountId`, `region` and `instanceId` equal the pool file's `account_id` and `region` and hello's
+   `instance_id`. Its other fields are AWS's, and accepted.
+
+Any failure of 2 to 6 is **`identity`**, and the refusal's `detail` says which step failed (in serve's `abcp builder
+refused … reason=identity detail="…"` line and to the builder): the PEM, the PKCS#7's parse, the signature, the
+`messageDigest`, the `contentType`, the account, the region or the instance. Neither the document nor the account number
+is ever in a log line or a detail: an account that differs is named by its last four digits only.
+
+A builder that registers logs the instance's own facts from its checked document, quoted:
+`abcp builder registered instance=i-… slots=2 session=<8 hex> pending_time="2026-11-30T08:00:00Z"
+instance_type="m7i.xlarge" availability_zone="ap-south-1a"`. Without the block the line is as before.
+
+### 14.4 The codes, and why exit 3 (Stream B's decision)
+
+| Refused | Code | `abcp builder` exits |
+|---|---|---|
+| a pool file with an `identity` block, a hello without a document | `identity_missing` | 3 |
+| a document that does not check (§14.3, 2 to 6) | `identity` | 3 |
+| `--identity-file` given, and the file does not read (at start, §14.1) | none | 3 |
+
+Both codes are in `ResyncFixes`, not `ImageFixes`. A missing document is a boot whose IMDS fetch failed, or a binary run
+without the flag: Stream B's exit-3 path runs its sync again, which fetches the document again. A genuine builder whose
+document does not check means serve's pool file or certificate is wrong, and exit 4 would have the Auto Scaling group
+replace builders in a paid loop.
+
+### 14.5 What it proves, and what it does not
+
+- It proves that the instance hello names is an instance of the pool file's account, in its region, by AWS's signature.
+  With the credential, the address check and `allowed_peers` (§3.3), a builder is proven by two locks, not one.
+- It does not prove freshness: an instance's document is the same for its whole life (`pendingTime` is its launch). A
+  copied document still names only its own instance, and hello's `private_ip` must be the connection's address.
+- `privateIp` and `imageId` (§10, question 3) are not compared: the agreed check is the account, the region and the
+  instance ID.
+
+### 14.6 Rollout
+
+1. **An ABCP deploy of this code, with no pool file change:** nothing changes. A document, if sent, is not read.
+2. **Stream B's image 6:** its launcher passes `--identity-file` only when the binary lists the flag (above). The
+   builder's `abcp` is serve's, packed by the packer, so a builder sends the field only to a serve that knows it. One
+   caution: hello is decoded strictly, so a serve rolled back to a binary without the field refuses such a hello as
+   `protocol` (retried with backoff, never exit 3) until the builders are synced to it again.
+3. **The pool file gains the `identity` block,** its certificate file beside `server.key`.
+4. **An ABCP restart** (a pool file change takes one, §8). The ready line ends `identity=ap-south-1`. From then on every
+   hello must carry a document that checks: a builder of an older image is refused `identity_missing` and exits 3.
+
+**Without the block, nothing changes:** serve reads no document, refuses nothing new, and logs the lines it logged before.
+
+### 14.7 Code and tests
+
+- `internal/builderproto/messages.go`: hello's `identity_document`, `MaxIdentityDocumentBytes`, the two codes in
+  `ResyncFixes`.
+- `internal/builder/builder.go` and `cmd/abcp/builderpool.go`: `--identity-file`, its read, and exit 3 when it does not
+  read.
+- `internal/builderpool/identity.go`: the block's load, BER to DER, the PKCS#7 parse and the check;
+  `poolfile.go` and `server.go` load the block, call the check after the address, and write the log lines.
+- Unit tests (each document made in the test: an RSA key, a self-signed certificate, a SignedData built with
+  `encoding/asn1`, in DER and in AWS's BER form): a document of the pinned key checks, with and without signed
+  attributes, with SHA-256, SHA-1 and SHA-512, carrying a certificate or not; refused as `identity`, saying why: another
+  key carrying its own certificate (in DER and BER), another key carrying the pinned certificate, another key without
+  signed attributes, tampered content (`messageDigest`, and the signature without attributes), a signed contentType
+  other than id-data, two signers, another account (its last four digits only), another region, another instance, a
+  content that is not JSON, another PEM type, no PEM, two blocks, a block that is not a SignedData, a block cut short,
+  a document past 8 KiB; refused as `identity_missing` without a document. BER to DER: DER kept byte for byte, AWS's
+  form made DER, and cut, unended, too deep or misshapen input refused. Serve: with the block, the refusals and their
+  log lines, no document or account in the log, serve's facts not compared before the identity, the registration line's
+  facts and the ready line; without the block, a document that is not one ignored and the lines as before. The pool
+  file: the block loads; a bad account or region, a missing, open (0644), non-PEM, non-certificate or Ed25519
+  certificate, a relative path, an unknown field and a block that is not an object refused. The builder: the file's
+  block sent in PEM (from IMDS's 76-character lines), no field without the flag, a file empty, blank, too large, of
+  another PEM type, not PEM, with words before it, of two blocks, an empty block, writable by others or missing exits 3,
+  and another start refusal still 1; `identity_missing` and `identity` exit 3. `abcp builder -h` lists `-identity-file`.
+  The hello round trip carries the field, and a hello with the largest document fits its frame.
+- Checked once by hand, not in the tests: documents signed by OpenSSL 3.0 (`smime -sign`, DER; `cms -sign -stream`, BER
+  with indefinite lengths, which begins as AWS's documents do; `-noattr` with SHA-1) check, and its forged one, which
+  `openssl smime -verify -noverify` accepts, is refused.

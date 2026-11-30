@@ -71,6 +71,9 @@ type PoolFileV1 struct {
 	// BringBackBudgetBytes bounds what one dispatch may bring back to df-live-1, bundles and mirrored files together
 	// (builderproto.DefaultBringBackBudgetBytes, 8 GiB, when not given; 64 MiB to 64 GiB).
 	BringBackBudgetBytes int64 `json:"bring_back_budget_bytes,omitempty"`
+	// Identity, when given, makes every hello carry its instance's signed identity document, checked with the
+	// certificate it pins and its account and region (§14). Without it a document, if sent, is not read.
+	Identity *IdentityV1 `json:"identity,omitempty"`
 }
 
 // MaxDispatchAccounts bounds dispatch_accounts, MaxDispatchTasks dispatch_tasks.
@@ -109,6 +112,8 @@ type Pool struct {
 	KeySHA256   string
 	Credentials [][]byte
 	Peers       builderproto.PeerCheck
+	// Identity is the pool file's identity block, loaded; nil without one.
+	Identity *IdentityCheck
 }
 
 // Load reads and checks the pool file, its key and its credentials. accountLanes are refused in lanes.
@@ -211,6 +216,11 @@ func Load(path string, accountLanes []string) (Pool, error) {
 		return Pool{}, errors.New("credential_files must name one or two files")
 	}
 	pool := Pool{File: file, Key: key, KeySHA256: pin, Peers: peers}
+	if file.Identity != nil {
+		if pool.Identity, err = loadIdentity(*file.Identity); err != nil {
+			return Pool{}, err
+		}
+	}
 	for _, credentialFile := range file.CredentialFiles {
 		credential, err := serviceapi.ReadProtectedToken(credentialFile)
 		if err != nil {

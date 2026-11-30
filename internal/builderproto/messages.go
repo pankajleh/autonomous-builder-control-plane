@@ -88,7 +88,15 @@ type Hello struct {
 	// Draining says the builder takes no new dispatch (its notice file said terminating or spot_interruption before it
 	// connected, after a restart among others): serve leases it nothing from its registration on.
 	Draining bool `json:"draining,omitempty"`
+	// IdentityDocument is the instance's signed identity document (§14), AWS's rsa2048 PKCS#7 in PEM, as root fetched it
+	// at boot (abcp builder --identity-file); none without the flag. serve checks it only when its pool file has an
+	// identity block.
+	IdentityDocument string `json:"identity_document,omitempty"`
 }
+
+// MaxIdentityDocumentBytes bounds hello's identity_document, so a hello stays within MaxHelloBytes: AWS's rsa2048
+// document is about 1.5 KiB in PEM.
+const MaxIdentityDocumentBytes = 8 << 10
 
 type Welcome struct {
 	Base
@@ -177,13 +185,19 @@ const (
 	CodeSyncUnavailable = "sync_manifest_unavailable"
 	CodeCanaries        = "canaries_present"
 	CodeProbe           = "probe"
+	// CodeIdentityMissing: the pool file has an identity block and hello carries no document; CodeIdentity: its
+	// document does not check (§14).
+	CodeIdentityMissing = "identity_missing"
+	CodeIdentity        = "identity"
 )
 
 // ResyncFixes are the refusals a re-sync from df-live-1 fixes (the packer packs serve's running abcp, the tools, the
 // libraries, Ralphex and the wall file); ImageFixes those only a new image fixes (bubblewrap is held in the image, and a
-// canary existing is the image's).
+// canary existing is the image's). The identity refusals are a re-sync's too (§14, Stream B): its sync fetches the
+// document again, and a genuine builder's document that does not check means serve's pool file or certificate is
+// wrong, which replacing machines never fixes.
 var (
-	ResyncFixes = map[string]bool{CodeAbcpMismatch: true, CodeWallMismatch: true, CodeRalphexMismatch: true, CodeToolsMismatch: true, CodeSyncMismatch: true}
+	ResyncFixes = map[string]bool{CodeAbcpMismatch: true, CodeWallMismatch: true, CodeRalphexMismatch: true, CodeToolsMismatch: true, CodeSyncMismatch: true, CodeIdentityMissing: true, CodeIdentity: true}
 	ImageFixes  = map[string]bool{CodeBwrapMismatch: true, CodeCanaries: true}
 )
 

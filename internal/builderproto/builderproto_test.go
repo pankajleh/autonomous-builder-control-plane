@@ -30,7 +30,8 @@ func everyMessage() []Message {
 	return []Message{
 		&Hello{Protocol: Protocol, InstanceID: "i-0123456789abcdef0", PrivateIP: "10.0.3.7", Market: "spot", Credential: "c", BootID: "b",
 			AbcpSHA256: strings.Repeat("3", 64), Slots: 2, Wall: wall, Ralphex: []Binary{{Path: "/r", SHA256: strings.Repeat("4", 64)}},
-			Tools: []Tool{{Name: "git", Version: "git version 2.43.0"}}, Sync: SyncFacts{WallFileSHA256: strings.Repeat("1", 64), Folders: []SyncFolder{{Path: "/l", Role: "library", Fingerprint: "f1"}}, Files: []SyncFile{{Path: "/r", Role: "ralphex", SHA256: strings.Repeat("4", 64)}}}},
+			Tools: []Tool{{Name: "git", Version: "git version 2.43.0"}}, Sync: SyncFacts{WallFileSHA256: strings.Repeat("1", 64), Folders: []SyncFolder{{Path: "/l", Role: "library", Fingerprint: "f1"}}, Files: []SyncFile{{Path: "/r", Role: "ralphex", SHA256: strings.Repeat("4", 64)}}},
+			IdentityDocument: "-----BEGIN PKCS7-----\nMIAGCSqGSIb3DQEHAqCAMIACAQEx\n-----END PKCS7-----\n"},
 		&Welcome{SessionID: strings.Repeat("5", 32), Generation: 3, HeartbeatSeconds: 10, LostAfterSeconds: 30, MaxHeaderBytes: MaxHeaderBytes, MaxBodyBytes: MaxBodyBytes, WindowBytes: WindowBytes},
 		&Refused{Code: "wall_mismatch", Detail: "wall file sha256"},
 		&Heartbeat{Seq: 9, FreeSlots: 1, Dispatches: []DispatchState{{DispatchID: ref.DispatchID, Epoch: ref.Epoch, State: "running"}}, Load1: 0.5, MemAvailableBytes: 1, BuildsFreeBytes: 2},
@@ -103,6 +104,29 @@ func TestEveryMessageGoesThroughAFrameAndBack(t *testing.T) {
 		if !reflect.DeepEqual(frame.Message, message) || !bytes.Equal(frame.Body, body) || !bytes.Equal(frame.Header, header) {
 			t.Fatalf("%s came back as %#v", TypeOf(message), frame.Message)
 		}
+	}
+}
+
+// A hello with the largest identity document serve takes (§14) still leaves a live hello's 5 KiB within MaxHelloBytes;
+// without the document, hello names no identity_document at all.
+func TestAHelloWithTheLargestIdentityDocumentFitsItsFrame(t *testing.T) {
+	hello := everyMessage()[0].(*Hello)
+	header, err := Encode(hello)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := strings.Repeat("A", 63) + "\n"
+	hello.IdentityDocument = strings.Repeat(line, MaxIdentityDocumentBytes/len(line))
+	withDocument, err := Encode(hello)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if grown := len(withDocument) - len(header); grown+5<<10 > MaxHelloBytes {
+		t.Fatalf("the document adds %d bytes to hello", grown)
+	}
+	hello.IdentityDocument = ""
+	if without, _ := Encode(hello); strings.Contains(string(without), "identity_document") {
+		t.Fatalf("a hello without a document: %s", without)
 	}
 }
 

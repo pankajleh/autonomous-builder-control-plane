@@ -1,10 +1,12 @@
 package builder
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -33,7 +35,8 @@ const (
 	// ExitUsage: a flag is missing or wrong.
 	ExitUsage = 2
 	// ExitResync: serve refused it for what a re-sync from df-live-1 fixes (abcp_mismatch above all: every ABCP deploy
-	// changes abcp's SHA-256). Stream B's unit re-syncs and restarts it.
+	// changes abcp's SHA-256), or its --identity-file does not read (the sync fetches the document again, §14). Stream
+	// B's unit re-syncs and restarts it.
 	ExitResync = 3
 	// ExitImage: serve refused it for what only a new image fixes (bubblewrap, a canary on the machine).
 	ExitImage = 4
@@ -55,6 +58,9 @@ type Config struct {
 	// CredentialFile is the pool credential (0400, this user's, written by root at boot); InstanceFile root's facts of
 	// the instance (instance_id, private_ip, market).
 	CredentialFile, InstanceFile string
+	// IdentityFile, when given, is the instance's signed identity document root fetched at boot (AWS's rsa2048 PKCS#7, in
+	// PEM), sent in hello (§14); without it hello carries none.
+	IdentityFile string
 	// WallFile is the builder's wall file, with the same bytes as df-live-1's; SyncManifestFile the packer's manifest
 	// the boot sync extracted the synced folders by.
 	WallFile, SyncManifestFile string
@@ -212,9 +218,14 @@ func Run(ctx context.Context, cfg Config) int {
 	cfg.defaults()
 	b, err := Start(ctx, cfg)
 	if err != nil {
+		code, reason := ExitRefusedAtStart, "refused at start"
+		if errors.Is(err, errIdentityFile) {
+			// The exit of a refusal a re-sync fixes: Stream B's sync fetches the document again (§14).
+			code, reason = ExitResync, "refused at start for its identity file, which a re-sync fixes"
+		}
 		fmt.Fprintf(cfg.Log, "abcp builder refused at start: %v\n", err)
-		fmt.Fprintf(cfg.Log, "abcp builder exit code=%d reason=%q\n", ExitRefusedAtStart, "refused at start")
-		return ExitRefusedAtStart
+		fmt.Fprintf(cfg.Log, "abcp builder exit code=%d reason=%q\n", code, reason)
+		return code
 	}
 	code := b.Serve(ctx)
 	fmt.Fprintf(cfg.Log, "abcp builder exit code=%d reason=%q\n", code, b.exitReason)
@@ -268,6 +279,12 @@ func Start(ctx context.Context, cfg Config) (*Builder, error) {
 	if err != nil {
 		return nil, err
 	}
+	identity := ""
+	if cfg.IdentityFile != "" {
+		if identity, err = readIdentity(cfg.IdentityFile); err != nil {
+			return nil, err
+		}
+	}
 	bootID, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
 	if err != nil {
 		return nil, errors.New("read the boot ID")
@@ -299,7 +316,7 @@ func Start(ctx context.Context, cfg Config) (*Builder, error) {
 	}
 	b.hello = builderproto.Hello{Protocol: builderproto.Protocol, InstanceID: instance.InstanceID, PrivateIP: instance.PrivateIP, Market: instance.Market,
 		Credential: credential, BootID: strings.TrimSpace(string(bootID)), AbcpSHA256: facts.AbcpSHA256, Slots: cfg.Slots, Wall: facts.Wall,
-		Ralphex: facts.Ralphex, Tools: facts.Tools, Sync: sync}
+		Ralphex: facts.Ralphex, Tools: facts.Tools, Sync: sync, IdentityDocument: identity}
 	if b.workspace = cfg.Workspace; b.workspace == nil {
 		b.workspace = WallWorkspace{Wall: wall}
 	}
@@ -413,7 +430,11 @@ func readSmall(path string, target any) error {
 // errNoFile says a small file is not there (a notice file before any notice).
 var errNoFile = errors.New("not there")
 
-func readSmallBytes(path string) ([]byte, error) {
+func readSmallBytes(path string) ([]byte, error) { return readOwnBytes(path, maxSmallFileBytes) }
+
+// readOwnBytes reads a regular file of root's or this user's of at most maxBytes, with no link in its path, written by
+// its owner alone.
+func readOwnBytes(path string, maxBytes int64) ([]byte, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return nil, fmt.Errorf("%s is not an absolute clean path", path)
 	}
@@ -428,10 +449,14 @@ func readSmallBytes(path string) ([]byte, error) {
 		return nil, err
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !info.Mode().IsRegular() || !ok || (stat.Uid != 0 && int(stat.Uid) != os.Getuid()) || info.Mode().Perm()&0o022 != 0 || info.Size() > maxSmallFileBytes {
+	if !info.Mode().IsRegular() || !ok || (stat.Uid != 0 && int(stat.Uid) != os.Getuid()) || info.Mode().Perm()&0o022 != 0 || info.Size() > maxBytes {
 		return nil, fmt.Errorf("%s is not a small regular file of root's or this user's, written by its owner alone", path)
 	}
-	return os.ReadFile(path)
+	data, err := os.ReadFile(path)
+	if err == nil && int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%s is larger than %d bytes", path, maxBytes)
+	}
+	return data, err
 }
 
 // readNotice reads root's helper's notice file. Unknown fields are accepted (decision, Stream B's review of PR 3): a
@@ -464,6 +489,31 @@ func readInstance(path string) (InstanceV1, error) {
 		return instance, errors.New("instance file: instance_id, private_ip and market (spot or on-demand) are required")
 	}
 	return instance, nil
+}
+
+// errIdentityFile says the identity file does not read: abcp builder exits ExitResync, not ExitRefusedAtStart.
+var errIdentityFile = errors.New("identity file")
+
+// readIdentity reads the instance's signed identity document (§14): a file as the instance file is (root's or this
+// user's, written by its owner alone), of at most builderproto.MaxIdentityDocumentBytes, holding one PEM "PKCS7"
+// block and nothing else. It answers the block in PEM again (64-character lines, no headers): serve checks the rest.
+func readIdentity(path string) (string, error) {
+	data, err := readOwnBytes(path, builderproto.MaxIdentityDocumentBytes)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", errIdentityFile, err)
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return "", fmt.Errorf("%w: %s is empty", errIdentityFile, path)
+	}
+	block, rest := pem.Decode(data)
+	if block == nil || block.Type != "PKCS7" || len(block.Bytes) == 0 || len(bytes.TrimSpace(rest)) != 0 || !bytes.HasPrefix(bytes.TrimSpace(data), []byte("-----BEGIN PKCS7-----")) {
+		return "", fmt.Errorf("%w: %s is not one PEM \"PKCS7\" block", errIdentityFile, path)
+	}
+	document := pem.EncodeToMemory(&pem.Block{Type: "PKCS7", Bytes: block.Bytes})
+	if len(document) > builderproto.MaxIdentityDocumentBytes {
+		return "", fmt.Errorf("%w: %s is larger than %d bytes", errIdentityFile, path, builderproto.MaxIdentityDocumentBytes)
+	}
+	return string(document), nil
 }
 
 // readCredential reads the pool credential: a 0400 or 0600 file of this user's, 32 to 512 bytes of printable ASCII
