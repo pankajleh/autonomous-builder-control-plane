@@ -19,6 +19,7 @@ import (
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/enginelane"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/recovery"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/runtimecatalog"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/serviceapi"
 )
@@ -41,6 +42,15 @@ const (
 	ReasonAccount = "account"
 	ReasonTask    = "task"
 )
+
+// OwnerCheckEvery is how long an owner check that passed holds for the same run, lease and caller process, whose
+// identity (PID, start, boot) is read again at each ask instead (§3.7).
+const OwnerCheckEvery = 30 * time.Second
+
+type ownerProof struct {
+	process recovery.ProcessIdentity
+	at      time.Time
+}
 
 // ErrOwnerUnread wraps an owner check's error when what it reads (the runtime catalog, the caller's process) could not be
 // read this time: reserve answers owner_unread, which the run asks again after, rather than not_owner.
@@ -97,6 +107,12 @@ type Server struct {
 	asked     map[string]time.Time
 	// recoveries are the runs' recoveries logged (run/attempt), so each is logged once (PR 4).
 	recoveries map[string]bool
+	// owners are the owner checks that passed, by run, lease and caller PID, with the caller's process identity: a waiting
+	// run asks every 250 ms, and each full check reads the whole runtime catalog under its lock, which five runs starting
+	// at once contended for (2026-11-30). Within OwnerCheckEvery only the process's identity is read again (/proc, no
+	// lock). unreadLogged is when each run's owner_unread was last logged, once a minute at most.
+	owners       map[string]ownerProof
+	unreadLogged map[string]time.Time
 }
 
 // AskedWithin is how recent a run's ask, answered no builder free, must be to count as waiting for a builder: a waiting
@@ -249,7 +265,8 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("serve's own facts: %w", err)
 	}
 	s := &Server{cfg: cfg, generation: generation, facts: facts, builders: map[string]*session{}, leases: map[string]*lease{}, byRun: map[string]*lease{}, runs: map[*builderproto.Conn]bool{},
-		preferred: map[string]bool{}, asked: map[string]time.Time{}, recoveries: map[string]bool{}}
+		preferred: map[string]bool{}, asked: map[string]time.Time{}, recoveries: map[string]bool{},
+		owners: map[string]ownerProof{}, unreadLogged: map[string]time.Time{}}
 	s.ctx, s.cancel = context.WithCancel(ctx)
 	if cfg.Dispatch {
 		if s.socket, err = listenSocket(cfg.Root); err != nil {
@@ -961,7 +978,11 @@ func (s *Server) serveRun(raw net.Conn) {
 		conn.Close()
 	}()
 	reason, l := s.reserve(reserve, pid, conn)
-	s.noteAsked(reserve.RunID, l == nil && (reason == ReasonAllBusy || reason == ReasonNoneRegistered || reason == ReasonOwnerUnread))
+	// Only an answered "this run may have one, and none is free" counts as waiting: an owner_unread that lasted (a
+	// damaged record) would otherwise hold the scaling signal up while no builder could take the run (Stream B).
+	if reason != ReasonOwnerUnread {
+		s.noteAsked(reserve.RunID, l == nil && (reason == ReasonAllBusy || reason == ReasonNoneRegistered))
+	}
 	if l == nil {
 		free := s.freeSlots()
 		// A run waiting for a slot asks every 250 ms while every builder is busy or none is registered: those answers are
@@ -1020,6 +1041,56 @@ func (s *Server) noteRecovery(recovery *builderproto.Recovery, pid int) {
 
 // noteAsked records that a run asked now and was told no builder slot is free, or forgets it (it was reserved one, or
 // refused for good: its lane, its task or actor, not its owner, a lease held).
+// checkOwner is the owner check, held for OwnerCheckEvery once it passed for this run, lease and caller process.
+func (s *Server) checkOwner(runID, ownerLeaseID string, pid int) error {
+	key := fmt.Sprintf("%s/%s/%d", runID, ownerLeaseID, pid)
+	s.mu.Lock()
+	proof, seen := s.owners[key]
+	s.mu.Unlock()
+	if seen && time.Since(proof.at) < OwnerCheckEvery {
+		if identity, err := recovery.CaptureProcessIdentity(pid); err == nil && identity == proof.process {
+			return nil
+		}
+	}
+	if err := s.cfg.OwnerCheck(runID, ownerLeaseID, pid); err != nil {
+		s.mu.Lock()
+		delete(s.owners, key)
+		s.mu.Unlock()
+		return err
+	}
+	identity, err := recovery.CaptureProcessIdentity(pid)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.owners) >= maxPreferences {
+		for k, p := range s.owners {
+			if time.Since(p.at) >= OwnerCheckEvery {
+				delete(s.owners, k)
+			}
+		}
+	}
+	if err == nil && len(s.owners) < maxPreferences {
+		s.owners[key] = ownerProof{process: identity, at: time.Now()}
+	}
+	return nil
+}
+
+// noteUnread logs a run's owner_unread with its error, once a minute at most while it lasts (a waiting run asks four
+// times a second).
+func (s *Server) noteUnread(runID string, err error) {
+	s.mu.Lock()
+	last, logged := s.unreadLogged[runID]
+	if logged && time.Since(last) < time.Minute {
+		s.mu.Unlock()
+		return
+	}
+	if len(s.unreadLogged) >= maxPreferences {
+		s.unreadLogged = map[string]time.Time{}
+	}
+	s.unreadLogged[runID] = time.Now()
+	s.mu.Unlock()
+	s.logf("abcp builder pool owner unread run=%s: %v", runID, err)
+}
+
 func (s *Server) noteAsked(runID string, waiting bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1084,9 +1155,9 @@ func (s *Server) reserve(request *builderproto.Reserve, pid int, conn *builderpr
 	if reason := s.cfg.Pool.File.dispatchRefused(request.Account, request.ProductTaskID); reason != "" {
 		return reason, nil
 	}
-	if err := s.cfg.OwnerCheck(request.RunID, request.OwnerLeaseID, pid); err != nil {
+	if err := s.checkOwner(request.RunID, request.OwnerLeaseID, pid); err != nil {
 		if errors.Is(err, ErrOwnerUnread) {
-			s.logf("abcp builder pool owner unread run=%s: %v", request.RunID, err)
+			s.noteUnread(request.RunID, err)
 			return ReasonOwnerUnread, nil
 		}
 		return ReasonNotOwner, nil

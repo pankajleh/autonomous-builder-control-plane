@@ -1008,8 +1008,19 @@ file: without it, nothing changes; with `"dispatch": false`, nothing is dispatch
 - **`not_owner` only from a catalog that read** (2026-11-30, the pool's first scaling test): serve's owner check reads
   the runtime catalog under its lock (2 s timeout) at each ask, and five runs starting at once made one read fail; that
   error was answered `not_owner`, so a run waiting for a builder went local for good and the builder that scaled out for
-  it sat idle. A catalog or a caller's process that does not read is now `owner_unread`: logged once each ask with its
-  error (`abcp builder pool owner unread run=… : …`), counted as waiting like `all_busy`, and asked again.
+  it sat idle. A catalog or a caller's process that does not read is now `owner_unread`, asked again:
+  - logged with its error once a minute at most while it lasts (`abcp builder pool owner unread run=…: …`);
+  - **never counted as waiting for a builder.** One that lasted (a damaged record, a permission changed) would otherwise
+    hold `BuildsWaitingForBuilder` up, so the groups would grow to their maximums with builders no run could take, and
+    scale-in would never fire. A transient one costs at most one poll: the next ask answers `all_busy` or
+    `none_registered`, which counts (Stream B's review);
+  - **checked against the catalog at most every 30 s** (`OwnerCheckEvery`): a check that passed holds for the same run,
+    lease and caller PID while that process's identity (PID, start, boot, read from `/proc` with no lock) is unchanged,
+    so a waiting run no longer takes the catalog's lock four times a second.
+- **The owner lease is always active before a run's first ask:** `abcp run` registers its owner in the runtime catalog
+  before it makes its builder client (`cmd/abcp/main.go`, `registerRuntimeOwner`, then `builderpool.NewClient` with the
+  lease's ID), and the runner asks only once it runs. A catalog that reads and holds no matching active lease is a real
+  `not_owner`.
 - **`"prefer_builder": true`** (only with dispatch; default false; for the go-live, since df-live-1's local slots are
   mostly free and §6.1's local-first would keep a listed proof build local): serve gives `--builder-prefer` at launch
   only to a new run its pool takes (`BuilderCandidateOf` and the lists), which then asks for a builder slot before a
@@ -1176,7 +1187,7 @@ Only with the pool, so the answer without it is #216's:
   and whose task or actor a list names, or neither list naming anything; read once per run from its admission and kept
   (not after a read that failed: a lane file or an `auth.json` that did not read is asked again). Only a run that asked
   serve in the last 5 s (`AskedWithin`) and was told no builder slot is free counts, so one that took a slot or was
-  refused for good (`not_owner`, `held`, its task or actor) never does; `owner_unread` does, as a wait. Stream B's scaling signal.
+  refused for good (`not_owner`, `held`, its task or actor) never does, nor does `owner_unread`. Stream B's scaling signal.
 - A run holding a builder slot is never `waiting_for_slot`. **Decision: `running` stays this host's slots** (§6.3 had it
   add the leases): its repositories still add up to it, and `builders.running` is apart. `running_on_builders` per
   repository is not built.
