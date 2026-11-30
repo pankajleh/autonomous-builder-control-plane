@@ -160,13 +160,14 @@ type Builder struct {
 }
 
 // startDraining makes the builder take no new dispatch until it exits, says so in the state file and in every
-// heartbeat, and logs it once.
+// heartbeat, and logs it once. The state file is written first: whoever reads the draining line (a person, Stream B's
+// watch) finds the state file saying so too.
 func (b *Builder) startDraining(why string) {
 	if !b.draining.CompareAndSwap(false, true) {
 		return
 	}
-	fmt.Fprintf(b.cfg.Log, "abcp builder draining reason=%s\n", why)
 	b.writeState(func(state *StateV1) { state.Draining = true })
+	fmt.Fprintf(b.cfg.Log, "abcp builder draining reason=%s\n", why)
 }
 
 func (c *Config) defaults() {
@@ -550,14 +551,20 @@ func (b *Builder) writeState(change func(*StateV1)) {
 	b.stateMu.Lock()
 	defer b.stateMu.Unlock()
 	change(&b.state)
+	drainedNow := false
 	if b.draining.Load() {
 		// A draining builder stays draining in the state file until it exits.
 		b.state.Draining = true
 		if b.state.Dispatches == 0 && !b.drained {
-			b.drained = true
-			fmt.Fprintf(b.cfg.Log, "abcp builder drained\n")
+			b.drained, drainedNow = true, true
 		}
 	}
+	// The drained line comes after the state file says so (as the draining line does, startDraining).
+	defer func() {
+		if drainedNow {
+			fmt.Fprintf(b.cfg.Log, "abcp builder drained\n")
+		}
+	}()
 	b.state.UpdatedAt = builderproto.FormatTime(time.Now())
 	data, _ := json.Marshal(b.state)
 	dir := filepath.Dir(b.cfg.StateFile)
