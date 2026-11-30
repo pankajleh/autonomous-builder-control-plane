@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -23,8 +24,10 @@ import (
 	"time"
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/authority"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderpool"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
 	runctl "github.com/pankajleh/autonomous-builder-control-plane/internal/run"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/runtimecatalog"
 )
 
 // TestBuilderSubprocess runs abcp builder (the CLI's own code) as a test's second process.
@@ -389,5 +392,28 @@ func TestAReadThatFailedIsNotKeptAsARunsEligibility(t *testing.T) {
 	}, func(string, string, string) bool { return true })
 	if final("run-2") || final("run-2") || finals != 1 {
 		t.Fatalf("a final answer read %d times", finals)
+	}
+}
+
+// Serve's owner check answers "not the owner" only from a catalog it read; a catalog it could not read (here closed,
+// in life its lock busy past its timeout) is ErrOwnerUnread, which reserve answers as owner_unread, asked again, never as
+// not_owner, which keeps a run local for its whole life (2026-11-30).
+func TestTheOwnerCheckTellsAnUnreadCatalogFromAnotherOwner(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "service")
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := runtimecatalog.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := ownerCheck(catalog)
+	err = check("run-1", strings.Repeat("1", 64), os.Getpid())
+	if err == nil || errors.Is(err, builderpool.ErrOwnerUnread) {
+		t.Fatalf("a run with no active owner lease in a catalog that reads: %v", err)
+	}
+	catalog.Close()
+	if err := check("run-1", strings.Repeat("1", 64), os.Getpid()); !errors.Is(err, builderpool.ErrOwnerUnread) {
+		t.Fatalf("a catalog that does not read: %v", err)
 	}
 }

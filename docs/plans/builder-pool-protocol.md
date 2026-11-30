@@ -323,7 +323,7 @@ elsewhere can change nothing.
 |---|---|---|
 | `reserve` | run | `run_id`, `owner_lease_id`, `lane`, `repository_identity_digest` |
 | `reserved` | serve | `dispatch_id`, `epoch`, `instance_id`, `slot`, `abcp_sha256`, `wall` (the builder's registered wall facts) |
-| `no_builder` | serve | `reason` (`off`, `lane`, `none_registered`, `all_busy`, `not_owner`, `held`: the run holds a lease already), `free` |
+| `no_builder` | serve | `reason` (`off`, `lane`, `none_registered`, `all_busy`, `not_owner`, `held`: the run holds a lease already, `owner_unread`: the owner check could not read the runtime catalog or the caller's process this time), `free` |
 
 **Dispatch** (relayed; every frame also has `dispatch_id` and `epoch`):
 
@@ -1005,6 +1005,11 @@ file: without it, nothing changes; with `"dispatch": false`, nothing is dispatch
 - **A refusal for the run's whole life** (`off`, `lane`, `account`, `task`, `not_owner`, `held`:
   `builderproto.PermanentNoBuilder`) makes abcp run wait for a local slot only and ask serve no more. `all_busy` and
   `none_registered` keep the 250 ms poll and are no longer logged at every ask (four lines a second per waiting run).
+- **`not_owner` only from a catalog that read** (2026-11-30, the pool's first scaling test): serve's owner check reads
+  the runtime catalog under its lock (2 s timeout) at each ask, and five runs starting at once made one read fail; that
+  error was answered `not_owner`, so a run waiting for a builder went local for good and the builder that scaled out for
+  it sat idle. A catalog or a caller's process that does not read is now `owner_unread`: logged once each ask with its
+  error (`abcp builder pool owner unread run=… : …`), counted as waiting like `all_busy`, and asked again.
 - **`"prefer_builder": true`** (only with dispatch; default false; for the go-live, since df-live-1's local slots are
   mostly free and §6.1's local-first would keep a listed proof build local): serve gives `--builder-prefer` at launch
   only to a new run its pool takes (`BuilderCandidateOf` and the lists), which then asks for a builder slot before a
@@ -1171,7 +1176,7 @@ Only with the pool, so the answer without it is #216's:
   and whose task or actor a list names, or neither list naming anything; read once per run from its admission and kept
   (not after a read that failed: a lane file or an `auth.json` that did not read is asked again). Only a run that asked
   serve in the last 5 s (`AskedWithin`) and was told no builder slot is free counts, so one that took a slot or was
-  refused for good (`not_owner`, `held`, its task or actor) never does. Stream B's scaling signal.
+  refused for good (`not_owner`, `held`, its task or actor) never does; `owner_unread` does, as a wait. Stream B's scaling signal.
 - A run holding a builder slot is never `waiting_for_slot`. **Decision: `running` stays this host's slots** (§6.3 had it
   add the leases): its repositories still add up to it, and `builders.running` is apart. `running_on_builders` per
   repository is not built.

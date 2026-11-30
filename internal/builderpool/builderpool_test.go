@@ -500,6 +500,44 @@ func TestReservationsPackTheBusiestBuilderAndAnswerNoBuilderWhenAllAreBusy(t *te
 	}
 }
 
+// An owner check that could not read the runtime catalog this time (its lock busy past its timeout, as five runs
+// starting at once did on 2026-11-30) answers owner_unread, which the run asks again after, never not_owner, which
+// would keep it local for its whole life; the error is logged, and the same run is served once the read works.
+func TestAnOwnerCheckThatCannotReadIsAskedAgainNotRefusedForGood(t *testing.T) {
+	var unread atomic.Bool
+	unread.Store(true)
+	h := start(t, func(c *Config) {
+		c.OwnerCheck = func(runID, _ string, pid int) error {
+			if unread.Load() {
+				return fmt.Errorf("%w: runtime catalog: %v", ErrOwnerUnread, errors.New("the catalog's lock is busy"))
+			}
+			if pid != os.Getpid() {
+				return errors.New("not the owner")
+			}
+			return nil
+		}
+	})
+	if b, _ := h.connect(goodHello("i-0123456789abcdef0")); b == nil {
+		t.Fatal("refused")
+	}
+	if _, err := h.reserve("run-1"); noBuilderReason(err) != ReasonOwnerUnread {
+		t.Fatalf("an unread owner: %v", err)
+	}
+	if builderproto.PermanentNoBuilder[ReasonOwnerUnread] {
+		t.Fatal("owner_unread must not hold for the run's whole life")
+	}
+	if !strings.Contains(h.log.String(), "abcp builder pool owner unread run=run-1: the run's owner could not be read: runtime catalog: the catalog's lock is busy") {
+		t.Fatalf("the error is not logged:\n%s", h.log)
+	}
+	if strings.Contains(h.log.String(), "no_builder run=run-1") {
+		t.Fatalf("owner_unread is logged as a refusal:\n%s", h.log)
+	}
+	unread.Store(false)
+	if _, err := h.reserve("run-1"); err != nil {
+		t.Fatalf("asked again once the catalog reads: %v", err)
+	}
+}
+
 func TestReservationsTheRunMayNotHaveAreRefused(t *testing.T) {
 	h := start(t, func(c *Config) { c.Pool.File.MaxBuilders = 3 })
 	if b, _ := h.connect(goodHello("i-0123456789abcdef0")); b == nil {

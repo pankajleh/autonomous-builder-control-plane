@@ -31,12 +31,20 @@ const (
 	ReasonAllBusy        = "all_busy"
 	ReasonNotOwner       = "not_owner"
 	ReasonHeld           = "held"
+	// ReasonOwnerUnread: the owner check could not read the runtime catalog this time (its lock busy past its timeout, a
+	// record mid-write) or the caller's process: no answer about the run, so the run asks again, as for all_busy. Never
+	// not_owner, which holds for the run's whole life: one busy read sent a waiting run local for good (2026-11-30).
+	ReasonOwnerUnread = "owner_unread"
 	// ReasonAccount and ReasonTask: the pool file limits dispatch to dispatch_accounts and dispatch_tasks, and names
 	// neither the run's delegated actor nor its product task (ReasonTask when it limits by tasks and the run has one,
 	// or limits by tasks only).
 	ReasonAccount = "account"
 	ReasonTask    = "task"
 )
+
+// ErrOwnerUnread wraps an owner check's error when what it reads (the runtime catalog, the caller's process) could not be
+// read this time: reserve answers owner_unread, which the run asks again after, rather than not_owner.
+var ErrOwnerUnread = errors.New("the run's owner could not be read")
 
 var instancePattern = regexp.MustCompile(`^i-([0-9a-f]{8}|[0-9a-f]{17})$`)
 
@@ -953,13 +961,13 @@ func (s *Server) serveRun(raw net.Conn) {
 		conn.Close()
 	}()
 	reason, l := s.reserve(reserve, pid, conn)
-	s.noteAsked(reserve.RunID, l == nil && (reason == ReasonAllBusy || reason == ReasonNoneRegistered))
+	s.noteAsked(reserve.RunID, l == nil && (reason == ReasonAllBusy || reason == ReasonNoneRegistered || reason == ReasonOwnerUnread))
 	if l == nil {
 		free := s.freeSlots()
 		// A run waiting for a slot asks every 250 ms while every builder is busy or none is registered: those answers are
 		// not logged, or the log would hold four lines a second for each waiting run; a run preferring a builder is told
 		// so once.
-		if reason != ReasonAllBusy && reason != ReasonNoneRegistered {
+		if reason != ReasonAllBusy && reason != ReasonNoneRegistered && reason != ReasonOwnerUnread {
 			s.logf("abcp builder pool no_builder run=%s reason=%s free=%d", reserve.RunID, reason, free)
 		} else if reserve.Prefer && s.firstPreference(reserve.RunID) {
 			s.logf("abcp builder pool builder preferred: none free, local run=%s reason=%s", reserve.RunID, reason)
@@ -1077,6 +1085,10 @@ func (s *Server) reserve(request *builderproto.Reserve, pid int, conn *builderpr
 		return reason, nil
 	}
 	if err := s.cfg.OwnerCheck(request.RunID, request.OwnerLeaseID, pid); err != nil {
+		if errors.Is(err, ErrOwnerUnread) {
+			s.logf("abcp builder pool owner unread run=%s: %v", request.RunID, err)
+			return ReasonOwnerUnread, nil
+		}
 		return ReasonNotOwner, nil
 	}
 	s.mu.Lock()

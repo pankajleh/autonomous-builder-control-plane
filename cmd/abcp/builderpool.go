@@ -71,14 +71,19 @@ func ownerCheck(catalog *runtimecatalog.Catalog) func(string, string, int) error
 	return func(runID, ownerLeaseID string, pid int) error {
 		records, err := catalog.OwnerLeases()
 		if err != nil {
-			return err
+			// Not an answer: the catalog's lock was busy past its timeout, or a record was mid-write (§3.7, owner_unread).
+			return fmt.Errorf("%w: runtime catalog: %v", builderpool.ErrOwnerUnread, err)
 		}
 		for _, record := range records {
 			if record.RunID != runID || record.LeaseID != ownerLeaseID || record.State != runtimecatalog.OwnerLeaseActive || record.Process.PID != pid {
 				continue
 			}
 			identity, err := recovery.CaptureProcessIdentity(pid)
-			if err == nil && identity == record.Process {
+			if err != nil {
+				// The caller is connected, so its process is live: its /proc entry not read this time is no answer either.
+				return fmt.Errorf("%w: the caller's process: %v", builderpool.ErrOwnerUnread, err)
+			}
+			if identity == record.Process {
 				return nil
 			}
 		}
