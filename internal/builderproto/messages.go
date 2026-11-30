@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/openmodel"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/strictjson"
 )
 
@@ -92,6 +93,10 @@ type Hello struct {
 	// at boot (abcp builder --identity-file); none without the flag. serve checks it only when its pool file has an
 	// identity block.
 	IdentityDocument string `json:"identity_document,omitempty"`
+	// OpenModels says the builder takes an open-model dispatch (PR 6): it decodes a dispatch's open_model, serves the
+	// build's relay and writes its Codex home. serve reserves an open-model run only on a builder that says so, so a
+	// builder still on an older abcp (one that would refuse the field) is never given one (Stream B's review).
+	OpenModels bool `json:"open_models,omitempty"`
 }
 
 // MaxIdentityDocumentBytes bounds hello's identity_document, so a hello stays within MaxHelloBytes: AWS's rsa2048
@@ -218,6 +223,10 @@ type Reserve struct {
 	ProductTaskID string `json:"product_task_id,omitempty"`
 	// Prefer says the run asks before taking a local slot (prefer_builder): serve logs its choice once.
 	Prefer bool `json:"prefer,omitempty"`
+	// Provider and Model name an open-model run's engine (PR 6), its lane then empty: serve dispatches it only for a
+	// pair the pool file's open_models names, and only to a builder that takes open models.
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model,omitempty"`
 }
 
 type Reserved struct {
@@ -346,6 +355,45 @@ type SignInSpec struct {
 	AuthMode string `json:"auth_mode,omitempty"`
 }
 
+// OpenModelProvider is what a builder is given of an open-model provider (PR 6): its public settings, everything
+// config.toml, the model's catalog and the relay are made of. Never its key, its key file's path, its Codex home or its
+// start policy: those stay on df-live-1, which reads the key, holds the model's slot and decides the fallback.
+type OpenModelProvider struct {
+	ID                string            `json:"id"`
+	BaseURL           string            `json:"base_url"`
+	WireAPI           string            `json:"wire_api"`
+	Models            []openmodel.Model `json:"models"`
+	RequestMaxRetries int               `json:"request_max_retries,omitempty"`
+	StreamMaxRetries  int               `json:"stream_max_retries,omitempty"`
+	Relay             bool              `json:"relay,omitempty"`
+}
+
+// Provider answers the provider these settings describe, with no key file and no Codex home.
+func (o OpenModelProvider) Provider() openmodel.Provider {
+	provider := openmodel.Provider{ID: o.ID, BaseURL: o.BaseURL, WireAPI: o.WireAPI, Models: o.Models,
+		RequestMaxRetries: o.RequestMaxRetries, StreamMaxRetries: o.StreamMaxRetries, Relay: o.Relay}
+	return *provider.Clone()
+}
+
+// OpenModelSpec is an open-model dispatch's engine (PR 6): the provider's public settings and the model the build runs
+// on. ConfigSHA256 is the SHA-256 of the config.toml df-live-1 wrote in the run's engine home with the provider's own
+// base_url (its relay deferred), CatalogSHA256 the model's catalog file's (empty without one): the builder writes the
+// same bytes but for its own relay's address, and refuses a dispatch whose bytes it would not make.
+type OpenModelSpec struct {
+	Provider      OpenModelProvider `json:"provider"`
+	Model         string            `json:"model"`
+	ConfigSHA256  string            `json:"config_sha256"`
+	CatalogSHA256 string            `json:"catalog_sha256,omitempty"`
+}
+
+// OpenModelOf answers the dispatch's open model for a provider and model df-live-1 readied.
+func OpenModelOf(p openmodel.Provider, model, configSHA256, catalogSHA256 string) *OpenModelSpec {
+	clone := p.Clone()
+	return &OpenModelSpec{Provider: OpenModelProvider{ID: clone.ID, BaseURL: clone.BaseURL, WireAPI: clone.WireAPI, Models: clone.Models,
+		RequestMaxRetries: clone.RequestMaxRetries, StreamMaxRetries: clone.StreamMaxRetries, Relay: clone.Relay},
+		Model: model, ConfigSHA256: configSHA256, CatalogSHA256: catalogSHA256}
+}
+
 type Dispatch struct {
 	Base
 	Ref
@@ -360,6 +408,10 @@ type Dispatch struct {
 	SignIn         *SignInSpec     `json:"sign_in,omitempty"`
 	Ralphex        Binary          `json:"ralphex"`
 	WallFileSHA256 string          `json:"wall_file_sha256"`
+	// OpenModel (PR 6) is an open-model run's engine: the builder serves the build's relay on its own 127.0.0.1 and
+	// writes the engine home's config.toml and the model's catalog itself, so the dispatch carries no engine settings
+	// file and no sign-in. The key comes only in the start frame's environment, as the provider's <ID>_API_KEY.
+	OpenModel *OpenModelSpec `json:"open_model,omitempty"`
 }
 
 type Data struct {
@@ -389,6 +441,17 @@ type Prepared struct {
 	Ref
 	ArgvPrefix []string       `json:"argv_prefix"`
 	Isolation  map[string]any `json:"isolation"`
+	// OpenModel answers an open-model dispatch (PR 6): what the builder wrote and serves for it.
+	OpenModel *PreparedOpenModel `json:"open_model,omitempty"`
+}
+
+// PreparedOpenModel is what a builder made for an open-model dispatch: its relay's 127.0.0.1:<port> (empty for a
+// provider without the relay; never the relay's path token) and the SHA-256 of the config.toml and the model's catalog
+// it wrote in the run's engine home, which the run's evidence keeps.
+type PreparedOpenModel struct {
+	RelayAddress  string `json:"relay_address,omitempty"`
+	ConfigSHA256  string `json:"config_sha256"`
+	CatalogSHA256 string `json:"catalog_sha256,omitempty"`
 }
 
 // Start carries the engine's exact environment, the lane's key with it: kept in memory, never logged or written. Phase
@@ -608,11 +671,20 @@ type MoveRef struct {
 	SHA    string `json:"sha"`
 }
 
-// Append kinds: a progress file of <run folder>/repo/.ralphex/progress, a session log of the engine's session folder.
+// Append kinds: a progress file of <run folder>/repo/.ralphex/progress, a session log of the engine's session folder,
+// and (PR 6) an open-model build's relay log, RelayLogName, which df-live-1 keeps as <codex_home>/relay-logs/<run>.log.
 const (
 	AppendProgress = "progress"
 	AppendSessions = "sessions"
+	AppendRelay    = "relay"
 )
+
+// RelayLogName is the one name an append of the relay's log has.
+const RelayLogName = "relay.log"
+
+// MaxRelayLogBytes caps a builder's relay log (PR 6): past it, its lines are dropped and counted, and nothing is moved
+// aside, so it comes back as one growing file.
+const MaxRelayLogBytes = 4 << 20
 
 // Mirror limits: the progress files and session logs one dispatch mirrors, and their sizes. A progress file is at most
 // what the activity collector reads (64 MiB).
@@ -634,6 +706,8 @@ var appendPart = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9._-]{0,254}$`)
 func ValidAppendName(kind, name string) bool {
 	parts := strings.Split(name, "/")
 	switch kind {
+	case AppendRelay:
+		return name == RelayLogName
 	case AppendProgress:
 		return len(parts) == 1 && appendPart.MatchString(name)
 	case AppendSessions:

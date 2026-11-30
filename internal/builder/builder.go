@@ -317,7 +317,7 @@ func Start(ctx context.Context, cfg Config) (*Builder, error) {
 	}
 	b.hello = builderproto.Hello{Protocol: builderproto.Protocol, InstanceID: instance.InstanceID, PrivateIP: instance.PrivateIP, Market: instance.Market,
 		Credential: credential, BootID: strings.TrimSpace(string(bootID)), AbcpSHA256: facts.AbcpSHA256, Slots: cfg.Slots, Wall: facts.Wall,
-		Ralphex: facts.Ralphex, Tools: facts.Tools, Sync: sync, IdentityDocument: identity}
+		Ralphex: facts.Ralphex, Tools: facts.Tools, Sync: sync, IdentityDocument: identity, OpenModels: true}
 	if b.workspace = cfg.Workspace; b.workspace == nil {
 		b.workspace = WallWorkspace{Wall: wall}
 	}

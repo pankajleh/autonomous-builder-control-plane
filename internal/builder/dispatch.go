@@ -77,6 +77,8 @@ type dispatch struct {
 	moveBy     time.Time
 	removeOnce sync.Once
 	removed    chan struct{}
+	// openModel is an open-model dispatch's relay and Codex home (PR 6, openmodel.go), nil for any other.
+	openModel *openModelHome
 }
 
 // anyCommand is a cancel that names no command (serve's, when the run's socket closed): whatever runs or starts next.
@@ -164,6 +166,9 @@ func (d *dispatch) move(kind string, by time.Time) {
 	d.s.logf("abcp builder dispatch %s moving run=%s reason=%s within=%s", shortID(d.ref.DispatchID), d.spec.RunID, kind, time.Until(by).Round(time.Second))
 	if cancel != nil {
 		cancel()
+	} else {
+		// No command runs, and none starts once the machine is going: an open-model dispatch's relay goes now (PR 6).
+		d.closeRelay()
 	}
 }
 
@@ -182,10 +187,11 @@ func (d *dispatch) prepared(prefix []string, isolation map[string]any, next *bui
 	}
 	d.mu.Unlock()
 	if moving != "" {
+		d.closeRelay()
 		_ = d.s.conn.Send(&builderproto.Failed{Ref: d.ref, Stage: "prepare", Code: "draining", Words: "the builder's machine is going"}, nil)
 		return
 	}
-	_ = d.s.conn.Send(&builderproto.Prepared{Ref: d.ref, ArgvPrefix: prefix, Isolation: isolation}, nil)
+	_ = d.s.conn.Send(&builderproto.Prepared{Ref: d.ref, ArgvPrefix: prefix, Isolation: isolation, OpenModel: d.preparedOpenModel()}, nil)
 }
 
 // makeStaging makes the dispatch's staging outside its run folder (never bound into a wall), marked with the run, and
@@ -382,13 +388,30 @@ func (d *dispatch) prepare() {
 	for _, read := range d.spec.ReadPaths {
 		staged.Reads[read.ID] = d.streams[builderproto.ReadStream(read.ID)].path
 	}
-	prefix, isolation, err := d.s.b.workspace.Prepare(d.ctx, staged)
+	var err error
+	if d.spec.OpenModel != nil {
+		// An open-model dispatch (PR 6): its relay starts here, beside the wall, and its engine home's files name it.
+		var files []builderproto.FileSpec
+		var paths map[string]string
+		if files, paths, err = d.startOpenModel(); err == nil {
+			staged.Spec.Files = append(append([]builderproto.FileSpec{}, d.spec.Files...), files...)
+			for id, path := range paths {
+				staged.Files[id] = path
+			}
+		}
+	}
+	var prefix []string
+	var isolation map[string]any
+	if err == nil {
+		prefix, isolation, err = d.s.b.workspace.Prepare(d.ctx, staged)
+	}
 	if err == nil {
 		// The shadow repository the fetch-back bundles are made from, outside the run folder.
 		d.mirror, err = newMirror(d.ctx, d)
 	}
 	if err != nil {
 		d.s.logf("abcp builder dispatch %s did not prepare: %v", shortID(d.ref.DispatchID), err)
+		d.closeRelay()
 		d.mu.Lock()
 		d.state = "failed"
 		d.mu.Unlock()
@@ -399,8 +422,12 @@ func (d *dispatch) prepare() {
 }
 
 // checkStart refuses anything but the engine's command: argv[0] is the dispatch's Ralphex, the working folder the run's
-// repository, and every PATH folder under a tool root is here.
+// repository, and every PATH folder under a tool root is here; an open-model command carries its provider's key once
+// and no OpenAI key (PR 6).
 func (d *dispatch) checkStart(start *builderproto.Start) error {
+	if err := d.checkOpenModelStart(start.Env); err != nil {
+		return err
+	}
 	if len(start.Argv) == 0 || start.Argv[0] != d.spec.Ralphex.Path {
 		return errors.New("the command is not the dispatch's Ralphex")
 	}
@@ -516,6 +543,8 @@ func (d *dispatch) run(start *builderproto.Start) {
 	passCtx, stopPass := d.ctx, context.CancelFunc(func() {})
 	if moving != "" {
 		passCtx, stopPass = context.WithDeadline(d.ctx, by)
+		// The engine never runs here again: its relay goes (PR 6); its log comes back in the last pass.
+		d.closeRelay()
 	}
 	if d.ctx.Err() == nil {
 		d.mirror.pass(passCtx, true)
@@ -583,6 +612,8 @@ func (d *dispatch) remove(answer bool) {
 		if done != nil {
 			<-done
 		}
+		// An open-model dispatch's relay goes with it (PR 6).
+		d.closeRelay()
 		for _, stream := range d.streams {
 			if stream.file != nil {
 				stream.file.Close()

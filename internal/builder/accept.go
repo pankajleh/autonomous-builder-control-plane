@@ -87,6 +87,8 @@ func (d *dispatch) takeAccept(accept *builderproto.Accept) error {
 		_ = d.s.conn.Send(&builderproto.Failed{Ref: d.ref, Stage: "accept", Code: "draining", Words: "the builder's machine is going"}, nil)
 		return nil
 	}
+	// The acceptance takes the lease: the engine never runs here again, so an open-model dispatch's relay goes (PR 6).
+	d.closeRelay()
 	d.s.wg.Add(1)
 	go func() {
 		defer d.s.wg.Done()
