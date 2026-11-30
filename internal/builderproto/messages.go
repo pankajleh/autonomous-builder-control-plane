@@ -195,10 +195,12 @@ const (
 // libraries, Ralphex and the wall file); ImageFixes those only a new image fixes (bubblewrap is held in the image, and a
 // canary existing is the image's). The identity refusals are a re-sync's too (§14, Stream B): its sync fetches the
 // document again, and a genuine builder's document that does not check means serve's pool file or certificate is
-// wrong, which replacing machines never fixes.
+// wrong, which replacing machines never fixes. So are protocol and version (§14.6): a serve that cannot read the
+// builder's hello (one rolled back below a field the builder sends) is answered by a re-sync to the abcp it runs.
 var (
-	ResyncFixes = map[string]bool{CodeAbcpMismatch: true, CodeWallMismatch: true, CodeRalphexMismatch: true, CodeToolsMismatch: true, CodeSyncMismatch: true, CodeIdentityMissing: true, CodeIdentity: true}
-	ImageFixes  = map[string]bool{CodeBwrapMismatch: true, CodeCanaries: true}
+	ResyncFixes = map[string]bool{CodeAbcpMismatch: true, CodeWallMismatch: true, CodeRalphexMismatch: true, CodeToolsMismatch: true, CodeSyncMismatch: true, CodeIdentityMissing: true, CodeIdentity: true,
+		CodeProtocol: true, CodeVersion: true}
+	ImageFixes = map[string]bool{CodeBwrapMismatch: true, CodeCanaries: true}
 )
 
 // Reservation messages, between abcp run and serve on the local socket.

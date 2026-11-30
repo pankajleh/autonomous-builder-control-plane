@@ -6,6 +6,8 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
+	_ "crypto/sha1"
+	_ "crypto/sha512"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
@@ -79,14 +81,26 @@ func identityContent(account, region, instance string) []byte {
 }`)
 }
 
+// withPrivateIP answers content with its privateIp line made line ("" leaves the line out).
+func withPrivateIP(content []byte, line string) []byte {
+	return []byte(strings.Replace(string(content), `  "privateIp" : "127.0.0.1",`+"\n", line, 1))
+}
+
+func testDigest(hash crypto.Hash, data []byte) []byte {
+	h := hash.New()
+	h.Write(data)
+	return h.Sum(nil)
+}
+
 type documentOptions struct {
-	hash         crypto.Hash // SHA-256 when zero
-	noAttributes bool
-	contentType  asn1.ObjectIdentifier // the contentType attribute; id-data when nil
-	sent         []byte                // the content the document carries, when not the one signed
-	certificates [][]byte              // certificates the document carries
-	signers      int                   // signer infos (1 when zero)
-	ber          bool                  // AWS's form: indefinite lengths, the content as a constructed OCTET STRING
+	hash          crypto.Hash // SHA-256 when zero
+	rsaEncryption bool        // the signature algorithm named rsaEncryption, as OpenSSL does, not sha256WithRSAEncryption
+	noAttributes  bool
+	contentType   asn1.ObjectIdentifier // the contentType attribute; id-data when nil
+	sent          []byte                // the content the document carries, when not the one signed
+	certificates  [][]byte              // certificates the document carries
+	signers       int                   // signer infos (1 when zero)
+	ber           bool                  // AWS's form: indefinite lengths, the content as a constructed OCTET STRING
 }
 
 func mustMarshal(t *testing.T, value any, params string) []byte {
@@ -106,15 +120,22 @@ func indefinite(tag byte, parts ...[]byte) []byte {
 	return append(out, 0, 0)
 }
 
-// signDocument makes a PKCS#7 SignedData of content signed by signer, in PEM, as AWS's rsa2048 document is.
+// signDocument makes a PKCS#7 SignedData of content signed by signer, in PEM, as AWS's rsa2048 document is (Stream B's
+// asn1parse of ap-south-1's): SHA-256, sha256WithRSAEncryption, the signed attributes contentType, signingTime,
+// CMSAlgorithmProtection and messageDigest, and no certificate.
 func signDocument(t *testing.T, signer identitySigner, content []byte, o documentOptions) string {
 	t.Helper()
 	hash := o.hash
 	if hash == 0 {
 		hash = crypto.SHA256
 	}
-	digests := map[crypto.Hash]asn1.ObjectIdentifier{crypto.SHA1: {1, 3, 14, 3, 2, 26}, crypto.SHA256: {2, 16, 840, 1, 101, 3, 4, 2, 1}, crypto.SHA512: {2, 16, 840, 1, 101, 3, 4, 2, 3}}
+	digests := map[crypto.Hash]asn1.ObjectIdentifier{crypto.SHA1: {1, 3, 14, 3, 2, 26}, crypto.SHA256: oidSHA256, crypto.SHA512: {2, 16, 840, 1, 101, 3, 4, 2, 3}}
+	withRSA := map[crypto.Hash]asn1.ObjectIdentifier{crypto.SHA1: {1, 2, 840, 113549, 1, 1, 5}, crypto.SHA256: oidSHA256WithRSA, crypto.SHA512: {1, 2, 840, 113549, 1, 1, 13}}
 	algorithm := pkix.AlgorithmIdentifier{Algorithm: digests[hash], Parameters: asn1.NullRawValue}
+	signatureAlgorithm := pkix.AlgorithmIdentifier{Algorithm: withRSA[hash], Parameters: asn1.NullRawValue}
+	if o.rsaEncryption {
+		signatureAlgorithm.Algorithm = oidRSA
+	}
 	signedBytes := content
 	var attributes asn1.RawValue
 	if !o.noAttributes {
@@ -122,15 +143,20 @@ func signDocument(t *testing.T, signer identitySigner, content []byte, o documen
 		if contentType == nil {
 			contentType = oidData
 		}
+		protection := mustMarshal(t, struct {
+			Digest    pkix.AlgorithmIdentifier
+			Signature pkix.AlgorithmIdentifier `asn1:"tag:1"`
+		}{algorithm, signatureAlgorithm}, "")
 		set := mustMarshal(t, []pkcs7Attribute{
 			{Type: oidContentType, Values: []asn1.RawValue{{FullBytes: mustMarshal(t, contentType, "")}}},
 			{Type: asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 5}, Values: []asn1.RawValue{{FullBytes: mustMarshal(t, time.Now().UTC(), "")}}},
-			{Type: oidMessageDigest, Values: []asn1.RawValue{{FullBytes: mustMarshal(t, digestOf(hash, content), "")}}},
+			{Type: asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 52}, Values: []asn1.RawValue{{FullBytes: protection}}},
+			{Type: oidMessageDigest, Values: []asn1.RawValue{{FullBytes: mustMarshal(t, testDigest(hash, content), "")}}},
 		}, "set")
 		signedBytes = set
 		attributes = asn1.RawValue{FullBytes: append([]byte{0xa0}, set[1:]...)}
 	}
-	signature, err := rsa.SignPKCS1v15(rand.Reader, signer.key, hash, digestOf(hash, signedBytes))
+	signature, err := rsa.SignPKCS1v15(rand.Reader, signer.key, hash, testDigest(hash, signedBytes))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +166,7 @@ func signDocument(t *testing.T, signer identitySigner, content []byte, o documen
 		Serial *big.Int
 	}{asn1.RawValue{FullBytes: parsed.RawIssuer}, parsed.SerialNumber}, "")
 	info := pkcs7SignerInfo{Version: 1, SignerIdentifier: asn1.RawValue{FullBytes: issuer}, DigestAlgorithm: algorithm, AuthenticatedAttributes: attributes,
-		DigestEncryptionAlgorithm: pkix.AlgorithmIdentifier{Algorithm: oidRSA, Parameters: asn1.NullRawValue}, EncryptedDigest: signature}
+		DigestEncryptionAlgorithm: signatureAlgorithm, EncryptedDigest: signature}
 	infos := []pkcs7SignerInfo{info}
 	for len(infos) < o.signers {
 		infos = append(infos, info)
@@ -184,13 +210,10 @@ func TestAnIdentityDocumentSignedByThePinnedKeyChecks(t *testing.T) {
 	pinned, _ := testSigners()
 	content := identityContent(testAccount, testRegion, testInstance)
 	cases := map[string]documentOptions{
-		"DER, signed attributes, SHA-256": {},
-		"AWS's BER form":                  {ber: true},
-		"no signed attributes":            {noAttributes: true},
-		"no signed attributes, BER":       {noAttributes: true, ber: true},
-		"SHA-1":                           {hash: crypto.SHA1},
-		"SHA-512":                         {hash: crypto.SHA512, ber: true},
-		"carrying its own certificate":    {certificates: [][]byte{pinned.cert}},
+		"DER":                                   {},
+		"AWS's BER form":                        {ber: true},
+		"its signature named rsaEncryption":     {rsaEncryption: true},
+		"carrying the pinned certificate (BER)": {certificates: [][]byte{pinned.cert}, ber: true},
 	}
 	for name, options := range cases {
 		document, code, detail := pinnedCheck().Check(identityHello(testInstance, signDocument(t, pinned, content, options)))
@@ -198,7 +221,8 @@ func TestAnIdentityDocumentSignedByThePinnedKeyChecks(t *testing.T) {
 			t.Errorf("%s: refused %s: %s", name, code, detail)
 			continue
 		}
-		if document.InstanceID != testInstance || document.PendingTime != "2026-11-30T08:00:00Z" || document.InstanceType != "m7i.xlarge" || document.AvailabilityZone != "ap-south-1a" {
+		if document.InstanceID != testInstance || document.PrivateIP != "127.0.0.1" || document.PendingTime != "2026-11-30T08:00:00Z" || document.InstanceType != "m7i.xlarge" ||
+			document.AvailabilityZone != "ap-south-1a" || document.ImageID != "ami-0abcdef1234567890" {
 			t.Errorf("%s: read %+v", name, document)
 		}
 	}
@@ -217,15 +241,22 @@ func TestAnIdentityDocumentThatDoesNotCheckIsRefusedAndSaysWhy(t *testing.T) {
 		{"another key with its own certificate", signDocument(t, other, content, documentOptions{certificates: [][]byte{other.cert}}), builderproto.CodeIdentity, "signature"},
 		{"another key with its own certificate, BER", signDocument(t, other, content, documentOptions{certificates: [][]byte{other.cert}, ber: true}), builderproto.CodeIdentity, "signature"},
 		{"another key carrying the pinned certificate", signDocument(t, other, content, documentOptions{certificates: [][]byte{pinned.cert, other.cert}}), builderproto.CodeIdentity, "signature"},
-		{"another key, no signed attributes", signDocument(t, other, content, documentOptions{noAttributes: true, certificates: [][]byte{other.cert}}), builderproto.CodeIdentity, "signature"},
+		{"another key, no signed attributes", signDocument(t, other, content, documentOptions{noAttributes: true, certificates: [][]byte{other.cert}}), builderproto.CodeIdentity, "no signed attributes"},
 		{"tampered content", signDocument(t, pinned, content, documentOptions{sent: tampered}), builderproto.CodeIdentity, "messageDigest"},
 		{"tampered content, BER", signDocument(t, pinned, content, documentOptions{sent: tampered, ber: true}), builderproto.CodeIdentity, "messageDigest"},
-		{"tampered content, no signed attributes", signDocument(t, pinned, content, documentOptions{sent: tampered, noAttributes: true}), builderproto.CodeIdentity, "signature"},
+		// AWS signs with SHA-256 and signed attributes: anything else, even of the pinned key, is refused.
+		{"no signed attributes", signDocument(t, pinned, content, documentOptions{noAttributes: true}), builderproto.CodeIdentity, "no signed attributes"},
+		{"no signed attributes, BER", signDocument(t, pinned, content, documentOptions{noAttributes: true, ber: true}), builderproto.CodeIdentity, "no signed attributes"},
+		{"SHA-1", signDocument(t, pinned, content, documentOptions{hash: crypto.SHA1}), builderproto.CodeIdentity, "not SHA-256"},
+		{"SHA-512", signDocument(t, pinned, content, documentOptions{hash: crypto.SHA512, ber: true}), builderproto.CodeIdentity, "not SHA-256"},
 		{"a signed contentType other than id-data", signDocument(t, pinned, content, documentOptions{contentType: oidSignedData}), builderproto.CodeIdentity, "contentType"},
 		{"two signers", signDocument(t, pinned, content, documentOptions{signers: 2}), builderproto.CodeIdentity, "2 signers"},
 		{"another account", signDocument(t, pinned, identityContent("999988887777", testRegion, testInstance), documentOptions{}), builderproto.CodeIdentity, `account (ending "7777")`},
 		{"another region", signDocument(t, pinned, identityContent(testAccount, "eu-west-1", testInstance), documentOptions{}), builderproto.CodeIdentity, `region "eu-west-1"`},
 		{"another instance", signDocument(t, pinned, tampered, documentOptions{}), builderproto.CodeIdentity, `instance "i-0fedcba9876543210"`},
+		{"another address", signDocument(t, pinned, withPrivateIP(content, `  "privateIp" : "10.40.0.12",`+"\n"), documentOptions{}), builderproto.CodeIdentity, `another address's: "10.40.0.12"`},
+		{"no address", signDocument(t, pinned, withPrivateIP(content, ""), documentOptions{}), builderproto.CodeIdentity, `another address's: ""`},
+		{"an address that does not parse", signDocument(t, pinned, withPrivateIP(content, `  "privateIp" : "127.0.0.x",`+"\n"), documentOptions{}), builderproto.CodeIdentity, `another address's: "127.0.0.x"`},
 		{"content that is not JSON", signDocument(t, pinned, []byte("not json"), documentOptions{}), builderproto.CodeIdentity, "JSON"},
 		{"another PEM type", strings.Replace(signDocument(t, pinned, content, documentOptions{}), "PKCS7", "CERTIFICATE", 2), builderproto.CodeIdentity, "PEM PKCS7"},
 		{"not PEM", "MIAGCSqGSIb3DQEHAqCAMIACAQEx", builderproto.CodeIdentity, "PEM PKCS7"},
@@ -243,9 +274,10 @@ func TestAnIdentityDocumentThatDoesNotCheckIsRefusedAndSaysWhy(t *testing.T) {
 			t.Errorf("%s: the detail holds the account or the document: %q", c.name, detail)
 		}
 	}
-	if !builderproto.ResyncFixes[builderproto.CodeIdentity] || !builderproto.ResyncFixes[builderproto.CodeIdentityMissing] ||
-		builderproto.ImageFixes[builderproto.CodeIdentity] || builderproto.ImageFixes[builderproto.CodeIdentityMissing] {
-		t.Fatal("the identity refusals are a re-sync's (exit 3), never a new image's")
+	for _, code := range []string{builderproto.CodeIdentity, builderproto.CodeIdentityMissing, builderproto.CodeProtocol, builderproto.CodeVersion} {
+		if !builderproto.ResyncFixes[code] || builderproto.ImageFixes[code] {
+			t.Fatalf("%s is a re-sync's refusal (exit 3), never a new image's", code)
+		}
 	}
 }
 
@@ -302,6 +334,7 @@ func TestServeChecksEveryHellosIdentityDocumentWithTheBlock(t *testing.T) {
 		{builderproto.CodeIdentity, identityHello(testInstance, signDocument(t, other, content, documentOptions{certificates: [][]byte{other.cert}, ber: true}))},
 		{builderproto.CodeIdentity, identityHello("i-0123456789abcdef1", signDocument(t, pinned, content, documentOptions{ber: true}))},
 		{builderproto.CodeIdentity, identityHello(testInstance, signDocument(t, pinned, identityContent("999988887777", testRegion, testInstance), documentOptions{}))},
+		{builderproto.CodeIdentity, identityHello(testInstance, signDocument(t, pinned, withPrivateIP(content, `  "privateIp" : "10.40.0.12",`+"\n"), documentOptions{ber: true}))},
 	}
 	for _, refusal := range refusals {
 		b, answer := h.connect(refusal.hello)
@@ -318,6 +351,7 @@ func TestServeChecksEveryHellosIdentityDocumentWithTheBlock(t *testing.T) {
 	log := h.log.String()
 	for _, want := range []string{"reason=identity_missing", `reason=identity detail="the identity document's signature is not the pinned certificate's"`,
 		`reason=identity detail="the identity document is instance \"i-0123456789abcdef0\"'s, not hello's"`, `reason=identity detail="the identity document's account (ending \"7777\")`,
+		`reason=identity detail="the identity document is another address's: \"10.40.0.12\""`,
 		" identity=ap-south-1\n"} {
 		if !strings.Contains(log, want) {
 			t.Errorf("no %q in the log:\n%s", want, log)
@@ -329,7 +363,9 @@ func TestServeChecksEveryHellosIdentityDocumentWithTheBlock(t *testing.T) {
 		t.Fatalf("the instance's own document was refused: %#v\n%s", answer, h.log)
 	}
 	want := `abcp builder registered instance=i-0123456789abcdef0 slots=2 session=` + b.welcome.SessionID[:8] +
-		` pending_time="2026-11-30T08:00:00Z" instance_type="m7i.xlarge" availability_zone="ap-south-1a"` + "\n"
+		` pending_time="2026-11-30T08:00:00Z" instance_type="m7i.xlarge" availability_zone="ap-south-1a" image_id="ami-0abcdef1234567890"` + "\n"
+	// serve logs the registration after its welcome.
+	waitFor(t, func() bool { return strings.Contains(h.log.String(), "abcp builder registered ") })
 	if !strings.Contains(h.log.String(), want) {
 		t.Fatalf("no %q in the log:\n%s", want, h.log)
 	}
@@ -347,6 +383,7 @@ func TestWithoutTheIdentityBlockADocumentIsNotRead(t *testing.T) {
 	if b == nil {
 		t.Fatalf("refused:\n%s", h.log)
 	}
+	waitFor(t, func() bool { return strings.Contains(h.log.String(), "abcp builder registered ") })
 	if !strings.HasSuffix(h.log.String(), "abcp builder registered instance=i-0123456789abcdef0 slots=2 session="+b.welcome.SessionID[:8]+"\n") ||
 		strings.Contains(h.log.String(), "identity") {
 		t.Fatalf("log:\n%s", h.log)

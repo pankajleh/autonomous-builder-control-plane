@@ -108,7 +108,7 @@ func builderCommand(args []string, stderr io.Writer) int {
 	}
 	if flags.NArg() != 0 || *controller == "" || len(pins) == 0 || len(ralphex) == 0 {
 		fmt.Fprintln(stderr, "usage: abcp builder --controller <ip:port> --server-key-sha256 <hex> [--server-key-sha256 <hex>] --ralphex <path>... [--slots <n>] [--credential-file <file>] [--instance-file <file>] [--identity-file <file>] [--wall-file <file>] [--sync-manifest-file <file>] [--runtime-dir <folder>] [--state-dir <folder>] [--state-file <file>] [--notice-file <file>]")
-		fmt.Fprintln(stderr, "exit codes: 0 stopped by a signal, 1 refused at start, 2 usage, 3 refused by serve for what a re-sync from df-live-1 fixes (abcp_mismatch, wall_mismatch, ralphex_mismatch, tools_mismatch, sync_mismatch, identity_missing, identity) or an --identity-file that does not read, 4 refused for what only a new image fixes (bwrap_mismatch, canaries_present)")
+		fmt.Fprintln(stderr, "exit codes: 0 stopped by a signal, 1 refused at start, 2 usage, 3 refused by serve for what a re-sync from df-live-1 fixes (abcp_mismatch, wall_mismatch, ralphex_mismatch, tools_mismatch, sync_mismatch, identity_missing, identity, protocol, version) or an --identity-file that does not read, 4 refused for what only a new image fixes (bwrap_mismatch, canaries_present)")
 		return builder.ExitUsage
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

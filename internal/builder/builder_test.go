@@ -915,7 +915,8 @@ func TestAStartRefusesRootAndAHomeOfAnotherUser(t *testing.T) {
 
 func TestRefusalsExitWithTheCodeOfWhatFixesThem(t *testing.T) {
 	for code, exit := range map[string]int{builderproto.CodeAbcpMismatch: ExitResync, builderproto.CodeSyncMismatch: ExitResync, builderproto.CodeWallMismatch: ExitResync,
-		builderproto.CodeIdentityMissing: ExitResync, builderproto.CodeIdentity: ExitResync, builderproto.CodeBwrapMismatch: ExitImage, builderproto.CodeCanaries: ExitImage} {
+		builderproto.CodeIdentityMissing: ExitResync, builderproto.CodeIdentity: ExitResync, builderproto.CodeProtocol: ExitResync, builderproto.CodeVersion: ExitResync,
+		builderproto.CodeBwrapMismatch: ExitImage, builderproto.CodeCanaries: ExitImage} {
 		w := newWorld(t, "", "")
 		s := serveBuilder(t, w.config(&syncBuffer{}), func(*builderproto.Hello) builderproto.Message { return &builderproto.Refused{Code: code} })
 		select {

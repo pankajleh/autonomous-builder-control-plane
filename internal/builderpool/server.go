@@ -484,8 +484,8 @@ func (s *Server) serveBuilder(raw net.Conn) {
 	identityWords := ""
 	if s.cfg.Pool.Identity != nil {
 		// The instance's own facts from its checked document, quoted: AWS's words, never a line of their own.
-		identityWords = fmt.Sprintf(" pending_time=%q instance_type=%q availability_zone=%q",
-			bounded(identity.PendingTime, 64), bounded(identity.InstanceType, 64), bounded(identity.AvailabilityZone, 64))
+		identityWords = fmt.Sprintf(" pending_time=%q instance_type=%q availability_zone=%q image_id=%q",
+			bounded(identity.PendingTime, 64), bounded(identity.InstanceType, 64), bounded(identity.AvailabilityZone, 64), bounded(identity.ImageID, 64))
 	}
 	s.logf("abcp builder registered instance=%s slots=%d session=%s%s", hello.InstanceID, hello.Slots, b.id[:8], identityWords)
 	// A builder that starts again after a notice of termination says so in its hello.

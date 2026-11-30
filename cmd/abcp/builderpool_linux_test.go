@@ -185,7 +185,7 @@ func TestAbcpBuilderListsItsIdentityFileFlag(t *testing.T) {
 	}
 	stderr.Reset()
 	if runCLI([]string{"builder"}, &bytes.Buffer{}, &stderr); !strings.Contains(stderr.String(), "[--identity-file <file>]") ||
-		!strings.Contains(stderr.String(), "sync_mismatch, identity_missing, identity) or an --identity-file that does not read, 4 ") {
+		!strings.Contains(stderr.String(), "sync_mismatch, identity_missing, identity, protocol, version) or an --identity-file that does not read, 4 ") {
 		t.Fatalf("usage:\n%s", stderr.String())
 	}
 }

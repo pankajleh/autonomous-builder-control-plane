@@ -3,9 +3,7 @@ package builderpool
 import (
 	"crypto"
 	"crypto/rsa"
-	_ "crypto/sha1"
-	_ "crypto/sha256"
-	_ "crypto/sha512"
+	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -14,6 +12,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -48,9 +47,11 @@ type InstanceIdentity struct {
 	AccountID        string `json:"accountId"`
 	Region           string `json:"region"`
 	InstanceID       string `json:"instanceId"`
+	PrivateIP        string `json:"privateIp"`
 	PendingTime      string `json:"pendingTime"`
 	InstanceType     string `json:"instanceType"`
 	AvailabilityZone string `json:"availabilityZone"`
+	ImageID          string `json:"imageId"`
 }
 
 const maxCertificateFileBytes = 16 << 10
@@ -90,8 +91,8 @@ func loadIdentity(block IdentityV1) (*IdentityCheck, error) {
 	return &IdentityCheck{Key: key, AccountID: block.AccountID, Region: block.Region}, nil
 }
 
-// Check checks hello's identity document: its signature by the pinned key, then its account, region and instance. It
-// answers the refusal's code and why (never the document, and the account by its last four digits only).
+// Check checks hello's identity document: its signature by the pinned key, then its account, region, instance and
+// address. It answers the refusal's code and why (never the document, and the account by its last four digits only).
 func (c *IdentityCheck) Check(hello *builderproto.Hello) (InstanceIdentity, string, string) {
 	if hello.IdentityDocument == "" {
 		return InstanceIdentity{}, builderproto.CodeIdentityMissing, "the pool requires the instance's signed identity document (abcp builder --identity-file)"
@@ -113,6 +114,10 @@ func (c *IdentityCheck) Check(hello *builderproto.Hello) (InstanceIdentity, stri
 	}
 	if document.InstanceID != hello.InstanceID {
 		return InstanceIdentity{}, builderproto.CodeIdentity, fmt.Sprintf("the identity document is instance %q's, not hello's", bounded(document.InstanceID, 64))
+	}
+	// hello's private_ip is the connection's address already (checkHello): the document binds the instance to it.
+	if address := net.ParseIP(document.PrivateIP); address == nil || !address.Equal(net.ParseIP(hello.PrivateIP)) {
+		return InstanceIdentity{}, builderproto.CodeIdentity, fmt.Sprintf("the identity document is another address's: %q", bounded(document.PrivateIP, 64))
 	}
 	return document, "", ""
 }
@@ -162,30 +167,23 @@ var (
 	oidRSA           = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 1}
 )
 
-// identityDigests are the digest algorithms a signer may use, by OID; identitySignatures the signature algorithm each
-// may name besides rsaEncryption (its "with RSA" OID). RSA PKCS#1 v1.5 only.
+// What AWS's rsa2048 documents use (Stream B's asn1parse of ap-south-1's): SHA-256, and RSA PKCS#1 v1.5, named
+// sha256WithRSAEncryption (rsaEncryption, as OpenSSL names it, is taken too).
 var (
-	identityDigests = map[string]crypto.Hash{
-		"1.3.14.3.2.26":          crypto.SHA1,
-		"2.16.840.1.101.3.4.2.1": crypto.SHA256,
-		"2.16.840.1.101.3.4.2.3": crypto.SHA512,
-	}
-	identitySignatures = map[crypto.Hash]asn1.ObjectIdentifier{
-		crypto.SHA1:   {1, 2, 840, 113549, 1, 1, 5},
-		crypto.SHA256: {1, 2, 840, 113549, 1, 1, 11},
-		crypto.SHA512: {1, 2, 840, 113549, 1, 1, 13},
-	}
+	oidSHA256        = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 1}
+	oidSHA256WithRSA = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 11}
 )
 
-func digestOf(hash crypto.Hash, data []byte) []byte {
-	h := hash.New()
-	h.Write(data)
-	return h.Sum(nil)
+var errAttributesDoNotParse = errors.New("the identity document's signed attributes do not parse")
+
+func sha256Of(data []byte) []byte {
+	sum := sha256.Sum256(data)
+	return sum[:]
 }
 
-// verify answers the document's content once its one signer's signature checks with the pinned key: over the content
-// itself, or, with signed attributes, over those attributes as a SET, once their messageDigest is the content's
-// digest and their contentType is id-data.
+// verify answers the document's content once its one signer's signature checks with the pinned key: over its signed
+// attributes as a SET, once their messageDigest is the content's digest and their contentType is id-data. AWS's
+// documents always carry them; one without is refused.
 func (c *IdentityCheck) verify(document string) ([]byte, error) {
 	if len(document) > builderproto.MaxIdentityDocumentBytes {
 		return nil, errors.New("the identity document is larger than its limit")
@@ -217,38 +215,39 @@ func (c *IdentityCheck) verify(document string) ([]byte, error) {
 		return nil, fmt.Errorf("the identity document has %d signers, not one", len(signed.SignerInfos))
 	}
 	signer := signed.SignerInfos[0]
-	hash, ok := identityDigests[signer.DigestAlgorithm.Algorithm.String()]
-	if !ok {
-		return nil, errors.New("the identity document's digest is not SHA-256, SHA-1 or SHA-512")
+	if !signer.DigestAlgorithm.Algorithm.Equal(oidSHA256) {
+		return nil, errors.New("the identity document's digest is not SHA-256")
 	}
-	if algorithm := signer.DigestEncryptionAlgorithm.Algorithm; !algorithm.Equal(oidRSA) && !algorithm.Equal(identitySignatures[hash]) {
-		return nil, errors.New("the identity document's signature is not RSA PKCS#1 v1.5")
+	if algorithm := signer.DigestEncryptionAlgorithm.Algorithm; !algorithm.Equal(oidSHA256WithRSA) && !algorithm.Equal(oidRSA) {
+		return nil, errors.New("the identity document's signature is not RSA PKCS#1 v1.5 with SHA-256")
 	}
-	signedBytes := content
-	if attributes := signer.AuthenticatedAttributes; len(attributes.FullBytes) > 0 {
-		if !attributes.IsCompound || attributes.FullBytes[0] != 0xa0 {
-			return nil, errors.New("the identity document's signed attributes do not parse")
-		}
-		digest, contentType, err := readSignedAttributes(attributes.Bytes)
-		if err != nil {
-			return nil, err
-		}
-		if subtle.ConstantTimeCompare(digest, digestOf(hash, content)) != 1 {
-			return nil, errors.New("the identity document's content is not what its signer signed (messageDigest)")
-		}
-		if !contentType.Equal(oidData) {
-			return nil, errors.New("the identity document's signed contentType is not id-data")
-		}
-		// The signature is over the attributes' DER as a SET OF, not under their [0] IMPLICIT tag.
-		signedBytes = append([]byte{0x31}, attributes.FullBytes[1:]...)
+	attributes := signer.AuthenticatedAttributes
+	if len(attributes.FullBytes) == 0 {
+		return nil, errors.New("the identity document has no signed attributes")
 	}
-	if err := rsa.VerifyPKCS1v15(c.Key, hash, digestOf(hash, signedBytes), signer.EncryptedDigest); err != nil {
+	if !attributes.IsCompound || attributes.FullBytes[0] != 0xa0 {
+		return nil, errAttributesDoNotParse
+	}
+	digest, contentType, err := readSignedAttributes(attributes.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	if subtle.ConstantTimeCompare(digest, sha256Of(content)) != 1 {
+		return nil, errors.New("the identity document's content is not what its signer signed (messageDigest)")
+	}
+	if !contentType.Equal(oidData) {
+		return nil, errors.New("the identity document's signed contentType is not id-data")
+	}
+	// The signature is over the attributes' DER as a SET OF, not under their [0] IMPLICIT tag.
+	signedBytes := append([]byte{0x31}, attributes.FullBytes[1:]...)
+	if err := rsa.VerifyPKCS1v15(c.Key, crypto.SHA256, sha256Of(signedBytes), signer.EncryptedDigest); err != nil {
 		return nil, errors.New("the identity document's signature is not the pinned certificate's")
 	}
 	return content, nil
 }
 
-// readSignedAttributes answers the messageDigest and contentType attributes, each required once with one value.
+// readSignedAttributes answers the messageDigest and contentType attributes, each required once with one value. Any
+// other attribute (AWS's signingTime and CMSAlgorithmProtection) is signed with them and not read.
 func readSignedAttributes(data []byte) ([]byte, asn1.ObjectIdentifier, error) {
 	var digest []byte
 	var contentType asn1.ObjectIdentifier
@@ -257,7 +256,7 @@ func readSignedAttributes(data []byte) ([]byte, asn1.ObjectIdentifier, error) {
 		var attribute pkcs7Attribute
 		rest, err := asn1.Unmarshal(data, &attribute)
 		if err != nil {
-			return nil, nil, errors.New("the identity document's signed attributes do not parse")
+			return nil, nil, errAttributesDoNotParse
 		}
 		data = rest
 		kind := attribute.Type.String()

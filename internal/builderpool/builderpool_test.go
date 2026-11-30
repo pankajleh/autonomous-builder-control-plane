@@ -261,6 +261,8 @@ func TestTheRightHelloIsWelcomed(t *testing.T) {
 		t.Fatalf("welcome = %#v", w)
 	}
 	want := fmt.Sprintf("abcp builder registered instance=i-0123456789abcdef0 slots=2 session=%s\n", w.SessionID[:8])
+	// serve logs the registration after its welcome.
+	waitFor(t, func() bool { return strings.Contains(h.log.String(), "abcp builder registered ") })
 	if !strings.Contains(h.log.String(), want) {
 		t.Fatalf("log:\n%s", h.log)
 	}
