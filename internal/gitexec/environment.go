@@ -3,16 +3,37 @@
 // overrides or unrelated controller credentials.
 package gitexec
 
-import "os"
+import (
+	"os"
+	"strings"
+)
+
+// passedOn are the keys Environment passes on from this process's own environment when it has them.
+var passedOn = []string{"PATH", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR"}
+
+// Key reports whether key is one Environment may give a Git command: one it passes on, or one of its own settings. A
+// builder takes it in an acceptance's Git reads (builder pool PR 5), and no other key.
+func Key(key string) bool {
+	for _, known := range passedOn {
+		if key == known {
+			return true
+		}
+	}
+	for _, entry := range Environment() {
+		if known, _, _ := strings.Cut(entry, "="); key == known && strings.HasPrefix(key, "GIT_") {
+			return true
+		}
+	}
+	return false
+}
 
 // Environment returns the allowlisted environment for local controller-owned
 // Git commands. Command-scoped configuration disables executable hooks,
 // fsmonitor helpers, credential helpers, replacement objects, grafts, lazy
 // promisor fetching, and host Git configuration.
 func Environment() []string {
-	keys := []string{"PATH", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR"}
-	environment := make([]string, 0, len(keys)+14)
-	for _, key := range keys {
+	environment := make([]string, 0, len(passedOn)+14)
+	for _, key := range passedOn {
 		if value, ok := os.LookupEnv(key); ok {
 			environment = append(environment, key+"="+value)
 		}

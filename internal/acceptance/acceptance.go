@@ -40,6 +40,40 @@ type CommandRunner interface {
 	Run(context.Context, supervisor.Command) (supervisor.Result, error)
 }
 
+// EnvironmentFolders are acceptance-env-v1's own folders: a temporary HOME, TMPDIR, XDG_CACHE_HOME, XDG_CONFIG_HOME
+// and GOCACHE, made for each acceptance.
+var EnvironmentFolders = []string{"HOME", "TMPDIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "GOCACHE"}
+
+// passedOn are the keys acceptance-env-v1 passes on from the controller's own environment when it has them.
+var passedOn = []string{"PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR"}
+
+// BaseSHAKey names the governed start commit in every acceptance command's environment.
+const BaseSHAKey = "ABCP_REPOSITORY_BASE_SHA"
+
+// EnvironmentKey reports whether key is one acceptance-env-v1 may give a command: its folders, what it passes on, and
+// the base commit. A builder takes no other key in an acceptance's command (builder pool PR 5): no engine key reaches
+// it.
+func EnvironmentKey(key string) bool {
+	for _, known := range append(append([]string{BaseSHAKey}, EnvironmentFolders...), passedOn...) {
+		if key == known {
+			return true
+		}
+	}
+	return false
+}
+
+// PlacedRunner is a CommandRunner whose commands run on another machine: a builder, for a run whose engine ran there
+// (builder pool PR 5, docs/plans/builder-pool-protocol.md §15). acceptance-env-v1's folders are then its own there, in
+// place of this host's temporary ones, and the Git reads' TMPDIR too; each command's metadata names where it ran. The
+// evidence is otherwise the same files, under the same names.
+type PlacedRunner interface {
+	CommandRunner
+	// Folders answers acceptance-env-v1's folders there, one absolute clean path for each of EnvironmentFolders.
+	Folders() map[string]string
+	// RunsOn answers what each command's metadata records of where it ran.
+	RunsOn() map[string]any
+}
+
 // CommandResult records one configured acceptance command and its policy
 // metadata. Process contains the exact argv, cwd, timestamps, exit/signal
 // semantics, and stdout/stderr evidence references.
@@ -180,7 +214,14 @@ func New(runner CommandRunner, artifacts supervisor.ArtifactWriter) *Executor {
 // Again is the executor of the acceptance's second run on the same candidate (R5, docs/plans/build-recovery.md §6): the
 // same commands and checks, its evidence named beside the first run's (acceptance-command-001-stdout-again.log).
 func (e *Executor) Again() *Executor {
-	return &Executor{runner: e.runner, artifacts: e.artifacts, suffix: "-again"}
+	return &Executor{runner: e.runner, artifacts: e.artifacts, suffix: e.suffix + "-again"}
+}
+
+// Local is the executor of an acceptance run again from its start on this host, with runner, after a builder it began
+// on was lost partway (builder pool PR 5): evidence is never written twice under one name, so its evidence is named
+// beside what the builder's run wrote (acceptance-command-001-stdout-local.log; -again-local for R5's second run).
+func (e *Executor) Local(runner CommandRunner) *Executor {
+	return &Executor{runner: runner, artifacts: e.artifacts, suffix: e.suffix + "-local"}
 }
 
 // named is an evidence name of this run: base itself for a first run, else with the suffix before its extension.
@@ -212,12 +253,12 @@ func (e *Executor) Run(ctx context.Context, governed authority.Authority, target
 	if repository == "" || target.Branch == "" || target.HeadSHA == "" || len(commands) == 0 {
 		return result, errors.New("validated authority with candidate repository, branch, HEAD, and acceptance commands is required")
 	}
-	environment, cleanupEnvironment, err := acceptanceEnvironment()
+	environment, cleanupEnvironment, err := e.environment()
 	if err != nil {
 		return result, err
 	}
 	defer cleanupEnvironment()
-	environment = append(environment, "ABCP_REPOSITORY_BASE_SHA="+governed.Repository().StartSHA)
+	environment = append(environment, BaseSHAKey+"="+governed.Repository().StartSHA)
 
 	for index, configured := range commands {
 		process, err := e.runCommand(ctx, repository, environment, index, configured)
@@ -297,6 +338,10 @@ func (e *Executor) runCommand(ctx context.Context, repository string, environmen
 }
 
 func (e *Executor) writeCommandMetadata(record CommandResult) (ledger.EvidenceRef, error) {
+	var runsOn map[string]any
+	if placed, ok := e.runner.(PlacedRunner); ok {
+		runsOn = placed.RunsOn()
+	}
 	data, err := json.Marshal(struct {
 		Index             int                  `json:"index"`
 		Name              string               `json:"name,omitempty"`
@@ -306,6 +351,7 @@ func (e *Executor) writeCommandMetadata(record CommandResult) (ledger.EvidenceRe
 		EnvironmentPolicy string               `json:"environment_policy"`
 		Process           supervisor.Result    `json:"process"`
 		EvidenceRefs      []ledger.EvidenceRef `json:"evidence_refs"`
+		RunsOn            map[string]any       `json:"runs_on,omitempty"`
 	}{
 		Index:             record.Index,
 		Name:              record.Name,
@@ -315,6 +361,7 @@ func (e *Executor) writeCommandMetadata(record CommandResult) (ledger.EvidenceRe
 		EnvironmentPolicy: record.EnvironmentPolicy,
 		Process:           record.Process,
 		EvidenceRefs:      []ledger.EvidenceRef{record.Process.StdoutRef, record.Process.StderrRef},
+		RunsOn:            runsOn,
 	})
 	if err != nil {
 		return ledger.EvidenceRef{}, fmt.Errorf("marshal acceptance command metadata: %w", err)
@@ -325,6 +372,25 @@ func (e *Executor) writeCommandMetadata(record CommandResult) (ledger.EvidenceRe
 		return ledger.EvidenceRef{}, fmt.Errorf("publish acceptance command metadata: %w", err)
 	}
 	return ref, nil
+}
+
+// environment answers acceptance-env-v1 for the executor's runner: this host's own temporary folders, removed after
+// the acceptance, or a placed runner's folders there.
+func (e *Executor) environment() ([]string, func(), error) {
+	placed, ok := e.runner.(PlacedRunner)
+	if !ok {
+		return acceptanceEnvironment()
+	}
+	folders := placed.Folders()
+	for _, key := range EnvironmentFolders {
+		if folder := folders[key]; !filepath.IsAbs(folder) || filepath.Clean(folder) != folder || strings.ContainsAny(folder, "\x00\n") {
+			return nil, func() {}, fmt.Errorf("the acceptance's %s where it runs is not an absolute clean path", key)
+		}
+	}
+	if len(folders) != len(EnvironmentFolders) {
+		return nil, func() {}, errors.New("the acceptance's folders where it runs are not acceptance-env-v1's")
+	}
+	return environmentOf(folders), func() {}, nil
 }
 
 func acceptanceEnvironment() ([]string, func(), error) {
@@ -346,16 +412,39 @@ func acceptanceEnvironment() ([]string, func(), error) {
 			return nil, func() {}, fmt.Errorf("create isolated acceptance environment: %w", err)
 		}
 	}
-	environment := make([]string, 0, len(directories)+6)
-	for _, key := range []string{"HOME", "TMPDIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "GOCACHE"} {
+	return environmentOf(directories), cleanup, nil
+}
+
+// environmentOf is acceptance-env-v1 with its folders: each folder, then what it passes on from this process's own
+// environment.
+func environmentOf(directories map[string]string) []string {
+	environment := make([]string, 0, len(directories)+len(passedOn))
+	for _, key := range EnvironmentFolders {
 		environment = append(environment, key+"="+directories[key])
 	}
-	for _, key := range []string{"PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR"} {
+	for _, key := range passedOn {
 		if value, ok := os.LookupEnv(key); ok {
 			environment = append(environment, key+"="+value)
 		}
 	}
-	return environment, cleanup, nil
+	return environment
+}
+
+// gitEnvironment is the Git reads' environment: gitexec's, its TMPDIR the acceptance's own where a placed runner runs
+// them (this host's TMPDIR may be no folder there).
+func (e *Executor) gitEnvironment() []string {
+	environment := gitexec.Environment()
+	placed, ok := e.runner.(PlacedRunner)
+	if !ok {
+		return environment
+	}
+	kept := environment[:0:0]
+	for _, entry := range environment {
+		if !strings.HasPrefix(entry, "TMPDIR=") {
+			kept = append(kept, entry)
+		}
+	}
+	return append(kept, "TMPDIR="+placed.Folders()["TMPDIR"])
 }
 
 func (e *Executor) captureGit(ctx context.Context, repository, branch, expectedHeadSHA, policyVersion string) (GitEvidence, error) {
@@ -453,7 +542,7 @@ func (e *Executor) runGit(ctx context.Context, repository, label string, argv []
 	return e.runner.Run(ctx, supervisor.Command{
 		Argv: argv,
 		Cwd:  repository,
-		Env:  gitexec.Environment(),
+		Env:  e.gitEnvironment(),
 		Stdout: supervisor.EvidenceSink{
 			Writer: e.artifacts,
 			Name:   e.named("acceptance-git-" + label + "-stdout.log"),

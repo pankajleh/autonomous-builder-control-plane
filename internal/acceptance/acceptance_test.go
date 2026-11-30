@@ -140,6 +140,120 @@ func TestASecondRunNamesItsEvidenceBesideTheFirst(t *testing.T) {
 	}
 }
 
+// placedRunner runs the commands here as a builder's lease runs them there (builder pool PR 5), keeping each command.
+type placedRunner struct {
+	folders map[string]string
+	seen    []supervisor.Command
+}
+
+func (p *placedRunner) Run(ctx context.Context, command supervisor.Command) (supervisor.Result, error) {
+	p.seen = append(p.seen, command)
+	return supervisor.New().Run(ctx, command)
+}
+
+func (p *placedRunner) Folders() map[string]string { return p.folders }
+
+func (p *placedRunner) RunsOn() map[string]any {
+	return map[string]any{"kind": "builder", "instance_id": "i-0123456789abcdef0", "phase": "accept"}
+}
+
+// PR 5: an acceptance whose commands run on a builder gives them acceptance-env-v1 with the builder's own folders, its
+// Git reads that TMPDIR too, and names the builder in each command's metadata; its evidence has a local acceptance's
+// names. Run again here after its builder was lost, its evidence is named beside the builder's (-local) and names no
+// builder. A placed runner without acceptance-env-v1's folders is refused.
+func TestAnAcceptanceOnAnotherMachineUsesItsFoldersAndNamesItInEachCommand(t *testing.T) {
+	repository := newGitRepository(t)
+	t.Setenv("ABCP_TEST_SECRET", "must-not-reach-acceptance")
+	commands := []authority.AcceptanceCommand{{Name: "unit tests", Class: "unit", Required: true, Timeout: "5s", Argv: helperArgv("pass", "placed output")}}
+	governed := newAuthority(t, repository, commands)
+	store := newEvidenceStore(t)
+	root := t.TempDir()
+	folders := map[string]string{}
+	for _, key := range acceptance.EnvironmentFolders {
+		folders[key] = filepath.Join(root, strings.ToLower(key))
+	}
+	runner := &placedRunner{folders: folders}
+	target := acceptanceTarget(t, repository)
+	placed, err := acceptance.New(runner, store).Run(context.Background(), governed, target)
+	if err != nil || !placed.Passed() {
+		t.Fatalf("a placed acceptance = %v %s", err, placed.FailureReason())
+	}
+	if len(runner.seen) != 4 {
+		t.Fatalf("%d commands ran where the acceptance is placed, want the command and the three Git reads", len(runner.seen))
+	}
+	values := map[string]string{}
+	for _, entry := range runner.seen[0].Env {
+		key, value, _ := strings.Cut(entry, "=")
+		if !acceptance.EnvironmentKey(key) {
+			t.Fatalf("the command's environment holds %s", key)
+		}
+		values[key] = value
+	}
+	for key, folder := range folders {
+		if values[key] != folder {
+			t.Fatalf("the command's %s = %q, not the placed runner's %q", key, values[key], folder)
+		}
+	}
+	if values[acceptance.BaseSHAKey] != governed.Repository().StartSHA {
+		t.Fatalf("the base commit = %q", values[acceptance.BaseSHAKey])
+	}
+	for _, git := range runner.seen[1:] {
+		if !containsEntry(git.Env, "TMPDIR="+folders["TMPDIR"]) || git.Cwd != repository {
+			t.Fatalf("a Git read's environment = %q in %s", git.Env, git.Cwd)
+		}
+	}
+	record := placed.Commands()[0]
+	assertMetadata(t, record.MetadataRef.URI, `"runs_on":{"instance_id":"i-0123456789abcdef0","kind":"builder","phase":"accept"}`)
+	names := map[string]bool{}
+	for _, ref := range placed.EvidenceRefs() {
+		names[filepath.Base(ref.URI)] = true
+	}
+	for _, name := range []string{"acceptance-command-001-stdout.log", "acceptance-command-001-stderr.log", "acceptance-command-001.json", "acceptance-final-git.json"} {
+		if !names[name] {
+			t.Fatalf("no %s among %v", name, names)
+		}
+	}
+	gitMetadata, _ := placed.FinalGit()
+	if data, _ := os.ReadFile(gitMetadata.MetadataRef.URI); strings.Contains(string(data), "runs_on") {
+		t.Fatalf("the final Git metadata names a placement: %s", data)
+	}
+
+	// Run again here after the builder was lost: beside the builder's evidence, never over it.
+	local, err := acceptance.New(runner, store).Local(supervisor.New()).Run(context.Background(), governed, target)
+	if err != nil || !local.Passed() {
+		t.Fatalf("the local run after a lost builder = %v %s", err, local.FailureReason())
+	}
+	if len(runner.seen) != 4 {
+		t.Fatal("the local run ran on the placed runner")
+	}
+	for _, ref := range local.EvidenceRefs() {
+		if name := filepath.Base(ref.URI); names[name] || !strings.Contains(name, "-local.") {
+			t.Fatalf("the local run's evidence %q is not named beside the builder's", name)
+		}
+	}
+	if data, _ := os.ReadFile(local.Commands()[0].MetadataRef.URI); strings.Contains(string(data), "runs_on") {
+		t.Fatalf("the local run's metadata names a placement: %s", data)
+	}
+	again, err := acceptance.New(supervisor.New(), store).Again().Local(supervisor.New()).Run(context.Background(), governed, target)
+	if err != nil || !again.Passed() || filepath.Base(again.Commands()[0].MetadataRef.URI) != "acceptance-command-001-again-local.json" {
+		t.Fatalf("R5's second run here after a lost builder = %v %v", err, again.Commands())
+	}
+
+	delete(folders, "GOCACHE")
+	if _, err := acceptance.New(&placedRunner{folders: folders}, newEvidenceStore(t)).Run(context.Background(), governed, target); err == nil {
+		t.Fatal("a placed runner without acceptance-env-v1's folders ran the acceptance")
+	}
+}
+
+func containsEntry(entries []string, want string) bool {
+	for _, entry := range entries {
+		if entry == want {
+			return true
+		}
+	}
+	return false
+}
+
 func TestExecutorRejectsDirtyCheckoutAfterCommands(t *testing.T) {
 	repository := newGitRepository(t)
 	commands := []authority.AcceptanceCommand{{
