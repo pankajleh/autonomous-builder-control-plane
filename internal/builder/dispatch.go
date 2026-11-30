@@ -323,8 +323,10 @@ func (d *dispatch) handle(ctx context.Context, frame builderproto.Frame) error {
 		}
 		return nil
 	case *builderproto.Attempt:
+		d.afterCommand()
 		return d.takeAttempt(message)
 	case *builderproto.Accept:
+		d.afterCommand()
 		return d.takeAccept(message)
 	case *builderproto.Start:
 		if message.Phase != "" || d.accepting() {
@@ -675,6 +677,29 @@ func (m *memorySink) summary(name string, truncated bool) builderproto.StreamSum
 	defer m.mu.Unlock()
 	sum := sha256.Sum256(m.data[name])
 	return builderproto.StreamSummary{Bytes: int64(len(m.data[name])), SHA256: hex.EncodeToString(sum[:]), Truncated: truncated}
+}
+
+// exitSettles bounds how long an attempt or an accept waits for the command that ran last to have ended here (PR 6's
+// tests found it): run sends the command's exit and only then marks the command ended, so a frame df-live-1 sends as
+// soon as it reads that exit can arrive in between and was refused as "before the last command ended". A command still
+// running once it has passed is the frame's handler's to refuse, as before.
+const exitSettles = 5 * time.Second
+
+// afterCommand waits, at most exitSettles, for the dispatch's last command to have ended; at once when none runs.
+func (d *dispatch) afterCommand() {
+	d.mu.Lock()
+	done := d.commandDone
+	d.mu.Unlock()
+	if done == nil {
+		return
+	}
+	timer := time.NewTimer(exitSettles)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	case <-d.ctx.Done():
+	}
 }
 
 // takeAttempt stages R3's fresh attempt (§5.4): once the command has ended, the attempt's files are checked as a

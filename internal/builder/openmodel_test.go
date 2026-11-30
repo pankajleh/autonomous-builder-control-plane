@@ -4,6 +4,7 @@ package builder
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -372,7 +373,7 @@ func TestAnOpenModelDispatchsRelayClosesWhenTheEngineCanNoLongerRun(t *testing.T
 			id   string
 			data []byte
 		}{{"a2-f0", []byte("x")}, {"a2-f3", config}} {
-			if _, _, err := builderproto.SendStream(t.Context(), f.conn, f.window, j.spec.Ref, builderproto.FileStream(file.id), bytes.NewReader(file.data), 1<<20); err != nil {
+			if _, _, err := builderproto.SendStream(context.Background(), f.conn, f.window, j.spec.Ref, builderproto.FileStream(file.id), bytes.NewReader(file.data), 1<<20); err != nil {
 				t.Fatal(err)
 			}
 		}
