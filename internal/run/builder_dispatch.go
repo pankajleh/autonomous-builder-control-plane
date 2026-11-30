@@ -3,8 +3,9 @@ package run
 // Builds on builder machines (docs/plans/builder-pool-protocol.md, builder pool PRs 2 and 3): only the engine's command
 // moves to a builder, never the run's state. abcp run keeps the run's lifecycle, its ledger, evidence, catalog and
 // owner lease; it makes the run's folder here as for a local build, describes it in a dispatch, and runs the engine's
-// command through a builder lease, a second CommandRunner used for that command only. Acceptance and every other
-// command stay on r.processes. The builder brings the branch, the progress and the session logs back as the command
+// command through a builder lease, a second CommandRunner used for that command only; with accept_on_builders (PR 5),
+// the run's branch acceptance runs through the same lease (builder_accept.go). Every other command stays on
+// r.processes. The builder brings the branch, the progress and the session logs back as the command
 // runs (builder_bringback.go), so after the command a remote run goes on as a local walled run does after its
 // bring-back; one whose bring-back failed stops BUILDER_BRING_BACK_UNAVAILABLE. A run whose builder is lost, moved off
 // a machine that is going, or whose relay ends at a restart starts its attempt again in the same abcp run (PR 4), from
