@@ -2153,3 +2153,154 @@ func TestOnlyARelayThatEndsIsARestart(t *testing.T) {
 		})
 	}
 }
+
+// keptSink keeps what a command's sinks were given, by name.
+type keptSink struct {
+	mu   sync.Mutex
+	data map[string][]byte
+}
+
+func (k *keptSink) WriteBytes(name, kind string, data []byte) (ledger.EvidenceRef, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.data == nil {
+		k.data = map[string][]byte{}
+	}
+	k.data[name] = append([]byte(nil), data...)
+	return ledger.EvidenceRef{URI: "memory:" + name, Kind: kind, SHA256: "x"}, nil
+}
+
+func (k *keptSink) get(name string) string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return string(k.data[name])
+}
+
+func summaryOf(data string) builderproto.StreamSummary {
+	return summary([]byte(data), false)
+}
+
+// PR 5: once the engine's command has ended, the run asks the same builder for its acceptance through serve's relay:
+// accept goes to the builder, accept_prepared comes back, and each acceptance command goes through start, output and
+// exit marked with its phase, its output written to its own sinks and checked against the exit's counts. The engine's
+// head and output stay the engine's; a phase the builder never prepared, an exit naming a head and output that is not
+// what the exit counts are refused.
+func TestAnAcceptanceGoesThroughTheRelayInItsPhase(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = time.Minute })
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	lease, done := runOnFakeBuilder(t, h, b, &waitingBringBack{started: make(chan struct{})}, context.Background())
+	engine := b.next(t).Message.(*builderproto.Start)
+	if engine.Phase != "" {
+		t.Fatalf("the engine's start names a phase: %q", engine.Phase)
+	}
+	exit := emptyExit(engine.Ref, engine.CommandID)
+	exit.Outcome, exit.ExitCode, exit.Head = "succeeded", 0, strings.Repeat("a", 40)
+	_ = b.conn.Send(exit, nil)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	head := strings.Repeat("a", 40)
+	sinks := &keptSink{}
+	command := func(name string) supervisor.Command {
+		return supervisor.Command{Argv: []string{"/usr/bin/bash", "-lc", "check"}, Cwd: "/b/.accept-k/checkout", Env: []string{"HOME=/b/.accept-k/home"}, Timeout: time.Minute,
+			Stdout: supervisor.EvidenceSink{Writer: sinks, Name: name + "-stdout"}, Stderr: supervisor.EvidenceSink{Writer: sinks, Name: name + "-stderr"}}
+	}
+	if _, err := lease.RunPhase(context.Background(), builderproto.PhaseAccept, command("early")); err == nil {
+		t.Fatal("a command of a phase the builder never prepared was started")
+	}
+	type accepted struct {
+		prepared builderproto.AcceptPrepared
+		err      error
+	}
+	accepting := make(chan accepted, 1)
+	go func() {
+		prepared, err := lease.Accept(context.Background(), builderproto.Accept{Phase: builderproto.PhaseAccept, Head: head})
+		accepting <- accepted{prepared, err}
+	}()
+	accept, ok := b.next(t).Message.(*builderproto.Accept)
+	if !ok || accept.Ref != engine.Ref || accept.Phase != builderproto.PhaseAccept || accept.Head != head {
+		t.Fatalf("the accept the builder got = %#v", accept)
+	}
+	_ = b.conn.Send(&builderproto.AcceptPrepared{Ref: accept.Ref, Phase: builderproto.PhaseAccept, Checkout: "/b/.accept-k/checkout",
+		Folders: map[string]string{"HOME": "/b/.accept-k/home"}, ArgvPrefix: []string{"/usr/bin/bwrap", "--chdir", "/b/.accept-k/checkout", "--"},
+		Isolation: map[string]any{"kind": "bwrap-v1"}}, nil)
+	got := <-accepting
+	if got.err != nil || got.prepared.Checkout != "/b/.accept-k/checkout" || got.prepared.Folders["HOME"] != "/b/.accept-k/home" {
+		t.Fatalf("accept = %+v %v", got.prepared, got.err)
+	}
+	run := func(name string) (chan supervisor.Result, chan error, *builderproto.Start) {
+		results, errs := make(chan supervisor.Result, 1), make(chan error, 1)
+		go func() {
+			result, err := lease.RunPhase(context.Background(), builderproto.PhaseAccept, command(name))
+			results <- result
+			errs <- err
+		}()
+		frame := b.next(t)
+		for {
+			if _, credit := frame.Message.(*builderproto.Credit); !credit {
+				break
+			}
+			frame = b.next(t)
+		}
+		start := frame.Message.(*builderproto.Start)
+		if start.Phase != builderproto.PhaseAccept || start.Cwd != "/b/.accept-k/checkout" || start.Argv[0] != "/usr/bin/bash" {
+			t.Fatalf("the acceptance's start = %v", start)
+		}
+		return results, errs, start
+	}
+	results, errs, start := run("first")
+	_ = b.conn.Send(&builderproto.Started{Ref: start.Ref, CommandID: start.CommandID, Phase: start.Phase, PID: 7, PGID: 7, StartedAt: builderproto.FormatTime(time.Now())}, nil)
+	_ = b.conn.Send(&builderproto.Output{Ref: start.Ref, CommandID: start.CommandID, Phase: start.Phase, Stream: "stdout"}, []byte("checked\n"))
+	_ = b.conn.Send(&builderproto.Exit{Ref: start.Ref, CommandID: start.CommandID, Phase: start.Phase, Outcome: string(supervisor.OutcomeExited), ExitCode: 3,
+		StartedAt: builderproto.FormatTime(time.Now()), EndedAt: builderproto.FormatTime(time.Now()), Stdout: summaryOf("checked\n"), Stderr: summaryOf("")}, nil)
+	result, err := <-results, <-errs
+	if err != nil || result.Outcome != supervisor.OutcomeExited || result.ExitCode != 3 || result.PID != 7 || sinks.get("first-stdout") != "checked\n" ||
+		strings.Join(result.Argv, " ") != "/usr/bin/bwrap --chdir /b/.accept-k/checkout -- /usr/bin/bash -lc check" {
+		t.Fatalf("an acceptance command = %+v %v %q", result, err, sinks.get("first-stdout"))
+	}
+	if lease.Head() != head {
+		t.Fatalf("the acceptance changed the engine's head: %q", lease.Head())
+	}
+	if stdout, _ := lease.Output(); stdout.Bytes != 0 {
+		t.Fatalf("the acceptance's output became the engine's: %+v", stdout)
+	}
+	// Output that is not what the exit counts fails the command, as the engine's does.
+	results, errs, start = run("second")
+	_ = b.conn.Send(&builderproto.Output{Ref: start.Ref, CommandID: start.CommandID, Phase: start.Phase, Stream: "stdout"}, []byte("half"))
+	_ = b.conn.Send(&builderproto.Exit{Ref: start.Ref, CommandID: start.CommandID, Phase: start.Phase, Outcome: "succeeded",
+		StartedAt: builderproto.FormatTime(time.Now()), EndedAt: builderproto.FormatTime(time.Now()), Stdout: summaryOf("half and more"), Stderr: summaryOf("")}, nil)
+	if <-results; !errors.Is(<-errs, builderproto.ErrOutputIncomplete) {
+		t.Fatal("an acceptance's output that is not what its exit counts was taken")
+	}
+	// An acceptance's exit names no head; one that does breaks the protocol.
+	results, errs, start = run("third")
+	_ = b.conn.Send(&builderproto.Exit{Ref: start.Ref, CommandID: start.CommandID, Phase: start.Phase, Outcome: "succeeded", Head: head,
+		StartedAt: builderproto.FormatTime(time.Now()), EndedAt: builderproto.FormatTime(time.Now()), Stdout: summaryOf(""), Stderr: summaryOf("")}, nil)
+	if <-results; !errors.Is(<-errs, builderproto.ErrFrame) {
+		t.Fatal("an acceptance's exit naming a head was taken")
+	}
+}
+
+// PR 5: a builder that refuses the acceptance (a head other than its own, a checkout or wall it could not make) answers
+// failed, which the run takes as the acceptance not prepared there.
+func TestAnAcceptanceTheBuilderRefusesIsNotPrepared(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = time.Minute })
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	lease, done := runOnFakeBuilder(t, h, b, &waitingBringBack{started: make(chan struct{})}, context.Background())
+	engine := b.next(t).Message.(*builderproto.Start)
+	_ = b.conn.Send(emptyExit(engine.Ref, engine.CommandID), nil)
+	<-done
+	if _, err := lease.Accept(context.Background(), builderproto.Accept{Phase: "accept_twice", Head: strings.Repeat("a", 40)}); err == nil {
+		t.Fatal("an accept of no acceptance phase was sent")
+	}
+	refused := make(chan error, 1)
+	go func() {
+		_, err := lease.Accept(context.Background(), builderproto.Accept{Phase: builderproto.PhaseAccept, Head: strings.Repeat("a", 40)})
+		refused <- err
+	}()
+	accept := b.next(t).Message.(*builderproto.Accept)
+	_ = b.conn.Send(&builderproto.Failed{Ref: accept.Ref, Stage: "accept", Code: "head", Words: "the candidate head is not this builder's"}, nil)
+	if err := <-refused; !errors.Is(err, builderproto.ErrPrepareFailed) || !strings.Contains(err.Error(), "head") {
+		t.Fatalf("a refused acceptance = %v", err)
+	}
+}

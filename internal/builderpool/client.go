@@ -105,7 +105,9 @@ func (c *Client) NoteRecovery(ctx context.Context, recovery builderproto.Recover
 }
 
 type commandState struct {
-	id             string
+	id string
+	// phase is the acceptance phase the command is one of (PR 5), "" for the engine's.
+	phase          string
 	limit          int64
 	stdout, stderr *keptStream
 }
@@ -123,6 +125,8 @@ type clientLease struct {
 	window   *builderproto.Window
 	events   chan builderproto.Message
 	prefix   []string
+	// accepting are the acceptance phases the builder prepared (PR 5), each with its wall's arguments up to "--".
+	accepting map[string][]string
 
 	// What the builder brings back (PR 3): the fetch whose bundle is arriving, the fetches waiting to be applied (one
 	// at a time: the builder sends the next once the last is answered), and the folder the bundles arrive in.
@@ -467,7 +471,7 @@ func (l *clientLease) takeOutput(message *builderproto.Output, body []byte) erro
 	l.mu.Lock()
 	command := l.command
 	l.mu.Unlock()
-	if command == nil || message.CommandID != command.id || len(body) == 0 {
+	if command == nil || message.CommandID != command.id || message.Phase != command.phase || len(body) == 0 {
 		return fmt.Errorf("%w: output for no running command", builderproto.ErrFrame)
 	}
 	stream := command.stdout
@@ -573,6 +577,67 @@ var outcomes = map[supervisor.Outcome]bool{
 // the command's timeout and ExitGrace, or within the wait delay and CancelGrace of a cancel, ends the command here and
 // retires the epoch.
 func (l *clientLease) Run(ctx context.Context, command supervisor.Command) (supervisor.Result, error) {
+	return l.run(ctx, "", l.prefix, command)
+}
+
+// Accept asks the builder for an acceptance phase (PR 5) and waits for its accept_prepared: the phase's checkout at the
+// candidate head and its wall. A builder that refuses it answers ErrPrepareFailed, or ErrBuilderMoved when its machine
+// is going; a lost one ErrBuilderLost.
+func (l *clientLease) Accept(ctx context.Context, accept builderproto.Accept) (builderproto.AcceptPrepared, error) {
+	if !builderproto.AcceptancePhase(accept.Phase) || !commitID(accept.Head) {
+		return builderproto.AcceptPrepared{}, errors.New("an acceptance phase and its candidate head are required")
+	}
+	accept.Ref = l.ref
+	if err := l.conn.Send(&accept, nil); err != nil {
+		return builderproto.AcceptPrepared{}, l.lostErr()
+	}
+	for {
+		select {
+		case message, ok := <-l.events:
+			if !ok {
+				return builderproto.AcceptPrepared{}, l.lostErr()
+			}
+			switch message := message.(type) {
+			case *builderproto.AcceptPrepared:
+				if message.Phase != accept.Phase || message.Checkout == "" || len(message.ArgvPrefix) > 0 && message.ArgvPrefix[len(message.ArgvPrefix)-1] != "--" {
+					return builderproto.AcceptPrepared{}, fmt.Errorf("%w: the builder prepared another phase, no checkout or wall arguments that do not end with --", builderproto.ErrPrepareFailed)
+				}
+				l.mu.Lock()
+				if l.accepting == nil {
+					l.accepting = map[string][]string{}
+				}
+				l.accepting[message.Phase] = append([]string{}, message.ArgvPrefix...)
+				l.mu.Unlock()
+				return *message, nil
+			case *builderproto.Failed:
+				if message.Code == "draining" {
+					// The builder's machine is going: the acceptance runs elsewhere.
+					return builderproto.AcceptPrepared{}, fmt.Errorf("%w: %s at %s", builderproto.ErrBuilderMoved, message.Code, message.Stage)
+				}
+				return builderproto.AcceptPrepared{}, fmt.Errorf("%w: %s %s: %s", builderproto.ErrPrepareFailed, message.Stage, message.Code, message.Words)
+			default:
+				return builderproto.AcceptPrepared{}, fmt.Errorf("%w: a %s frame before accept_prepared", builderproto.ErrFrame, builderproto.TypeOf(message))
+			}
+		case <-ctx.Done():
+			return builderproto.AcceptPrepared{}, context.Cause(ctx)
+		}
+	}
+}
+
+// RunPhase runs one command of an acceptance phase the builder prepared, as Run runs the engine's: its output kept and
+// written to its sinks at exit, checked against the exit's counts.
+func (l *clientLease) RunPhase(ctx context.Context, phase string, command supervisor.Command) (supervisor.Result, error) {
+	l.mu.Lock()
+	prefix, prepared := l.accepting[phase]
+	l.mu.Unlock()
+	if !builderproto.AcceptancePhase(phase) || !prepared {
+		return supervisor.Result{}, fmt.Errorf("the acceptance phase %q is not prepared on the builder", phase)
+	}
+	return l.run(ctx, phase, prefix, command)
+}
+
+// run starts one command of the phase ("" for the engine's) after its wall's arguments.
+func (l *clientLease) run(ctx context.Context, phase string, prefix []string, command supervisor.Command) (supervisor.Result, error) {
 	if len(command.Argv) == 0 || command.Cwd == "" || command.Stdout.Writer == nil || command.Stderr.Writer == nil {
 		return supervisor.Result{}, errors.New("command argv, cwd and evidence sinks are required")
 	}
@@ -584,13 +649,13 @@ func (l *clientLease) Run(ctx context.Context, command supervisor.Command) (supe
 	if waitDelay == 0 {
 		waitDelay = supervisor.DefaultWaitDelay
 	}
-	state := &commandState{id: randomHex(8), limit: limit, stdout: &keptStream{}, stderr: &keptStream{}}
+	state := &commandState{id: randomHex(8), phase: phase, limit: limit, stdout: &keptStream{}, stderr: &keptStream{}}
 	l.mu.Lock()
 	l.command = state
 	l.mu.Unlock()
-	result := supervisor.Result{ExitCode: -1, Argv: append(append([]string{}, l.prefix...), command.Argv...), Cwd: command.Cwd,
+	result := supervisor.Result{ExitCode: -1, Argv: append(append([]string{}, prefix...), command.Argv...), Cwd: command.Cwd,
 		Timeout: command.Timeout, WaitDelay: waitDelay, OutputLimitBytes: limit, StartedAt: time.Now().UTC()}
-	if err := l.conn.Send(&builderproto.Start{Ref: l.ref, CommandID: state.id, Argv: command.Argv, Cwd: command.Cwd, Env: command.Env,
+	if err := l.conn.Send(&builderproto.Start{Ref: l.ref, CommandID: state.id, Phase: phase, Argv: command.Argv, Cwd: command.Cwd, Env: command.Env,
 		TimeoutMS: command.Timeout.Milliseconds(), WaitDelayMS: waitDelay.Milliseconds(), OutputLimitBytes: limit}, nil); err != nil {
 		return result, l.lostErr()
 	}
@@ -612,7 +677,7 @@ func (l *clientLease) Run(ctx context.Context, command supervisor.Command) (supe
 			}
 			switch message := message.(type) {
 			case *builderproto.Started:
-				if message.CommandID != state.id {
+				if message.CommandID != state.id || message.Phase != phase {
 					return result, fmt.Errorf("%w: started for another command", builderproto.ErrFrame)
 				}
 				result.PID, result.ProcessGroupID = message.PID, message.PGID
@@ -620,24 +685,31 @@ func (l *clientLease) Run(ctx context.Context, command supervisor.Command) (supe
 					result.StartedAt = at
 				}
 			case *builderproto.Exit:
-				if message.CommandID != state.id || message.Head != "" && !commitID(message.Head) ||
+				if message.CommandID != state.id || message.Phase != phase || message.Head != "" && (phase != "" || !commitID(message.Head)) ||
 					message.Moved != "" && message.Moved != "spot_interruption" && message.Moved != "terminating" {
 					return result, fmt.Errorf("%w: exit for another command", builderproto.ErrFrame)
 				}
-				// The builder answers exit once its last fetch-back is answered; whatever is still being applied is waited
-				// for, so the run goes on with all of it. A run being stopped waits at most CancelGrace more: then what is
-				// left is given up (refused stale), so a cancel never waits behind another run's setup lease.
-				l.waitApplied(ctx)
-				l.mu.Lock()
-				l.head = message.Head
-				l.mu.Unlock()
+				if phase == "" {
+					// The builder answers exit once its last fetch-back is answered; whatever is still being applied is waited
+					// for, so the run goes on with all of it. A run being stopped waits at most CancelGrace more: then what is
+					// left is given up (refused stale), so a cancel never waits behind another run's setup lease. An
+					// acceptance's command brings nothing back, and names no head.
+					l.waitApplied(ctx)
+					l.mu.Lock()
+					l.head = message.Head
+					l.mu.Unlock()
+				}
 				exit = message
 			case *builderproto.Failed:
 				if message.Code == "draining" {
 					// The builder's machine is going and the command never started there: the run goes on elsewhere.
 					return result, fmt.Errorf("%w: %s at %s", builderproto.ErrBuilderMoved, message.Code, message.Stage)
 				}
-				return result, fmt.Errorf("start the engine's command on the builder: %s %s: %s", message.Stage, message.Code, message.Words)
+				what := "the engine's command"
+				if phase != "" {
+					what = "an acceptance command"
+				}
+				return result, fmt.Errorf("start %s on the builder: %s %s: %s", what, message.Stage, message.Code, message.Words)
 			default:
 				return result, fmt.Errorf("%w: a %s frame while the command runs", builderproto.ErrFrame, builderproto.TypeOf(message))
 			}
@@ -688,15 +760,19 @@ func (l *clientLease) finish(command supervisor.Command, state *commandState, re
 	l.mu.Lock()
 	l.command = nil
 	stdout, stderr := append([]byte(nil), state.stdout.data.Bytes()...), append([]byte(nil), state.stderr.data.Bytes()...)
-	l.output = [2]builderproto.StreamSummary{summary(stdout, state.stdout.truncated), summary(stderr, state.stderr.truncated)}
+	output := [2]builderproto.StreamSummary{summary(stdout, state.stdout.truncated), summary(stderr, state.stderr.truncated)}
+	if state.phase == "" {
+		// Output answers the engine's command's streams; an acceptance's are its own evidence.
+		l.output = output
+	}
 	l.mu.Unlock()
 	if result.EndedAt.IsZero() {
 		result.EndedAt = time.Now().UTC()
 	}
 	result.StdoutTruncated, result.StderrTruncated = state.stdout.truncated, state.stderr.truncated
 	var incomplete error
-	if exit != nil && (exit.Stdout.Bytes != int64(len(stdout)) || exit.Stdout.SHA256 != l.output[0].SHA256 ||
-		exit.Stderr.Bytes != int64(len(stderr)) || exit.Stderr.SHA256 != l.output[1].SHA256) {
+	if exit != nil && (exit.Stdout.Bytes != int64(len(stdout)) || exit.Stdout.SHA256 != output[0].SHA256 ||
+		exit.Stderr.Bytes != int64(len(stderr)) || exit.Stderr.SHA256 != output[1].SHA256) {
 		incomplete = fmt.Errorf("%w: the output that arrived is not what the builder's exit counted", builderproto.ErrOutputIncomplete)
 	}
 	stdoutRef, err := command.Stdout.Writer.WriteBytes(command.Stdout.Name, command.Stdout.Kind, stdout)
