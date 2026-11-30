@@ -168,3 +168,6 @@ func FailAttemptLedgerReadsForTests() func() {
 	readAttemptEvents = func(eventSnapshotter) ([]ledger.Event, error) { return nil, errors.New("the ledger does not read") }
 	return func() { readAttemptEvents = old }
 }
+
+// LedgerPath answers the run's ledger file.
+func (f *DispatchFixture) LedgerPath() string { return f.fixture.ledgerPath }

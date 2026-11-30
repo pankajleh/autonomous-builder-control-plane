@@ -430,3 +430,53 @@ func TestAStartedBundleAppliesWithinItsBound(t *testing.T) {
 		t.Fatalf("the run's own repository was fetched into after its lease ended: %s", got)
 	}
 }
+
+// PR 6: an open-model build's relay log comes back as appends of kind relay, to <codex_home>/relay-logs/<run>.log
+// (relay-logs made 0700); each dispatch's log goes on after what an earlier dispatch's left in the run's one file (a
+// recovery on another builder), checked at its own offsets; any other name, and a relay append of a run that has no
+// relay log, are refused.
+func TestARelayLogComesBackToTheRunsOneFileAfterAnyEarlierDispatchs(t *testing.T) {
+	f := newBringBackFixture(t)
+	codexHome := filepath.Join(f.dir, "lanes-deepseek")
+	if err := os.Mkdir(codexHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	relayOf := func(name string, offset, size int64, prefix []byte) builderproto.Append {
+		return builderproto.Append{Kind: builderproto.AppendRelay, Name: name, Offset: offset, Size: size, PrefixSHA256: digestHex(prefix)}
+	}
+	one, two := []byte("line 1 of builder a\n"), []byte("line 2 of builder a\n")
+	if err := f.b.Append(relayOf(builderproto.RelayLogName, 0, int64(len(one)), nil), one); err == nil {
+		t.Fatal("a relay append of a run with no relay log was taken")
+	}
+	f.b = newRemoteBringBack(f.w)
+	f.b.relayLog = filepath.Join(codexHome, "relay-logs", f.w.runID+".log")
+	if err := f.b.Append(relayOf(builderproto.RelayLogName, 0, int64(len(one)), nil), one); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.b.Append(relayOf(builderproto.RelayLogName, int64(len(one)), int64(len(one)+len(two)), one), two); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(filepath.Dir(f.b.relayLog)); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("relay-logs: %v %v", info, err)
+	}
+	if err := f.b.Append(relayOf("relay.log.1", 0, 2, nil), []byte("x\n")); err == nil {
+		t.Fatal("a relay append of another name was taken")
+	}
+	// The next dispatch (another builder): its own offsets, after what the first left.
+	next := newRemoteBringBack(f.w)
+	next.relayLog = f.b.relayLog
+	three := []byte("line 1 of builder b\n")
+	if err := next.Append(relayOf(builderproto.RelayLogName, 0, int64(len(three)), nil), three); err != nil {
+		t.Fatal(err)
+	}
+	four := []byte("line 2 of builder b\n")
+	if err := next.Append(relayOf(builderproto.RelayLogName, 1, 100, three[:1]), four); err == nil {
+		t.Fatal("a relay append not at its file's size was taken")
+	}
+	if data, _ := os.ReadFile(f.b.relayLog); string(data) != string(one)+string(two)+string(three) {
+		t.Fatalf("the run's relay log = %q", data)
+	}
+	if info, _ := os.Stat(f.b.relayLog); info.Mode().Perm() != 0o600 {
+		t.Fatalf("the run's relay log is %v", info.Mode())
+	}
+}

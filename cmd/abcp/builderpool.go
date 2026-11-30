@@ -37,7 +37,7 @@ func startBuilderPool(ctx context.Context, path, serviceRoot string, wall *runct
 		return notReady("the build wall is not ready: a builder's wall is compared with it")
 	}
 	ralphex := []builderproto.Binary{}
-	for _, binary := range admissions.PooledRalphex(pool.File.Lanes) {
+	for _, binary := range admissions.PooledRalphex(pool.File.Lanes, pool.File.OpenModels) {
 		ralphex = append(ralphex, builderproto.Binary{Path: binary.Path, SHA256: binary.SHA256})
 	}
 	server, err := builderpool.Start(ctx, builderpool.Config{
@@ -58,7 +58,7 @@ func startBuilderPool(ctx context.Context, path, serviceRoot string, wall *runct
 		admissions.SetBuilderDispatchSocket(builderpool.SocketPath(serviceRoot))
 		if pool.File.PreferBuilder {
 			admissions.SetBuilderPreference(func(candidate runctl.BuilderCandidate) bool {
-				return server.Dispatches(candidate.Lane, candidate.Account, candidate.Task)
+				return server.Dispatches(poolCandidate(candidate))
 			})
 		}
 		if pool.File.AcceptOnBuilders {
@@ -67,6 +67,12 @@ func startBuilderPool(ctx context.Context, path, serviceRoot string, wall *runct
 		}
 	}
 	return server
+}
+
+// poolCandidate is a run abcp run could dispatch as serve's lists compare it: its engine lane or its open model (PR 6),
+// and whom and what it is for.
+func poolCandidate(candidate runctl.BuilderCandidate) builderpool.Candidate {
+	return builderpool.Candidate{Lane: candidate.Lane, Provider: candidate.Provider, Model: candidate.Model, Account: candidate.Account, Task: candidate.Task}
 }
 
 // ownerCheck proves the process pid is the one run runID's active owner lease ownerLeaseID names, by its PID, start

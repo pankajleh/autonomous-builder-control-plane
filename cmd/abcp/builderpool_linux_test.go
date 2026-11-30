@@ -404,7 +404,7 @@ func TestAReadThatFailedIsNotKeptAsARunsEligibility(t *testing.T) {
 		}
 		return runctl.BuilderCandidate{Lane: "codex-api"}, nil
 	}
-	eligible := builderEligible(facts, func(lane, _, _ string) bool { return lane == "codex-api" })
+	eligible := builderEligible(facts, func(candidate runctl.BuilderCandidate) bool { return candidate.Lane == "codex-api" })
 	if eligible("run-1") || !eligible("run-1") || !eligible("run-1") || reads != 2 {
 		t.Fatalf("eligibility after a failed read: %d reads", reads)
 	}
@@ -414,7 +414,7 @@ func TestAReadThatFailedIsNotKeptAsARunsEligibility(t *testing.T) {
 		finals++
 		_, err := runctl.BuilderCandidateOf(authority.Manifest{Worktree: authority.WorktreePolicy{Enabled: true}, ExactEdit: &authority.ExactEditManifest{}}, "", nil)
 		return runctl.BuilderCandidate{}, err
-	}, func(string, string, string) bool { return true })
+	}, func(runctl.BuilderCandidate) bool { return true })
 	if final("run-2") || final("run-2") || finals != 1 {
 		t.Fatalf("a final answer read %d times", finals)
 	}

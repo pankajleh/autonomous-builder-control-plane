@@ -523,7 +523,10 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 	// provider asked when the manifest says so, and the model's Codex home
 	// written. A provider that cannot take the build by its start deadline
 	// fails it here, or leaves it to start on the manifest's fallback; once
-	// Ralphex runs, the engine never changes.
+	// Ralphex runs, the engine never changes. With builders (PR 6) it is
+	// readied the same way, on df-live-1, before a builder is reserved, so a
+	// run waiting for its model never holds a builder slot; its relay waits
+	// until the run knows where its engine runs.
 	var openModel *openmodel.Start
 	var openModelUnavailable *openmodel.UnavailableError
 	defer func() {
@@ -531,6 +534,18 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 			runErr = errors.Join(runErr, openModel.Release())
 		}
 	}()
+	// takeModelAgain takes an open-model run's model slot again before its next attempt's slot (PR 6): R3's attempt and a
+	// recovery (PR 4) wait for their model as the first attempt does, before a builder is reserved or kept.
+	takeModelAgain := func() error {
+		if openModel != nil || r.governed.Executor().Provider == nil {
+			return nil
+		}
+		var err error
+		openModel, openModelUnavailable, err = r.beginOpenModel(ctx)
+		return err
+	}
+	// onFallback: the open-model run starts on its fallback, the controller's own sign-in, which never goes to a builder.
+	onFallback := func() bool { return openModel == nil && openModelUnavailable != nil }
 	// A dispatchable run's first slot may be a builder's (builder pool, docs/plans/builder-pool-protocol.md §6.1): a
 	// local slot when one is free, else a builder lease. Every later attempt, and every other run, is local.
 	var builderLease builderproto.Lease
@@ -561,9 +576,13 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 	var dispatchParallel int
 	var dispatchCandidate BuilderCandidate
 	slotAgain := func() error {
+		// An open-model run's model slot first (PR 6); on its fallback, it waits for a local slot only.
+		if err := takeModelAgain(); err != nil {
+			return err
+		}
 		// Past the moves a run may make (MaxBuilderMoves), its next attempt waits for a local slot only: no builder's word
 		// can send it round the pool for ever (PR 4).
-		if moves, err := r.builderMoves(); err != nil || moves > maxBuilderMoves {
+		if moves, err := r.builderMoves(); err != nil || moves > maxBuilderMoves || onFallback() {
 			acquired, err := acquireExecutionSlots(ctx, r.governed.Repository().Path, max(dispatchParallel, 1), !r.governed.Worktree().Enabled)
 			if err != nil {
 				return fmt.Errorf("acquire run slot: %w", err)
@@ -590,7 +609,9 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 		if parallel == 0 {
 			parallel = 1
 		}
-		dispatch := firstLease && r.builders != nil && openModel == nil && openModelUnavailable == nil
+		// An open-model run may go to a builder on its provider (PR 6), its model's slot held here already; on its fallback
+		// it stays here.
+		dispatch := firstLease && r.builders != nil && !onFallback()
 		firstLease = false
 		var candidate BuilderCandidate
 		if dispatch {
@@ -786,9 +807,22 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 			startFrom = domain.StateRetrying
 			// The run slot, the open-model engine's build slot and (for an unwalled run) the repository execution lease
 			// are taken again, as for the first attempt; a walled run needs no lease past its setup. A remote run keeps
-			// its builder slot: its fresh attempt goes through the same dispatch (builder pool PR 3).
+			// its builder slot: its fresh attempt goes through the same dispatch (builder pool PR 3). An open-model one
+			// takes its model's slot again first (PR 6), and one whose provider is unavailable now starts on its fallback
+			// here, the builder given back; one that fails to start fails as it would here.
 			if builderLease != nil {
-				// Nothing to take again.
+				if err := takeModelAgain(); err != nil {
+					return r.fail(ctx, result, startFrom, "ralphex-adapter", err, nil)
+				}
+				if onFallback() {
+					releaseBuilder()
+					preparedLease, preparedHead = nil, ""
+					acquired, err := acquireExecutionSlots(ctx, r.governed.Repository().Path, max(dispatchParallel, 1), !r.governed.Worktree().Enabled)
+					if err != nil {
+						return r.fail(ctx, result, startFrom, "ralphex-adapter", fmt.Errorf("acquire run slot: %w", err), nil)
+					}
+					slots = acquired
+				}
 			} else if err := acquireLease(); err != nil {
 				return r.fail(ctx, result, startFrom, "ralphex-adapter", err, nil)
 			}
@@ -894,8 +928,7 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 				return r.fail(ctx, result, startFrom, "build-wall", err, nil)
 			}
 		}
-		openModelEvidence, err := r.applyOpenModel(configDir, &invocation, openModel, openModelUnavailable)
-		if err != nil {
+		if err := r.applyOpenModel(configDir, &invocation, openModel, openModelUnavailable); err != nil {
 			return r.fail(ctx, result, startFrom, "open-model-engine", err, nil)
 		}
 		argv, err := invocation.Argv()
@@ -921,10 +954,8 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 				startEvidence[RecoveryOfKey] = recoveryOf
 			}
 		}
-		if openModelEvidence != nil {
-			startEvidence["open_model"] = openModelEvidence
-		}
 		if openModel != nil {
+			// The provider's key as <ID>_API_KEY and CODEX_HOME: on a builder, in the start frame's environment only (PR 6).
 			environment = openModel.Environment(environment)
 		}
 		if lane != nil {
@@ -943,7 +974,7 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 		for walled != nil && builderLease != nil {
 			var prepareErr error
 			if preparedLease == builderLease {
-				spec, streams, err := walled.dispatchSpec(ctx, r.governed, configDir, engine, builderSignIn, nil)
+				spec, streams, err := walled.dispatchSpec(ctx, r.governed, configDir, engine, builderSignIn, nil, openModel)
 				if err != nil {
 					return r.fail(ctx, result, startFrom, "build-wall", err, nil)
 				}
@@ -959,7 +990,7 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 						return r.fail(ctx, result, startFrom, "build-wall", err, nil)
 					}
 				}
-				spec, streams, err := walled.dispatchSpec(ctx, r.governed, configDir, engine, builderSignIn, resume)
+				spec, streams, err := walled.dispatchSpec(ctx, r.governed, configDir, engine, builderSignIn, resume, openModel)
 				if err != nil {
 					return r.fail(ctx, result, startFrom, "build-wall", err, nil)
 				}
@@ -1006,6 +1037,10 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 					}
 				}
 				remote = newRemoteBringBack(walled)
+				if openModel != nil {
+					// The builder's relay log comes back beside the model's other homes, never shown to a build (PR 6).
+					remote.relayLog = openModelRelayLog(openModel.Provider, r.governed.RunID())
+				}
 				remote.seed(dispatchedResume)
 				builderLease.SetBringBack(remote)
 				preparedLease, preparedHead = builderLease, ""
@@ -1064,6 +1099,20 @@ func (r *Runner) Run(ctx context.Context) (result Result, runErr error) {
 		}
 		if attempt > 1 {
 			startEvidence["retained_worktree_removed"] = true
+		}
+		// Where the engine runs is known now (PR 6): an open-model build on a builder runs through that builder's own relay,
+		// its Codex home the builder's; one here starts its relay here. Its evidence names where.
+		if openModel != nil {
+			if walled != nil && builderLease != nil {
+				if err := onBuilderOpenModel(openModel, prepared, remote.relayLog); err != nil {
+					return r.failOnBuilder(ctx, result, startFrom, err, nil)
+				}
+			} else if err := openModel.StartRelay(); err != nil {
+				return r.fail(ctx, result, startFrom, "open-model-engine", err, nil)
+			}
+		}
+		if openModelEvidence := r.openModelEvidence(openModel, openModelUnavailable); openModelEvidence != nil {
+			startEvidence["open_model"] = openModelEvidence
 		}
 		if err := r.transition(ctx, startFrom, domain.StateExecutionStarting, "governed-runner", startEvidence, nil); err != nil {
 			return result, err
@@ -1561,6 +1610,9 @@ func (r *Runner) beginOpenModel(ctx context.Context) (*openmodel.Start, *openmod
 	provider := *policy.Provider
 	options := r.openModelOptions
 	options.Run = r.governed.RunID()
+	// A run that may go to a builder readies its engine without its relay (PR 6): it starts here once the run knows its
+	// engine runs here, and a builder serves its own otherwise.
+	options.DeferRelay = options.DeferRelay || r.builders != nil
 	start, err := openmodel.Begin(ctx, provider, policy.TaskModel, options)
 	if err != nil {
 		var unavailable *openmodel.UnavailableError
@@ -1572,28 +1624,24 @@ func (r *Runner) beginOpenModel(ctx context.Context) (*openmodel.Start, *openmod
 	return start, nil, nil
 }
 
-// applyOpenModel sets a readied open-model build's invocation and answers what
-// its start records: the provider's id for the task and the review, at the
-// manifest's levels or else the model's default (a part with no level gets a
-// Ralphex configuration that sends none); or, when the provider could not
-// take it, the fallback's models and levels on the controller's own Codex.
-func (r *Runner) applyOpenModel(configDir string, invocation *ralphex.Invocation, start *openmodel.Start, unavailable *openmodel.UnavailableError) (map[string]any, error) {
+// applyOpenModel sets a readied open-model build's invocation: the provider's
+// id for the task and the review, at the manifest's levels or else the model's
+// default (a part with no level gets a Ralphex configuration that sends none);
+// or, when the provider could not take it, the fallback's models and levels on
+// the controller's own Codex.
+func (r *Runner) applyOpenModel(configDir string, invocation *ralphex.Invocation, start *openmodel.Start, unavailable *openmodel.UnavailableError) error {
 	policy := r.governed.Executor()
 	if policy.Provider == nil {
-		return nil, nil
+		return nil
 	}
 	if start == nil {
 		if unavailable == nil || policy.Provider.Fallback == nil {
-			return nil, errors.New("OPEN_MODEL_ENGINE_UNAVAILABLE: the open-model engine was not readied")
+			return errors.New("OPEN_MODEL_ENGINE_UNAVAILABLE: the open-model engine was not readied")
 		}
-		fallback := *policy.Provider.Fallback
-		if fallback.ReviewModel == "" {
-			// Ralphex would otherwise review on its own default model.
-			fallback.ReviewModel = fallback.TaskModel
-		}
+		fallback := openModelFallback(*policy.Provider.Fallback)
 		invocation.TaskModel, invocation.TaskEffort = fallback.TaskModel, fallback.TaskEffort
 		invocation.ReviewModel, invocation.ReviewEffort = fallback.ReviewModel, fallback.ReviewEffort
-		return openmodel.FallbackEvidence(*policy.Provider, policy.TaskModel, fallback, unavailable), nil
+		return nil
 	}
 	invocation.TaskModel, invocation.ReviewModel = start.Model.ID, start.Model.ID
 	invocation.TaskEffort, invocation.ReviewEffort = start.Model.Effort(policy.TaskEffort), start.Model.Effort(policy.ReviewEffort)
@@ -1601,10 +1649,35 @@ func (r *Runner) applyOpenModel(configDir string, invocation *ralphex.Invocation
 		// Ralphex's own default level (high) would otherwise reach Codex for a
 		// part that names none; an empty one sends none.
 		if err := appendRalphexConfig(configDir, "codex_reasoning_effort ="); err != nil {
-			return nil, fmt.Errorf("write the Ralphex configuration for %s: %w", start.Model.Name, err)
+			return fmt.Errorf("write the Ralphex configuration for %s: %w", start.Model.Name, err)
 		}
 	}
-	return start.Evidence(), nil
+	return nil
+}
+
+// openModelFallback is the fallback as Ralphex runs it: its review on its task's model when it names none, or Ralphex
+// would review on its own default model.
+func openModelFallback(fallback openmodel.Fallback) openmodel.Fallback {
+	if fallback.ReviewModel == "" {
+		fallback.ReviewModel = fallback.TaskModel
+	}
+	return fallback
+}
+
+// openModelEvidence answers what an open-model build's start records, once the run knows where its engine runs (PR 6):
+// the provider, model and configuration it runs on (on a builder, the builder's relay and config.toml), never the key;
+// or, on the fallback, the provider it was meant for and why not.
+func (r *Runner) openModelEvidence(start *openmodel.Start, unavailable *openmodel.UnavailableError) map[string]any {
+	policy := r.governed.Executor()
+	switch {
+	case policy.Provider == nil:
+		return nil
+	case start != nil:
+		return start.Evidence()
+	case unavailable != nil && policy.Provider.Fallback != nil:
+		return openmodel.FallbackEvidence(*policy.Provider, policy.TaskModel, openModelFallback(*policy.Provider.Fallback), unavailable)
+	}
+	return nil
 }
 
 // appendRalphexConfig adds one "key = value" line to the isolated Ralphex configuration file (<config-dir>/config),

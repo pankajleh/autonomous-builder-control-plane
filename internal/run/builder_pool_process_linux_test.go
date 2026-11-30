@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -438,6 +439,12 @@ type realBuilder struct {
 
 func startRealPool(t *testing.T, script string) *realPool {
 	t.Helper()
+	return startRealPoolWith(t, script, nil)
+}
+
+// startRealPoolWith is startRealPool with a last change to serve's pool.
+func startRealPoolWith(t *testing.T, script string, edit func(*builderpool.Config)) *realPool {
+	t.Helper()
 	bwrap := requireRealBwrap(t)
 	bin := buildAbcp(t, shortTemp(t, "abcp-bin"))
 	t.Setenv("PATH", "/usr/bin:/bin")
@@ -471,14 +478,18 @@ func startRealPool(t *testing.T, script string) *realPool {
 	serveRoot := shortTemp(t, "bpp")
 	p.listen = freeLoopback(t)
 	p.serveLog = &syncBuffer{}
-	p.server, err = builderpool.Start(context.Background(), builderpool.Config{
+	config := builderpool.Config{
 		Pool: builderpool.Pool{File: builderpool.PoolFileV1{SchemaVersion: 1, Listen: p.listen, AllowedPeers: []string{"127.0.0.0/8"}, MaxBuilders: 3, SlotsPerBuilder: 2,
 			Lanes: []string{"codex-api"}, SyncManifestFile: p.manifest}, Key: key, KeySHA256: p.pin, Credentials: [][]byte{[]byte(poolCredential)}, Peers: peers},
 		Root: filepath.Join(serveRoot, builderpool.FolderName), Dispatch: true, Log: p.serveLog,
 		Facts:      func(context.Context) (builderproto.Facts, error) { return facts, nil },
 		OwnerCheck: func(string, string, int) error { return nil },
 		Timing:     builderpool.Timing{Hello: 10 * time.Second, Heartbeat: time.Second, LostAfter: 3 * time.Second, FactsEvery: time.Hour},
-	})
+	}
+	if edit != nil {
+		edit(&config)
+	}
+	p.server, err = builderpool.Start(context.Background(), config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -799,6 +810,52 @@ echo "ACCEPTED in $PWD"`, p.base.Builds, runFolder, runctl.LaneKeyForTests, tool
 	if after := listing(t, tools); after != toolsBefore {
 		t.Fatalf("the shared tool folder changed:\nbefore %s\nafter %s", toolsBefore, after)
 	}
+	waitFor(t, func() bool {
+		entries, _ := os.ReadDir(b.builds)
+		return len(entries) == 0
+	}, b.log.String)
+}
+
+// PR 6 with a real builder (Stream B's review): an open-model run's relay is served by the real abcp builder process,
+// beside the wall and never inside it, on the builder's own 127.0.0.1; the engine inside its bubblewrap wall reaches it
+// at the address its Codex home names (the wall keeps the host's network), and through it the provider, with the
+// model's fix and Codex's key. The key reached the builder only in the start frame: nothing of the builder's holds it.
+// The relay's log comes back to df-live-1, and the run is accepted.
+func TestARealBuilderServesAnOpenModelRunsRelayBesideItsWall(t *testing.T) {
+	needCurl(t)
+	fake := &deepseekFake{}
+	server := httptest.NewServer(fake)
+	defer server.Close()
+	p := startRealPoolWith(t, engineScript(throughTheRelay("")+committingEngine), openModelsPooled)
+	b := p.start("i-0123456789abcdef0")
+	edit, provider := openModelRun(t, server.URL+"/v1", nil, func(m *authority.Manifest) {
+		m.Ralphex.BinaryPath, m.Ralphex.BinarySHA256 = p.base.Ralphex, digestOf(t, p.base.Ralphex)
+	})
+	f := p.base.Another(t, "run-open-real", "", edit)
+	result := p.wait(p.run(f, nil), f)
+	if !result.Accepted() {
+		stdout, _ := os.ReadFile(result.Ralphex.StdoutRef.URI)
+		stderr, _ := os.ReadFile(result.Ralphex.StderrRef.URI)
+		t.Fatalf("an open-model run on a real builder = %s %q\n%s\n%s\nserve:\n%s\nbuilder:\n%s", result.State, result.FailureReason, stdout, stderr, p.serveLog, b.log)
+	}
+	fake.mu.Lock()
+	bodies, keys := append([]string(nil), fake.bodies...), append([]string(nil), fake.keys...)
+	fake.mu.Unlock()
+	if len(bodies) != 1 || bodies[0] != `{"model":"deepseek-v4.1-flash","input":[{"type":"reasoning","id":"rs_1","summary":[]}],"stream":true}` || keys[0] != "Bearer "+deepseekKey {
+		t.Fatalf("the provider got %q with %q", bodies, keys)
+	}
+	starts := startsOf(f.Events(t))
+	if len(starts) != 1 || runsOn(starts[0])["kind"] != "builder" {
+		t.Fatalf("starts = %v", starts)
+	}
+	_, relay := openModelOf(starts[0])
+	if address, _ := relay["address"].(string); !strings.HasPrefix(address, "127.0.0.1:") || relay["on"] != "builder" {
+		t.Fatalf("the start's relay = %v", relay)
+	}
+	if logged, err := os.ReadFile(filepath.Join(provider.CodexHome, "relay-logs", f.RunID()+".log")); err != nil || !strings.Contains(string(logged), "POST /v1/responses model=deepseek-v4.1-flash status=200") {
+		t.Fatalf("the mirrored relay log = %q %v", logged, err)
+	}
+	noSecretIn(t, deepseekKey, []string{p.serveLog.String(), b.log.String()}, b.builds, b.runtime, b.state)
 	waitFor(t, func() bool {
 		entries, _ := os.ReadDir(b.builds)
 		return len(entries) == 0
