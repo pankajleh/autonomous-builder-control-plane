@@ -852,13 +852,15 @@ func TestWithoutAcksTheBuilderRemovesEverythingAndReconnects(t *testing.T) {
 	config.Timing.ControllerGone, config.Timing.Heartbeat = 300*time.Millisecond, 50*time.Millisecond
 	s := serveBuilder(t, config, nil)
 	f := s.next(t)
-	f.silent.Store(true)
 	j := newJob(t, w, "run-1")
 	f.send(j)
 	expect[*builderproto.Prepared](f)
 	_ = f.conn.Send(w.start(j.spec), nil)
 	expect[*builderproto.Started](f)
-	// No ack comes: the controller is gone, the command stops, the folder goes, and the builder connects again.
+	// From here no ack comes: the controller is gone, the command stops, the folder goes, and the builder connects again.
+	// The acks stop only once the command runs: silenced from the start, a prepare slower than ControllerGone on a loaded
+	// machine closed the connection before prepared came (14 of 30 runs failed under load on main).
+	f.silent.Store(true)
 	again := s.next(t)
 	again.conn.Close()
 	for _, gone := range []string{j.spec.RunFolder, filepath.Join(w.state, "runs", runKey("run-1"))} {
