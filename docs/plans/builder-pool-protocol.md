@@ -1686,18 +1686,23 @@ acceptance runs on df-live-1 exactly as before.
   `git worktree add --detach` checkout), the remote removed, no alternates. **Decision: from the shadow, not the run's
   repository:** Git never runs in the build's repository outside a wall, and the shadow's objects are the ones that
   came back.
-- **The wall** (`WallWorkspace.AcceptWall`, `Wall.Args` with `ToolOverlays`): the phase's folder writable at its own
-  path (its `home` shown as the wall file's home, its `tmp` as `/tmp`), the system read-only, **each tools and libraries
-  folder as an overlay of its own for the process** (`--overlay-src <folder> --tmp-overlay <folder>`; a tool that is a
-  file stays read-only), and nothing else: no engine sign-in, sessions, Ralphex or its settings, read paths or plan.
-  It is started once (`Wall.Check`). Its evidence adds `tool_overlays` (an engine's is unchanged).
-  - **Why overlays (Stream B's review):** the development template's `pnpm install --offline --store-dir …/store/v10`
-    may write the store's index, and corepack writes its cache; both are tools, read-only in a wall. A write goes to a
-    tmpfs that goes when the command ends; the shared store is never written, and every acceptance starts from it as
-    it is. One command (the template's `bash -lc`) installs and tests, so what it wrote lasts as long as it is used.
-  - Bubblewrap's overlays need an unprivileged overlayfs (kernel 5.11 or later, bubblewrap 0.8 or later; the builders
-    have 0.9.0). A builder where they do not start refuses the acceptance at prepare (`failed` `wall`), and the run
-    accepts here (§15.5).
+- **The wall** (`WallWorkspace.AcceptWall`, `Wall.Args`): the phase's folder writable at its own path (its `home`
+  shown as the wall file's home, its `tmp` as `/tmp`), **the system, tools and libraries read-only, exactly as the
+  engine's wall binds them**, and nothing else: no engine sign-in, sessions, Ralphex or its settings, read paths or
+  plan. It is started once (`Wall.Check`); its evidence is a wall's as for the engine's.
+  - **The tools stay read-only (Stream B's review asked about pnpm's store).** A per-run overlay of a tool folder needs
+    bubblewrap's overlay options (`--overlay-src`, `--tmp-overlay`), which came after 0.9.0, the version on df-live-1
+    and in the builder images: a first cut that used them was refused there (`bwrap: Unknown option --overlay-src`),
+    so every acceptance fell back here. So a command that must write into a tool folder, as pnpm writing its shared
+    store (`pnpm install --offline --store-dir …/store/v10`) or corepack its cache, **fails visibly on a builder**
+    (its command's exit and stderr, `FAILED`), never silently. Such a template's acceptance would need a writable
+    store of its own (in the checkout, or the phase's folder) before its runs are accepted on builders.
+  - **Which runs that touches (§5.8's template): none today.** The development template
+    (`deploy/local-integration/abcp-config/manifest-template-development.json`, profile `repo-c-development-v1`) names
+    `executor: codex` and no engine lane: it builds with the server's own Codex sign-in. `BuilderCandidateOf` keeps a
+    run with no engine lane local ("no engine lane"), and the pool's lanes are `claude-api` and `codex-api` only, so its
+    runs never reach a builder and their acceptance stays on df-live-1, where the store is writable. It would matter
+    only if that profile were moved to a pooled API-key lane.
 - **Its commands** (`start` with the phase) are refused (`failed`, `stage: start`, `code: refused`, the dispatch kept)
   unless: of the phase under way (one phase at a time); the working folder in the phase's checkout; `argv[0]` a path the
   wall shows (in the phase's folder, the system, the tools or the libraries, or behind one of the system's links such
@@ -1762,8 +1767,7 @@ acceptance runs on df-live-1 exactly as before.
   that climbs out, Ralphex in an acceptance phase or with no phase once acceptance began, a phase not under way, a tool
   the wall does not show, a name on no folder it shows, the lane's key, the engine's home, a home outside the phase and
   a `PATH` folder it lacks each refused, the dispatch going on; an acceptance folder removed at restart only with its
-  run's mark; a Spot notice stopping an acceptance command (`moved`), the next refused `draining`; the wall's overlays
-  and their evidence; the acceptance's placed runner (its folders, the Git reads' `TMPDIR`, `runs_on`, the names, the
+  run's mark; a Spot notice stopping an acceptance command (`moved`), the next refused `draining`; the acceptance's placed runner (its folders, the Git reads' `TMPDIR`, `runs_on`, the names, the
   `-local` names); `gitexec.Key`; the pool file's `accept_on_builders` without dispatch refused and the ready line;
   `--builder-accept` given to every launched run only with the setting and the socket; `abcp run --builder-accept`
   without the socket refused.
@@ -1776,13 +1780,13 @@ acceptance runs on df-live-1 exactly as before.
   counted, both runs' evidence kept under their names; R5's second run on the same builder in a folder of its own.
 - Two processes (the real `abcp builder`, bubblewrap): an acceptance command in the acceptance's own wall, the build's
   work in its checkout, the run's folder, the engine's sign-in, Ralphex's settings and the lane's key not in it, and a
-  write under a tool folder taken by the overlay while the shared folder stays as it was (standing in for pnpm's store
-  index: the test machine has no pnpm store). Skipped where bubblewrap is not installed, as the other two-process tests.
+  write into a tool folder failing inside the wall (read-only) with the shared folder unchanged afterwards; the run is
+  accepted. Skipped where bubblewrap is not installed, as the other two-process tests.
 
 ### 15.8 Left for review, and for later
 
-- **The overlays have not run in this PR's own checks** (no bubblewrap where they were written); the two-process test
-  above is what proves them on a builder image, with a real `pnpm install --offline` in the QA batch (§5.8, 7).
+- **A writable store for a template whose acceptance writes into a tool folder**, should one ever be dispatched (above):
+  a later change, with the template's own store, or overlays once the hosts' bubblewrap has them.
 - **The local acceptance is still unwalled** (Stream B's review): walling it the same way is a later step.
 - **Room on a builder:** an acceptance adds a second checkout and its `node_modules` per slot, and holds the lease
   longer; the QA batch records each builder's free memory and disk.
