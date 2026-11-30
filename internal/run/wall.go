@@ -113,12 +113,6 @@ type WallSpec struct {
 	ReadOnly []string
 	// Mounts follow, in order: the engine's sign-in file and session folder, ABCP's settings for the run.
 	Mounts []WallMount
-	// ToolOverlays shows each folder of the tools and the libraries as an overlay of its own for the wall's process
-	// (bubblewrap's --overlay-src and --tmp-overlay) instead of read-only: a write inside goes to a tmpfs that goes when
-	// the process ends, and the shared folder is never written. For an acceptance's wall on a builder (builder pool
-	// PR 5), whose pnpm install may write pnpm's store and corepack its cache, as they do on df-live-1 where acceptance
-	// runs unwalled. A tool that is a file stays read-only.
-	ToolOverlays bool
 }
 
 // LoadBuildWall reads and checks the wall file: a private regular file of this user, every path in it real, the
@@ -409,12 +403,6 @@ func (w *Wall) Args(spec WallSpec) ([]string, error) {
 	args = append(args, w.systemArgs()...)
 	args = append(args, "--proc", "/proc", "--dev", "/dev", "--bind", spec.Tmp, "/tmp", "--bind", spec.Home, w.file.Home)
 	for _, path := range append(append([]string{}, w.file.Tools...), w.file.Libraries...) {
-		if spec.ToolOverlays {
-			if info, err := os.Stat(path); err == nil && info.IsDir() {
-				args = append(args, "--overlay-src", path, "--tmp-overlay", path)
-				continue
-			}
-		}
 		args = append(args, "--ro-bind", path, path)
 	}
 	args = append(args, "--bind", spec.RunFolder, spec.RunFolder)
@@ -582,26 +570,18 @@ exit $status`
 func (w *Wall) Evidence(wallArgs []string) map[string]any {
 	data, _ := json.Marshal(wallArgs)
 	sum := sha256.Sum256(data)
-	binds, overlays := 0, 0
+	binds := 0
 	for _, arg := range wallArgs {
-		switch arg {
-		case "--bind", "--ro-bind":
+		if arg == "--bind" || arg == "--ro-bind" {
 			binds++
-		case "--tmp-overlay":
-			overlays++
 		}
 	}
-	evidence := map[string]any{
+	return map[string]any{
 		"kind": BuildIsolationKindV1, "bwrap": w.file.Bwrap, "bwrap_version": w.version, "bwrap_sha256": w.bwrapSHA256,
 		"wall_file_sha256": w.sha256, "binds_sha256": hex.EncodeToString(sum[:]), "binds": binds,
 		"namespaces": []string{"pid", "ipc", "uts", "cgroup", "mount", "user"}, "network": "host",
 		"capabilities": "none",
 	}
-	if overlays > 0 {
-		// Only an acceptance's wall on a builder has them (ToolOverlays): an engine's evidence is as it was.
-		evidence["tool_overlays"] = overlays
-	}
-	return evidence
 }
 
 type limitWriter struct {

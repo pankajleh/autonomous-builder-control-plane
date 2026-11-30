@@ -125,45 +125,6 @@ func TestTheWallsArgumentsShowABuildItsOwnFoldersAndTheSharedOnesReadOnly(t *tes
 	}
 }
 
-// PR 5: an acceptance's wall on a builder shows each folder of the tools and libraries as an overlay of its own for its
-// process, so a write there (pnpm's store, corepack's cache) never reaches the shared folder; a tool that is a file
-// stays read-only, and the evidence counts the overlays. An engine's wall has none.
-func TestAnAcceptancesWallShowsTheToolFoldersAsOverlaysOfItsOwn(t *testing.T) {
-	file := ""
-	wall, dirs, err := writeTestWall(t, "", func(f *BuildWallFileV1) {
-		file = filepath.Join(filepath.Dir(f.Home), "tool-file")
-		writeTestFile(t, file, []byte("x"), 0o600)
-		f.Tools = append(f.Tools, file)
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	spec := testWallSpec(t, wall, "admission-3")
-	spec.ToolOverlays = true
-	args, err := wall.Args(spec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	joined := strings.Join(args, " ")
-	for _, want := range []string{"--overlay-src " + dirs.tools + " --tmp-overlay " + dirs.tools, "--overlay-src " + dirs.library + " --tmp-overlay " + dirs.library,
-		"--ro-bind " + file + " " + file, "--bind " + spec.RunFolder + " " + spec.RunFolder} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("an acceptance's wall arguments lack %q: %q", want, args)
-		}
-	}
-	if strings.Contains(joined, "--ro-bind "+dirs.tools+" ") {
-		t.Fatalf("a tool folder is still bound read-only: %q", args)
-	}
-	if evidence := wall.Evidence(args); evidence["tool_overlays"] != 2 {
-		t.Fatalf("evidence = %v", evidence)
-	}
-	spec.ToolOverlays = false
-	plain, _ := wall.Args(spec)
-	if containsArg(plain, "--tmp-overlay") || wall.Evidence(plain)["tool_overlays"] != nil {
-		t.Fatalf("an engine's wall has overlays: %q", plain)
-	}
-}
-
 func TestTheWallRefusesLinksForeignFoldersAndWritesOutsideTheRun(t *testing.T) {
 	wall, dirs, err := writeTestWall(t, "", nil)
 	if err != nil {

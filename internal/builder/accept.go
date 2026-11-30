@@ -5,9 +5,10 @@ package builder
 // R5's second run) gets a folder of its own beside the run's folder, never in it, holding a fresh clone of the run's
 // repository at the candidate head (made from the dispatch's shadow repository, ABCP's own, which holds exactly what
 // was brought back), its home, tmp and acceptance-env-v1's other folders, and a wall of its own: the checkout writable,
-// its home and tmp, the wall file's tools (each an overlay of its own for the process, so pnpm may write its store
-// while the shared one stays read-only), and none of the engine's sign-in, sessions, Ralphex settings or key. Its
-// commands go through start, output and exit marked with the phase, one phase at a time.
+// its home and tmp, the wall file's system, tools and libraries read-only (exactly as the engine's wall binds them), and
+// none of the engine's sign-in, sessions, Ralphex settings or key. A command that writes into a tool folder (pnpm into
+// its shared store) fails there, visibly. Its commands go through start, output and exit marked with the phase, one
+// phase at a time.
 
 import (
 	"context"
@@ -430,11 +431,11 @@ func (d *dispatch) removeAcceptFolders() error {
 }
 
 // AcceptWall is the wall of an acceptance phase whose folder is made: its own folder (the checkout writable, its home
-// and tmp), the wall file's system, tools and libraries, the tools and libraries each an overlay of its own for the
-// process; nothing of the engine's. It is started once, and answers its arguments up to "--" and its evidence.
+// and tmp), the wall file's system, tools and libraries read-only as in the engine's wall, and nothing of the engine's.
+// It is started once, and answers its arguments up to "--" and its evidence.
 func (w WallWorkspace) AcceptWall(ctx context.Context, folder string) ([]string, map[string]any, error) {
 	args, err := w.Wall.Args(runctl.WallSpec{RunFolder: folder, Home: filepath.Join(folder, "home"), Tmp: filepath.Join(folder, "tmp"),
-		Chdir: filepath.Join(folder, "checkout"), ToolOverlays: true})
+		Chdir: filepath.Join(folder, "checkout")})
 	if err != nil {
 		return nil, nil, err
 	}
