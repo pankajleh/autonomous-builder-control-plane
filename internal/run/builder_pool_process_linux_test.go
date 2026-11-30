@@ -738,3 +738,64 @@ func TestRealBuildersRecoverALostBuilderASpotNoticeAndAPause(t *testing.T) {
 	_ = first
 	_ = second
 }
+
+// PR 5 with a real builder: the real abcp builder binary runs a run's acceptance command in a bubblewrap wall of the
+// acceptance's own, apart from the engine's: in the acceptance's checkout beside the run's folder, with the build's
+// work there; the run's folder, its engine's sign-in, its Ralphex settings and the lane's key not in it; and a write
+// under a tool folder (as pnpm's offline install writes its store's index) taken by the wall's overlay of that folder,
+// while the shared folder stays as it was. The run is accepted from it.
+func TestARealBuilderRunsAnAcceptanceCommandInAWallOfItsOwn(t *testing.T) {
+	p := startRealPool(t, engineScript(committingEngine))
+	b := p.start("i-0123456789abcdef0")
+	tools := filepath.Join(p.base.Home, ".nvm")
+	runFolder := p.base.Wall.RunFolder("run-accept-real")
+	check := fmt.Sprintf(`case "$PWD" in %[1]s/.accept-*/checkout) ;; *) echo "not in the acceptance's checkout: $PWD" >&2; exit 11 ;; esac
+test -f two.txt || exit 12
+for shown in %[2]s %[2]s/engine-home %[2]s/engine-home/auth.json; do
+  if [ -e "$shown" ]; then echo "OPEN $shown" >&2; exit 13; fi
+done
+if ls -d /tmp/abcp-ralphex-config-* >/dev/null 2>&1; then echo 'OPEN ralphex-settings' >&2; exit 14; fi
+if env | grep -q -e OPENAI_API_KEY -e CODEX_HOME -e %[3]s; then echo 'OPEN engine-key' >&2; exit 15; fi
+echo written > %[4]s/store-index || exit 16
+[ "$(cat %[4]s/store-index)" = written ] || exit 17
+echo "ACCEPTED in $PWD"`, p.base.Builds, runFolder, runctl.LaneKeyForTests, tools)
+	edit := func(m *authority.Manifest) {
+		m.Ralphex.BinaryPath, m.Ralphex.BinarySHA256 = p.base.Ralphex, digestOf(t, p.base.Ralphex)
+		m.Acceptance = []authority.AcceptanceCommand{{Name: "on-the-builder", Class: "unit", Required: true, Timeout: "1m", Argv: []string{"/usr/bin/sh", "-c", check}}}
+	}
+	f := p.base.Another(t, "run-accept-real", "", edit)
+	release := runctl.HoldRunSlots(t, f.Repository())
+	defer release()
+	runner := f.Runner(t)
+	if err := runner.SetBuilderDispatch(p.client); err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.SetBuilderAcceptance(); err != nil {
+		t.Fatal(err)
+	}
+	result, err := runner.Run(context.Background())
+	if err != nil || !result.Accepted() {
+		var words string
+		for _, command := range result.Acceptance.Commands() {
+			stderr, _ := os.ReadFile(command.Process.StderrRef.URI)
+			words += string(stderr)
+		}
+		t.Fatalf("a run accepted on a real builder = %s %q %v\n%s\nserve:\n%s\nbuilder:\n%s", result.State, result.FailureReason, err, words, p.serveLog, b.log)
+	}
+	commands := result.Acceptance.Commands()
+	stdout, _ := os.ReadFile(commands[0].Process.StdoutRef.URI)
+	if !strings.HasPrefix(string(stdout), "ACCEPTED in "+filepath.Join(p.base.Builds, ".accept-")) || commands[0].Process.Argv[0] != p.bwrap {
+		t.Fatalf("the acceptance ran as %q: %s", commands[0].Process.Argv, stdout)
+	}
+	if !strings.Contains(b.log.String(), "accepting run=run-accept-real phase=accept") {
+		t.Fatalf("builder:\n%s", b.log)
+	}
+	// The shared tool folder was never written: the write went to the acceptance's own overlay of it.
+	if _, err := os.Lstat(filepath.Join(tools, "store-index")); !os.IsNotExist(err) {
+		t.Fatalf("the acceptance wrote the shared tool folder: %v", err)
+	}
+	waitFor(t, func() bool {
+		entries, _ := os.ReadDir(b.builds)
+		return len(entries) == 0
+	}, b.log.String)
+}
