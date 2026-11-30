@@ -87,11 +87,28 @@ type Timing struct {
 	// reported when its branch has not moved; FinalWait how long the last fetch-back waits for an answer before it says
 	// so (it waits on, for as long as the dispatch lasts).
 	FetchEvery, ReportEvery, FinalWait time.Duration
+	// MoveMax bounds a move's last bring-back (PR 4), and MoveMargin is how long before the notice's action_at it must
+	// be done: Spot gives 2 minutes, so a move is done within 90 s and 30 s before the machine goes.
+	MoveMax, MoveMargin time.Duration
 }
 
-// DefaultTiming is §3.3, §3.5 and §5.1's.
+// DefaultTiming is §3.3, §3.5, §5.1's and §13's.
 var DefaultTiming = Timing{ControllerGone: 60 * time.Second, BackoffMin: time.Second, BackoffMax: 30 * time.Second, NoticeEvery: time.Second,
-	FetchEvery: 2 * time.Second, ReportEvery: 10 * time.Second, FinalWait: 2 * time.Minute}
+	FetchEvery: 2 * time.Second, ReportEvery: 10 * time.Second, FinalWait: 2 * time.Minute, MoveMax: 90 * time.Second, MoveMargin: 30 * time.Second}
+
+// minMove is the least a move's last bring-back is given, whatever the notice says.
+const minMove = 5 * time.Second
+
+// moveBy answers when a move's work must have come back (PR 4): MoveMax from now, and MoveMargin before the notice's
+// action_at when it names one. action_at is root's helper's, from this machine's own metadata, read with this
+// machine's clock: no clock of another machine is compared.
+func (b *Builder) moveBy(actionAt string, now time.Time) time.Time {
+	budget := b.cfg.Timing.MoveMax
+	if at, err := time.Parse(time.RFC3339, actionAt); err == nil {
+		budget = min(budget, at.Sub(now)-b.cfg.Timing.MoveMargin)
+	}
+	return now.Add(max(budget, minMove))
+}
 
 // InstanceV1 is root's instance file, /run/abcp-builder/instance.json: {instance_id, private_ip, market}, with
 // schema_version 1 or none.
@@ -180,6 +197,12 @@ func (c *Config) defaults() {
 	}
 	if c.Timing.FinalWait <= 0 {
 		c.Timing.FinalWait = DefaultTiming.FinalWait
+	}
+	if c.Timing.MoveMax <= 0 {
+		c.Timing.MoveMax = DefaultTiming.MoveMax
+	}
+	if c.Timing.MoveMargin <= 0 {
+		c.Timing.MoveMargin = DefaultTiming.MoveMargin
 	}
 }
 

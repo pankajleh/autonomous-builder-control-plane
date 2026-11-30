@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/gitexec"
@@ -25,12 +26,25 @@ type BuilderFolderSpec struct {
 	UserName, UserEmail string
 	ReviewBase          string
 	ReviewBaseAt        string
+	// ResumeHead, for a dispatch that goes on with a run whose branch has come back already (builder pool PR 4), is the
+	// run's branch: the bundle is that branch's (from the product repository), the run's repository is made with it at
+	// ResumeHead and the start branch at StartSHA, and ResumeHistorySHA256 is its whole history's (HistorySetSHA256).
+	ResumeHead          string
+	ResumeHistorySHA256 string
 }
 
 // HistorySHA256 answers the digest of a history as `git rev-list` lists it, the same on df-live-1 and on a builder.
 func HistorySHA256(revList string) string {
 	sum := sha256.Sum256([]byte(strings.TrimSpace(revList)))
 	return hex.EncodeToString(sum[:])
+}
+
+// HistorySetSHA256 answers the digest of a history's commits in sorted order: a history of several tips (the start
+// branch and the run's), whose listing order may differ between repositories walked from other tips, has one digest.
+func HistorySetSHA256(revList string) string {
+	lines := strings.Fields(revList)
+	sort.Strings(lines)
+	return HistorySHA256(strings.Join(lines, "\n"))
 }
 
 // MakeBuilderFolder makes a run's folder on a builder as prepareWalledRun and cloneRepository make it on df-live-1, from
@@ -45,6 +59,11 @@ func MakeBuilderFolder(ctx context.Context, spec BuilderFolderSpec, bundle strin
 	if !fullCommitSHA.MatchString(spec.StartSHA) || !guardedBranch.MatchString(spec.Branch) || strings.HasPrefix(spec.Branch, "-") {
 		return fmt.Errorf("%w: the dispatch's branch or start commit", ErrBuildWallUnavailable)
 	}
+	resume := spec.ResumeHead != ""
+	if resume && (!fullCommitSHA.MatchString(spec.ResumeHead) || !guardedBranch.MatchString(spec.RunBranch) || strings.HasPrefix(spec.RunBranch, "-") ||
+		spec.RunBranch == spec.Branch) {
+		return fmt.Errorf("%w: the dispatch's run branch or its head", ErrBuildWallUnavailable)
+	}
 	// A dispatch released while it prepares makes no folder.
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("%w: the dispatch ended before its folder was made: %v", ErrBuildWallUnavailable, err)
@@ -53,15 +72,30 @@ func MakeBuilderFolder(ctx context.Context, spec BuilderFolderSpec, bundle strin
 		return fmt.Errorf("%w: make the run's folder: %v", ErrBuildWallUnavailable, err)
 	}
 	w := &walledRun{runID: spec.RunID, folder: spec.Folder, repository: filepath.Join(spec.Folder, "repo"), branch: spec.RunBranch, startSHA: spec.StartSHA}
+	// A resumed run's bundle is its own branch's: it is cloned at its head, and the start branch then made at the start
+	// commit and checked out, as the run's repository on df-live-1 has them.
+	cloned, at := spec.Branch, spec.StartSHA
+	if resume {
+		cloned, at = spec.RunBranch, spec.ResumeHead
+	}
 	clone := exec.CommandContext(ctx, "git", "clone", "--quiet", "--no-local", "--no-hardlinks", "--no-tags",
-		"--single-branch", "--branch", spec.Branch, "--", bundle, w.repository)
+		"--single-branch", "--branch", cloned, "--", bundle, w.repository)
 	clone.Env = gitexec.Environment()
 	if output, err := clone.CombinedOutput(); err != nil {
 		return fmt.Errorf("%w: make the run's repository from its bundle: %v: %s", ErrBuildWallUnavailable, err, bounded(output))
 	}
 	head, err := gitOutput(ctx, w.repository, "rev-parse", "--verify", "HEAD^{commit}")
-	if err != nil || head != spec.StartSHA {
-		return fmt.Errorf("%w: the run's repository starts at %q, not the start commit %s", ErrBuildWallUnavailable, head, spec.StartSHA)
+	if err != nil || head != at {
+		return fmt.Errorf("%w: the run's repository starts at %q, not %s", ErrBuildWallUnavailable, head, at)
+	}
+	if resume {
+		if _, err := gitOutput(ctx, w.repository, "checkout", "--quiet", "-b", spec.Branch, spec.StartSHA); err != nil {
+			return fmt.Errorf("%w: make the start branch at the start commit: %v", ErrBuildWallUnavailable, err)
+		}
+		head, err := gitOutput(ctx, w.repository, "rev-parse", "--verify", "HEAD^{commit}")
+		if err != nil || head != spec.StartSHA {
+			return fmt.Errorf("%w: the run's repository is at %q, not the start commit %s", ErrBuildWallUnavailable, head, spec.StartSHA)
+		}
 	}
 	if _, err := gitOutput(ctx, w.repository, "remote", "remove", "origin"); err != nil {
 		return fmt.Errorf("%w: leave the run's repository without a remote: %v", ErrBuildWallUnavailable, err)
@@ -73,7 +107,16 @@ func MakeBuilderFolder(ctx context.Context, spec BuilderFolderSpec, bundle strin
 	if err != nil {
 		return fmt.Errorf("%w: list the run's repository: %v", ErrBuildWallUnavailable, err)
 	}
-	if HistorySHA256(own) != spec.HistorySHA256 {
+	if resume {
+		// The start commit's history, and nothing in all but it and the run's branch on it.
+		start, err := gitOutput(ctx, w.repository, "rev-list", spec.StartSHA)
+		if err != nil || HistorySHA256(start) != spec.HistorySHA256 || HistorySetSHA256(own) != spec.ResumeHistorySHA256 {
+			return fmt.Errorf("%w: the run's repository holds another history than the start commit's and the run's branch", ErrBuildWallUnavailable)
+		}
+		if _, err := gitOutput(ctx, w.repository, "merge-base", "--is-ancestor", spec.StartSHA, spec.ResumeHead); err != nil {
+			return fmt.Errorf("%w: the run's branch does not start at the start commit", ErrBuildWallUnavailable)
+		}
+	} else if HistorySHA256(own) != spec.HistorySHA256 {
 		return fmt.Errorf("%w: the run's repository holds another history than the start commit's", ErrBuildWallUnavailable)
 	}
 	for key, value := range map[string]string{"user.name": spec.UserName, "user.email": spec.UserEmail} {
@@ -87,7 +130,8 @@ func MakeBuilderFolder(ctx context.Context, spec BuilderFolderSpec, bundle strin
 	if err := w.guardRewrites(); err != nil {
 		return err
 	}
-	w.markBroughtBack(spec.StartSHA)
+	// What df-live-1 holds of the branch: the rewrite guard refuses dropping it.
+	w.markBroughtBack(at)
 	if spec.ReviewBase != "" {
 		if !fullCommitSHA.MatchString(spec.ReviewBaseAt) {
 			return fmt.Errorf("%w: the review base's commit", ErrBuildWallUnavailable)

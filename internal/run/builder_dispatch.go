@@ -6,7 +6,10 @@ package run
 // command through a builder lease, a second CommandRunner used for that command only. Acceptance and every other
 // command stay on r.processes. The builder brings the branch, the progress and the session logs back as the command
 // runs (builder_bringback.go), so after the command a remote run goes on as a local walled run does after its
-// bring-back; one whose bring-back failed stops BUILDER_BRING_BACK_UNAVAILABLE.
+// bring-back; one whose bring-back failed stops BUILDER_BRING_BACK_UNAVAILABLE. A run whose builder is lost, moved off
+// a machine that is going, or whose relay ends at a restart starts its attempt again in the same abcp run (PR 4), from
+// the run's branch as df-live-1 holds it and its mirrored progress, on another builder or here; a SIGTERM stops it at
+// RECOVERY_REQUIRED for its resume, which is dispatched afresh, as is a resume after a person's decision.
 
 import (
 	"bytes"
@@ -41,7 +44,8 @@ const (
 	// ReasonBuilderBringBackUnavailable: the engine's command ran on a builder and its work did not come back whole (a
 	// bundle that did not apply for another reason than a rewrite, or a last commit that never arrived).
 	ReasonBuilderBringBackUnavailable = "BUILDER_BRING_BACK_UNAVAILABLE"
-	// ReasonBuilderLost: the run's builder was lost (PR 4 dispatches it again).
+	// ReasonBuilderLost: the run's builder was lost a second time, or lost or moved when the run cannot start again
+	// (PR 4 dispatches it again after a first loss and after any move).
 	ReasonBuilderLost = "BUILDER_LOST"
 	// ReasonBuilderOutputIncomplete: the output that arrived is not what the builder counted.
 	ReasonBuilderOutputIncomplete = "BUILDER_OUTPUT_INCOMPLETE"
@@ -111,10 +115,23 @@ func (r *Runner) dispatchable() (BuilderCandidate, error) {
 	switch {
 	case r.builders == nil:
 		return not("no builder dispatch")
-	case r.resume || r.interrupted:
-		return not("a resumed run")
 	case r.wall == nil && r.wallFile == "":
 		return not("an unwalled run")
+	}
+	if r.resume || r.interrupted {
+		// A resumed run goes to a builder afresh (PR 4), only while no attempt of it has run here: its local folder's
+		// repository is then ABCP's own mirror of its branch, which the bring-back may write. Once a build has run in it,
+		// it is that build's (walled.go), and the run stays here.
+		local, err := r.attemptRanHere()
+		if err != nil {
+			return BuilderCandidate{}, &errNotDispatchable{why: "its ledger does not read", unread: true}
+		}
+		if local {
+			return not("a resumed run whose attempt ran on df-live-1")
+		}
+		if moves, err := r.builderMoves(); err != nil || moves > maxBuilderMoves {
+			return not("a run moved off draining builders more often than a run may be")
+		}
 	}
 	plan, err := readPlanHeader(r.governed.Plan().Path)
 	if err != nil {
@@ -250,10 +267,223 @@ func codexAPIKeySignIn(path, key string) (*builderproto.SignInSpec, error) {
 	return spec, nil
 }
 
+// attemptRanHere reports whether an attempt of the run started on df-live-1: an EXECUTION_STARTING whose start evidence
+// names no builder it runs on.
+func (r *Runner) attemptRanHere() (bool, error) {
+	snapshotter, ok := r.events.(eventSnapshotter)
+	if !ok {
+		return false, errors.New("durable ledger snapshot is required")
+	}
+	events, err := readAttemptEvents(snapshotter)
+	if err != nil {
+		return false, err
+	}
+	for _, event := range events {
+		if event.StateTo != domain.StateExecutionStarting {
+			continue
+		}
+		isolation, _ := event.Payload["isolation"].(map[string]any)
+		runsOn, _ := isolation["runs_on"].(map[string]any)
+		if runsOn["kind"] != "builder" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// readAttemptEvents reads the ledger attemptRanHere decides by (a seam: tests make it fail).
+var readAttemptEvents = readRunEvents
+
+// MaxBuilderLosses is the builder losses that fail a run (PR 4): its first loss starts the attempt again, its second
+// fails it as builder_lost. A move off a draining builder is never one.
+const MaxBuilderLosses = 2
+
+// builderLosses answers the run's builder losses so far: the ledger's (every process of the run) and the ones lost
+// here before anything started on them.
+func (r *Runner) builderLosses() (int, error) {
+	snapshotter, ok := r.events.(eventSnapshotter)
+	if !ok {
+		return 0, errors.New("durable ledger snapshot is required to count builder losses")
+	}
+	events, err := readRunEvents(snapshotter)
+	if err != nil {
+		return 0, err
+	}
+	return InterruptionOf(events).BuilderLosses + r.prepareLosses, nil
+}
+
+// recoveryReason answers why a lost lease is recovered: serve said it was stopping (a planned restart, never a loss),
+// serve's relay ended without a word (serve gone: a restart, counted), or the builder was lost.
+func recoveryReason(err error) string {
+	switch {
+	case errors.Is(err, builderproto.ErrServeStopping):
+		return builderproto.RecoveryStopping
+	case errors.Is(err, builderproto.ErrRelayEnded):
+		return builderproto.RecoveryRestart
+	}
+	return builderproto.RecoveryBuilderLost
+}
+
+// relayEndGrace is how long a run whose relay ended without serve's word waits for its own stop before it takes the end
+// for serve gone (a restart, counted): serve stopped with its runs would send them SIGTERM too.
+var relayEndGrace = 3 * time.Second
+
+// waitForOwnStop waits relayEndGrace at most for the run's own context to end.
+func (r *Runner) waitForOwnStop(ctx context.Context) {
+	timer := time.NewTimer(relayEndGrace)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+}
+
+// maxBuilderMoves (MaxBuilderMoves) is a variable for tests.
+var maxBuilderMoves = MaxBuilderMoves
+
+// MaxBuilderMoves is the moves off a draining builder a run may make on builders (PR 4): past it, its next attempt waits
+// for a local slot only. A move needs the builder's notice of termination (serve refuses a move from any other), and the
+// cap is the backstop that bounds the run's attempts whatever a builder says: at most 1 + R3's 1 + R6's 1 + one loss +
+// 5 moves (the fifth's attempt local), within the 16 a builder takes for R3's attempt on it.
+const MaxBuilderMoves = 4
+
+// builderMoves answers the run's moves off draining builders so far, from its ledger.
+func (r *Runner) builderMoves() (int, error) {
+	snapshotter, ok := r.events.(eventSnapshotter)
+	if !ok {
+		return 0, errors.New("durable ledger snapshot is required to count builder moves")
+	}
+	events, err := readRunEvents(snapshotter)
+	if err != nil {
+		return 0, err
+	}
+	return InterruptionOf(events).BuilderMoves, nil
+}
+
+// remoteRecovery answers how a remote command's end is recovered (PR 4), "" when it is not: a builder lost, a relay
+// ended or serve stopping, with everything that came back applied; or a move off a builder whose machine is going, with
+// everything that came back applied, even when its last commit did not make it before the notice's time. A rewrite never
+// is.
+func remoteRecovery(commandErr, bringBackErr error) string {
+	switch {
+	case errors.Is(commandErr, builderproto.ErrBuilderMoved):
+		if bringBackErr == nil || errors.Is(bringBackErr, errLastCommitMissing) && !errors.Is(bringBackErr, ErrBranchRewritten) {
+			return builderproto.RecoveryDraining
+		}
+	case errors.Is(commandErr, builderproto.ErrBuilderLost):
+		if bringBackErr == nil {
+			return recoveryReason(commandErr)
+		}
+	}
+	return ""
+}
+
+// recoveryInterruption is the ledger's interruption for a recovery's reason.
+func recoveryInterruption(how string) string {
+	switch how {
+	case builderproto.RecoveryDraining:
+		return InterruptionBuilderMoved
+	case builderproto.RecoveryRestart:
+		return InterruptionBuilderRestart
+	case builderproto.RecoveryStopping:
+		return InterruptionServeStopping
+	}
+	return InterruptionBuilderLost
+}
+
+// noteRecovery tells serve the run starts attempt again after its builder was lost or moved, for serve's log (abcp
+// run's output goes nowhere). Best effort.
+func (r *Runner) noteRecovery(ctx context.Context, how string, attempt, losses int) {
+	if noter, ok := r.builders.(builderproto.RecoveryNoter); ok {
+		noter.NoteRecovery(ctx, builderproto.Recovery{RunID: r.governed.RunID(), Reason: how, Attempt: attempt, Losses: losses, Limit: MaxBuilderLosses})
+	}
+}
+
+// stopWaitingForSlot ends a run whose wait for a slot again ended before it took one: at a recovery's RECOVERY_REQUIRED,
+// SIGTERM leaves it there for abcp serve to resume when serve may still resume it (R6: never resumed before, nor asked to
+// stop, nor itself a resume); any other end of the wait cancels it, and an error fails it.
+func (r *Runner) stopWaitingForSlot(ctx context.Context, result Result, from domain.State, cause error) (Result, error) {
+	if ctx.Err() == nil {
+		return r.fail(ctx, result, from, "ralphex-adapter", cause, nil)
+	}
+	if from == domain.StateRecoveryRequired && !r.interrupted && interruptedBySigterm(ctx) && r.resumeGate() {
+		if snapshotter, ok := r.events.(eventSnapshotter); ok {
+			if events, err := readRunEvents(snapshotter); err == nil {
+				if facts := InterruptionOf(events); facts.Resumable() {
+					result.State, result.FailureReason = domain.StateRecoveryRequired, "interrupted by SIGTERM: abcp serve resumes the run"
+					return result, nil
+				}
+			}
+		}
+	}
+	return r.cancel(ctx, result, from, "ralphex-adapter", cause, nil)
+}
+
+// interruptedOnBuilder records a remote attempt abcp run was sent SIGTERM for as R6 records a local one (PR 4):
+// IMPLEMENTING -> RECOVERY_REQUIRED, R1's INTERRUPTED, for abcp serve to resume it; the resume dispatches it afresh.
+func (r *Runner) interruptedOnBuilder(ctx context.Context, result Result, attempt int, refs []ledger.EvidenceRef) (Result, error) {
+	payload := map[string]any{"interruption": InterruptionSIGTERM, "recovery": RecoveryResume, "next_attempt": attempt + 1}
+	payload, refs = r.withFailureDetail(payload, r.failureDetail(runfailure.CauseInterrupted, runfailure.PhaseFrom(domain.StateImplementing)), nil, refs)
+	if err := r.transition(ctx, domain.StateImplementing, domain.StateRecoveryRequired, "ralphex-adapter", payload, refs); err != nil {
+		return result, err
+	}
+	result.State, result.FailureReason = domain.StateRecoveryRequired, "interrupted by SIGTERM: abcp serve resumes the run"
+	return result, nil
+}
+
+// resumeBase is what a dispatch that goes on with the run starts from (PR 4): the run's branch in the product
+// repository (made at the start commit if it is not there), the review base moved to it, and the mirrored progress.
+func (w *walledRun) resumeBase(ctx context.Context) (*resumeBase, error) {
+	if err := w.startBranch(ctx); err != nil {
+		return nil, err
+	}
+	if err := w.syncMirror(ctx); err != nil {
+		return nil, err
+	}
+	w.moveReviewBase(ctx)
+	progress, err := w.mirroredProgress()
+	if err != nil {
+		return nil, err
+	}
+	w.mu.Lock()
+	head := w.fetched
+	w.mu.Unlock()
+	return &resumeBase{head: head, progress: progress}, nil
+}
+
+// syncMirror brings the run's own repository in its local folder to the run's branch in the product repository, fast-
+// forward only, for an attempt that goes on with a run whose earlier attempts all ran on builders (PR 4): that
+// repository is then ABCP's own mirror of the branch, which only the bring-back writes, and could lag the product
+// repository only when abcp run stopped between the two fetches of one bundle. Nothing is fetched when it holds the
+// branch already.
+func (w *walledRun) syncMirror(ctx context.Context) error {
+	w.mu.Lock()
+	head := w.fetched
+	w.mu.Unlock()
+	if err := realDirectory(filepath.Join(w.repository, ".git")); err != nil {
+		return fmt.Errorf("%w: the run's local repository: %v", ErrBuildWallUnavailable, err)
+	}
+	ref := "refs/heads/" + w.branch
+	if have, err := gitOutput(ctx, w.repository, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil && have == head {
+		return nil
+	}
+	fetch := exec.CommandContext(ctx, "git", "-c", "protocol.file.allow=always", "fetch", "--no-progress", "--no-tags", "--no-write-fetch-head",
+		"--no-recurse-submodules", "--", w.product, ref+":"+ref)
+	fetch.Dir = w.repository
+	fetch.Env = gitexec.Environment()
+	if output, err := fetch.CombinedOutput(); err != nil {
+		return fmt.Errorf("%w: bring the run's local repository to its branch: %v: %s", ErrBuildWallUnavailable, err, bounded(output))
+	}
+	w.markBroughtBack(head)
+	return nil
+}
+
 // acquireSlotOrBuilder looks for a free local slot first, then a builder slot, every 250 ms (§6.1): at low load a run
 // stays local, and costs no machine time. A no_builder that holds for the run's whole life (the pool off, its lane not
-// pooled, its account not one dispatch_accounts names) makes it wait for a local slot only, asking serve no more.
-func (r *Runner) acquireSlotOrBuilder(ctx context.Context, parallel int, candidate BuilderCandidate) (*executionSlots, builderproto.Lease, error) {
+// pooled, its account not one dispatch_accounts names) makes it wait for a local slot only, asking serve no more. Asked
+// again (again: its builder refused the dispatch, was lost or moved), held is the lease given back not yet freed there,
+// so it is asked again: a local slot is still taken as soon as one is free.
+func (r *Runner) acquireSlotOrBuilder(ctx context.Context, parallel int, candidate BuilderCandidate, again bool) (*executionSlots, builderproto.Lease, error) {
 	reserve := builderproto.Reserve{RunID: r.governed.RunID(), Lane: candidate.Lane,
 		RepositoryIdentityDigest: runtimecatalog.RepositoryIdentityDigest(r.governed.Repository().Identity), Account: candidate.Account, ProductTaskID: candidate.Task,
 		Prefer: r.preferBuilder}
@@ -273,7 +503,7 @@ func (r *Runner) acquireSlotOrBuilder(ctx context.Context, parallel int, candida
 		if !errors.As(err, &none) {
 			return nil, nil, err
 		}
-		if builderproto.PermanentNoBuilder[none.Reason] {
+		if builderproto.PermanentNoBuilder[none.Reason] && !(again && none.Reason == "held") {
 			slots, err := acquireExecutionSlots(ctx, r.governed.Repository().Path, parallel, !r.governed.Worktree().Enabled)
 			return slots, nil, err
 		}
@@ -303,10 +533,27 @@ func runAdmission(plan string) (account, task string) {
 	return builderproto.ParseAdmissionPlan(data)
 }
 
+// resumeBase is what a dispatch that goes on with a run carries besides its first dispatch's (builder pool PR 4): the
+// run's branch in the product repository, the last commit df-live-1 applied, and the run's mirrored progress files, so
+// Ralphex goes on with its plan's one progress session on another machine. It loses at most the uncommitted edits of
+// the step it was on.
+type resumeBase struct {
+	head     string
+	progress []mirroredProgressFile
+}
+
+// mirroredProgressFile is one progress file of the run's local folder, as a dispatch carries it.
+type mirroredProgressFile struct {
+	name string
+	data []byte
+}
+
 // dispatchSpec describes the run's prepared folder for its builder (§4.2), reading every file it sends with the same
 // real-path checks as today, and answers the streams: a bundle of the run's own repository, each file, and each of the
-// app's read paths as a tree. Nothing new is written on df-live-1's disk.
-func (w *walledRun) dispatchSpec(ctx context.Context, governed authority.Authority, configDir, engine string, signIn *builderproto.SignInSpec) (builderproto.Dispatch, []builderproto.StreamSource, error) {
+// app's read paths as a tree. Nothing new is written on df-live-1's disk. A dispatch that goes on with the run
+// (resume, PR 4) bundles the run's branch from the product repository instead, at the head df-live-1 holds, and carries
+// the mirrored progress files.
+func (w *walledRun) dispatchSpec(ctx context.Context, governed authority.Authority, configDir, engine string, signIn *builderproto.SignInSpec, resume *resumeBase) (builderproto.Dispatch, []builderproto.StreamSource, error) {
 	isolation, _ := governed.Isolation()
 	branch, err := gitOutput(ctx, w.repository, "symbolic-ref", "--quiet", "--short", "HEAD")
 	if err != nil || branch == "" {
@@ -320,6 +567,22 @@ func (w *walledRun) dispatchSpec(ctx context.Context, governed authority.Authori
 		Repository: builderproto.RepositorySpec{Branch: branch, RunBranch: w.branch, StartSHA: w.startSHA, HistorySHA256: HistorySHA256(history)},
 		Files:      []builderproto.FileSpec{}, Folders: []builderproto.FolderSpec{}, ReadPaths: []builderproto.ReadPathSpec{}, SignIn: signIn,
 		Ralphex: builderproto.Binary{Path: governed.Ralphex().BinaryPath, SHA256: governed.Ralphex().BinarySHA256}, WallFileSHA256: w.wall.SHA256()}
+	bundleFrom, bundleBranch := w.repository, branch
+	if resume != nil {
+		// The last commit df-live-1 applied: the run's branch in the product repository, which only this run moves.
+		if !fullCommitSHA.MatchString(resume.head) || branch == w.branch {
+			return builderproto.Dispatch{}, nil, fmt.Errorf("%w: the run's branch to go on with", ErrBuildWallUnavailable)
+		}
+		if _, err := gitOutput(ctx, w.product, "merge-base", "--is-ancestor", w.startSHA, resume.head); err != nil {
+			return builderproto.Dispatch{}, nil, fmt.Errorf("%w: the run's branch does not start at its start commit", ErrBuildWallUnavailable)
+		}
+		all, err := gitOutput(ctx, w.product, "rev-list", w.startSHA, resume.head)
+		if err != nil {
+			return builderproto.Dispatch{}, nil, fmt.Errorf("%w: list the run's branch's history: %v", ErrBuildWallUnavailable, err)
+		}
+		spec.Repository.ResumeHead, spec.Repository.ResumeHistorySHA256 = resume.head, HistorySetSHA256(all)
+		bundleFrom, bundleBranch = w.product, w.branch
+	}
 	if signIn != nil {
 		spec.SignIn.Target = filepath.Join(w.engineHome, codexSignInFile)
 	}
@@ -333,7 +596,7 @@ func (w *walledRun) dispatchSpec(ctx context.Context, governed authority.Authori
 		spec.ReviewBase = &builderproto.ReviewBaseSpec{Branch: w.reviewBase, At: at}
 	}
 	streams := []builderproto.StreamSource{{Name: builderproto.StreamBundle, Limit: maxDispatchStreamBytes, Open: func(ctx context.Context) (io.ReadCloser, error) {
-		return startBundle(ctx, w.repository, branch)
+		return startBundle(ctx, bundleFrom, bundleBranch)
 	}}}
 	addFile := func(role, path string) error {
 		if err := realFile(path); err != nil {
@@ -394,6 +657,18 @@ func (w *walledRun) dispatchSpec(ctx context.Context, governed authority.Authori
 	for _, path := range written {
 		if err := addFile(builderproto.RoleRalphexConfig, path); err != nil {
 			return spec, nil, err
+		}
+	}
+	if resume != nil {
+		for index, file := range resume.progress {
+			data := file.data
+			sum := sha256.Sum256(data)
+			id := "p" + strconv.Itoa(index)
+			spec.Files = append(spec.Files, builderproto.FileSpec{ID: id, Role: builderproto.RoleProgress, Target: filepath.Join(w.repository, ".ralphex", "progress", file.name),
+				Size: int64(len(data)), SHA256: hex.EncodeToString(sum[:])})
+			streams = append(streams, builderproto.StreamSource{Name: builderproto.FileStream(id), Limit: int64(len(data)), Open: func(context.Context) (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(data)), nil
+			}})
 		}
 	}
 	for index, path := range w.readPaths {
@@ -518,16 +793,18 @@ func attemptOf(spec builderproto.Dispatch, streams []builderproto.StreamSource, 
 	return out, sources
 }
 
-// builderFailure reports whether a remote command's error is the builder's: lost, its output incomplete, its folder or
-// wall not made, or its bring-back failed. Any other (a rewritten branch among them) is handled as a local run's.
+// builderFailure reports whether a remote command's error is the builder's: lost or moved, its output incomplete, its
+// folder or wall not made, or its bring-back failed. Any other (a rewritten branch among them) is handled as a local
+// run's.
 func builderFailure(err error) bool {
-	return errors.Is(err, builderproto.ErrBuilderLost) || errors.Is(err, builderproto.ErrOutputIncomplete) ||
+	return errors.Is(err, builderproto.ErrBuilderLost) || errors.Is(err, builderproto.ErrBuilderMoved) || errors.Is(err, builderproto.ErrOutputIncomplete) ||
 		errors.Is(err, builderproto.ErrPrepareFailed) || errors.Is(err, builderproto.ErrBringBackFailed)
 }
 
 // remoteIsolation is a remote run's start evidence: the builder's own wall, the run's folder as walled.evidence names it
-// (its sessions the path on df-live-1, which forget reads), the repository from a bundle, and where it runs.
-func remoteIsolation(lease builderproto.Lease, prepared builderproto.Prepared, walled map[string]any) map[string]any {
+// (its sessions the path on df-live-1, which forget reads), the repository from a bundle, and where it runs; for a
+// dispatch that went on with the run (PR 4), the branch's head it went on from.
+func remoteIsolation(lease builderproto.Lease, prepared builderproto.Prepared, walled map[string]any, resumeHead string) map[string]any {
 	isolation := map[string]any{}
 	for key, value := range prepared.Isolation {
 		isolation[key] = value
@@ -537,8 +814,12 @@ func remoteIsolation(lease builderproto.Lease, prepared builderproto.Prepared, w
 	}
 	reserved := lease.Reserved()
 	isolation["repository"] = builderRepositoryWords
-	isolation["runs_on"] = map[string]any{"kind": "builder", "instance_id": reserved.InstanceID, "slot": reserved.Slot,
+	runsOn := map[string]any{"kind": "builder", "instance_id": reserved.InstanceID, "slot": reserved.Slot,
 		"dispatch_id": reserved.DispatchID, "epoch": reserved.Epoch, "abcp_sha256": reserved.AbcpSHA256}
+	if resumeHead != "" {
+		runsOn["resume_head"] = resumeHead
+	}
+	isolation["runs_on"] = runsOn
 	return isolation
 }
 
@@ -546,12 +827,19 @@ func remoteIsolation(lease builderproto.Lease, prepared builderproto.Prepared, w
 // made. Anything else is the adapter's failure, as for a local run.
 func (r *Runner) failOnBuilder(ctx context.Context, result Result, from domain.State, cause error, refs []ledger.EvidenceRef) (Result, error) {
 	if ctx.Err() != nil {
+		if from == domain.StateRecoveryRequired {
+			// A recovery's next dispatch, stopped: left for abcp serve to resume when SIGTERM stopped it and it may be.
+			return r.stopWaitingForSlot(ctx, result, from, cause)
+		}
 		return r.cancel(ctx, result, from, "ralphex-adapter", cause, refs)
 	}
 	var code string
 	failure := runfailure.CauseControllerError
 	switch {
-	case errors.Is(cause, builderproto.ErrBuilderLost):
+	case errors.Is(cause, ErrBranchRewritten):
+		// A rewrite at any time is BRANCH_REWRITTEN, as for a local walled run, whatever else failed (PR 3's review).
+		return r.fail(ctx, result, from, "ralphex-adapter", cause, refs)
+	case errors.Is(cause, builderproto.ErrBuilderLost), errors.Is(cause, builderproto.ErrBuilderMoved):
 		code, failure = ReasonBuilderLost, runfailure.CauseInterrupted
 	case errors.Is(cause, builderproto.ErrOutputIncomplete):
 		code = ReasonBuilderOutputIncomplete

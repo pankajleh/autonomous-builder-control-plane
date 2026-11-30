@@ -4,9 +4,10 @@ Date: 2026-11-29
 
 Exact base: `e18f30d` (PR #215), with `main` at `1059ae3` (#216, `GET /v1/capacity`) merged in before the code.
 
-Status: **agreed by Stream B (2026-11-29); PR 2 is live since 17:47Z with `"dispatch": false` (§11); PR 3's code (the
-fetch-back, the mirror, dispatch and the capacity numbers) is in its draft PR (§12), not live.** Merging and any restart
-need the owner's word. Repo C design note `BUILDER_POOL.md`: §4 is ABCP's side, §5 is AWS's. PR 1 of the five is
+Status: **agreed by Stream B (2026-11-29); PR 2 is live since 17:47Z with `"dispatch": false` (§11); PR 3 (the
+fetch-back, the mirror, dispatch and the capacity numbers, §12) is merged as #219 (`3c07d7a`) and live; PR 4's code (a
+lost builder, Spot's notice, a restart and a paused run recover, §13) is in its draft PR, not live.** Merging and any
+restart need the owner's word. Repo C design note `BUILDER_POOL.md`: §4 is ABCP's side, §5 is AWS's. PR 1 of the five is
 `GET /v1/capacity` (#216, live). Stream B's review and the facts measured on `df-live-1` are folded in below; §10's
 questions are settled.
 
@@ -163,7 +164,8 @@ Why this, from what the codebase uses:
   is on loopback (tests). Otherwise the connection is closed. The pool credential stays the main lock: `abcp-config` is a
   canary to builds.
 - **Not in PR 2: the signed instance identity document.** Checking AWS's signature would prove the instance ID, the
-  account and the address. It comes in PR 4, as Stream B agreed (§10, question 3).
+  account and the address. It was to come in PR 4 (§10, question 3); PR 4 leaves it out until Stream B agrees its exact
+  form (§13.11).
 
 What is refused, with the code the builder is told (`refused`, then the connection closes):
 
@@ -345,7 +347,8 @@ own, §4.4).
 **PR 3 adds:** `fetch` (builder: `head`, `previous`, `worktree` `{clean}`, then a `fetch-bundle` stream), `fetched`
 (run: the `head` it applied), `move_ref` (run: `branch`, `sha`, for the review base), `progress` (builder: a file name
 and an append, as a stream), and `sessions` (builder: the engine's session log appends). **PR 4 adds** the `notice`
-behaviour and a `resume` of a dispatch after a reconnect.
+behaviour (a moved `exit`), a dispatch that goes on with a run (`repository.resume_head`, `progress` files), `recovery`
+and `release`'s `reason` (§13.7). It resumes no dispatch after a reconnect: every recovery dispatches afresh.
 
 ### 3.8 Limits
 
@@ -528,8 +531,8 @@ Two slots run side by side. Each dispatch has its own folder, staging and proces
 - **So are** `startBranch`, the product repository, its slots and its setup lease, previews, hosted apps, stack and
   change jobs, and the Resumer.
 - **API cancellation and SIGTERM work as today.** The run's context ends, the lease sends `cancel`, and the run's
-  existing code decides the state from its own context's cause: `CANCELLED`, or R6's `RECOVERY_REQUIRED` once a run on
-  a builder can resume (PR 4).
+  existing code decides the state from its own context's cause: `CANCELLED`, or R6's `RECOVERY_REQUIRED`, which a run
+  on a builder reaches too since PR 4 (§13.5).
 
 ## 5. The fetch-back and the activity mirror (PR 3)
 
@@ -628,18 +631,19 @@ Two slots run side by side. Each dispatch has its own folder, staging and proces
   - A flock is held by a local file descriptor and goes when that process dies. A builder slot's life is tied to a
     remote machine's heartbeats and to the run's owner.
   - An epoch is what lets a late builder be refused.
-  - The files let the next serve, and PR 4's resume, see which dispatches existed.
+  - The files let the next serve see which dispatches existed (PR 4's resume reads none: it dispatches afresh).
 - **A lease is freed** when:
   - the run sends `release` and the builder answers `released`;
   - the run's socket closes (its `abcp run` ended): serve sends `cancel` and `release` itself;
-  - its builder is lost. PR 2 then frees it at once, since the run fails. PR 4 keeps it until the run decides.
+  - its builder is lost. PR 2 then frees it at once, since the run fails. **As built in PR 4, serve still frees it at
+    once:** the run decides at once too, and asks again for a slot (§13.2).
 - **Relocation:** `builders/` holds no device or inode anchor. `relocate-manifest` lists it as a top-level entry and
   walks only the anchored ones (`relocation/scan_linux.go:27-31`, `232-258`). `relocate` checks it is still there after
   the copy (`relocate_linux.go:814-830`), as for any other entry the anchors don't cover. Its leases are void after a
   move, since the next start raises the generation. Serve removes a stale socket file at start.
 - **At start, serve moves the previous start's lease files aside into `builders/leases.previous/`** (logged as
   `stale_leases=N kept in builders/leases.previous`), replacing the set an older start left there: the new generation
-  fences them, PR 2 resumes nothing, and PR 4's resume reads them.
+  fences them, and nothing resumes them (PR 4 dispatches every run afresh, §13.5).
 
 ### 6.3 `GET /v1/capacity` (#216, merged at `1059ae3`)
 
@@ -664,30 +668,38 @@ Two slots run side by side. Each dispatch has its own folder, staging and proces
 
 ## 7. A lost builder, Spot's notice, a restart, a paused run (PR 4)
 
-In PR 2 each of these ends the run. `builder_lost` fails it, and the builder's folder goes. PR 4 makes them recover:
+In PR 2 each of these ends the run. `builder_lost` fails it, and the builder's folder goes. PR 4 makes them recover
+(as built: §13):
 
-- **A lost builder** (no frame for 30 s, or a closed connection): the run records the interruption as R6 records one,
-  `IMPLEMENTING` to `RECOVERY_REQUIRED` with `interruption: builder_lost`. It then starts the attempt again in the same
-  `abcp run`, on another builder or a local slot, from the last fetched-back commit and the mirrored progress. After 2
-  losses it fails as `builder_lost`. It loses at most the current step's uncommitted edits.
-- **Spot's 2-minute notice:** Stream B's root helper writes `/run/abcp-builder/notice.json`, and `abcp builder` sends
-  `notice`. Serve drains that builder. The builder sends a last bundle and the progress, then stops Ralphex as a cancel
-  does. The run goes on as for a loss, with nothing lost.
+- **A lost builder** (no frame for 30 s, a closed connection, or serve's `lost` to the run): the run records the
+  interruption as R6 records one, `IMPLEMENTING` to `RECOVERY_REQUIRED` with `interruption: BUILDER_LOST` (an upper-case
+  code, as R6's `SIGTERM` and `OWNER_GONE`; source `builder-recovery`). It then starts the attempt again in the same
+  `abcp run`, on another builder or a local slot, from the last fetched-back commit and the mirrored progress. Its
+  second loss fails it as `builder_lost`. It loses at most the current step's uncommitted edits. A run whose profile
+  allows no fresh attempt (R3's `fresh_attempts`, which every live template has) fails at its first loss, as before.
+- **Spot's 2-minute notice, or the termination hook's:** Stream B's root helper writes `/run/abcp-builder/notice.json`,
+  and `abcp builder` sends `notice`. Serve drains that builder. The builder stops Ralphex as a cancel does, then sends
+  its last bundle and the progress, at most 90 s and at least 30 s before `action_at`, and its `exit` says it moved.
+  The run goes on as for a loss (`interruption: BUILDER_DRAINING`), with nothing lost, and the move is never counted as
+  a loss. `rebalance` stays a word in the log.
 - **A restart of `df-live-1`'s ABCP:**
   - **the `abcp` handover is Stream A's script work, not PR 2's code:** devagent writes the new binary's path to
     `$R/builder-pack/abcp-binary`, and the packer writes `/var/lib/df-builder-sync/abcp.sha256` and packs it. Until it
     has, serve refuses builders as `sync_manifest_unavailable`; after, a builder with the old `abcp` is refused
     `abcp_mismatch`, exits 3, re-syncs and comes back;
-  - `abcp run` gets `SIGTERM` and stops at `RECOVERY_REQUIRED` (R6);
-  - builders lose the connection; after 60 s each stops its commands and removes its folders;
+  - `abcp run` gets `SIGTERM` and stops at `RECOVERY_REQUIRED` (R6), a remote run as a local one;
+  - builders lose the connection and at once stop their commands and remove their folders (PR 3 already did; after
+    60 s without an ack when the connection stays open);
   - the new serve's generation fences every old dispatch;
-  - the resume dispatches afresh.
+  - the resume dispatches afresh;
+  - an `abcp run` that outlives serve's stop sees its relay end, and recovers as for a loss (`BUILDER_RESTART`, counted).
 - **A run paused for a person** (`HUMAN_DECISION_REQUIRED`) gives its builder back once its branch and progress are
-  mirrored. Its `--resume` dispatches it again: a bundle of the run's branch from `product-repo`, with the mirrored
-  progress sent back so Ralphex picks up its plan where it was. A paused run never holds a machine.
+  mirrored. Its `--resume` dispatches it again, by the same rules as its first slot: a bundle of the run's branch from
+  `product-repo`, with the mirrored progress sent back so Ralphex picks up its plan where it was, and a plan copy of its
+  own (`-resume-<n>`). A paused run never holds a machine.
 - **A builder that comes back late,** after its dispatch went elsewhere: refused by epoch (§3.6), told `stale`, and its
   folder removed.
-- **Proposed for PR 4, for Stream B to agree:** the signed instance identity document in `hello` (§3.3).
+- **Not in PR 4:** the signed instance identity document in `hello` (§3.3), which waits for Stream B's agreement.
 
 ## 8. The setting that keeps it all off
 
@@ -1205,3 +1217,237 @@ Only with the pool, so the answer without it is #216's:
 - A human-decision resume of a remote run runs here from the mirrored branch without its worktree, as R3's fresh
   attempt does after removing one; it has not run against a real Ralphex.
 - Acceptance still runs on df-live-1 (PR 5).
+
+## 13. PR 4 as built
+
+What PR 4's code does, and what it decided where the plan above was silent or wrong (§7 is fixed to match). Everything
+stays behind the pool file, as before: without it nothing changes, and with `"dispatch": false` nothing is dispatched.
+A run whose profile allows no fresh attempt (R3's `fresh_attempts`; every live template has it) fails at a loss as in
+PR 3.
+
+### 13.1 What is lost, what moves, what is a restart
+
+On df-live-1 (`internal/builderpool/client.go`), a remote command's end is one of:
+- **lost** (`ErrBuilderLost`): serve's `lost` frame (no frame from the builder for its lost-after time, its connection
+  closed, its bye, or a move it made without a notice, below), serve's `stale` for the lease, or a relay that broke (a
+  frame from serve cut short, too large or that does not decode);
+- **serve stopping** (`ErrBuilderLost` with `ErrServeStopping`): serve said `bye` (`stopping`) on the run's relay before
+  it closed it. serve does so for every run, its relays before its builders' connections, whenever it stops on its own
+  (SIGTERM, SIGINT, `Close`): **a planned restart never costs a run a loss**;
+- **a restart** (`ErrBuilderLost` with `ErrRelayEnded`): the relay ended between frames (closed or reset) with no word
+  from serve: serve gone (crashed, killed). The run first waits up to 3 s (`relayEndGrace`) for its own stop: a serve
+  stopped together with its runs sends them SIGTERM too, and the run then takes R6's path (§13.5), uncounted; otherwise
+  it is a restart, counted;
+- **moved** (`ErrBuilderMoved`): the builder's `exit` says `moved` (§13.4) with the outcome `canceled` the run did not
+  ask for, or its `start` was refused `draining`. **serve relays a move only from a builder that said its machine is
+  going** (a `terminating` or `spot_interruption` notice, or a hello that drains): a moved exit or a `draining` refusal
+  from any other is taken as a broken builder (serve logs `abcp builder closed instance= reason=protocol detail="a move
+  without a notice of termination"`), which serve loses at once, so it is leased nothing more, and each of its runs
+  recovers as from a loss, which counts. A builder's word alone can never move a run.
+
+A builder lost before anything started on it (in `Prepare` or R3's `Attempt`) is as a builder that refused the
+dispatch: the run gives the slot back and takes another, nothing recorded; the loss counts (§13.2), serve's stop does
+not.
+
+### 13.2 The recovery, in the same `abcp run` (`internal/run/run.go`, `builder_dispatch.go`)
+
+After a remote command, when the end was a loss, a restart, serve stopping or a move, and **all that came back applied**
+(no rewrite, no bring-back that failed, nothing else failed around the command; a move may lack its last commit, §13.4)
+and the run's context lives:
+- **a rewrite first:** a branch rewritten at any time is `BRANCH_REWRITTEN`, as for a local walled run, whatever happened
+  to the builder and whatever stopped the run: it is never started again nor resumed (from the review of PR 4).
+- **the count:** a loss and a restart count; a move and serve stopping never do. The run's losses are its ledger's
+  (every process of the run: `InterruptionOf(...).BuilderLosses`, the `RECOVERY_REQUIRED` edges whose interruption is
+  `BUILDER_LOST` or `BUILDER_RESTART`) plus the ones lost here before anything started on them. **`MaxBuilderLosses` is
+  2: the first loss recovers, the second fails the run `BUILDER_LOST`, as before.** An unannounced restart counts so that
+  a serve that keeps failing cannot hold a run in a loop.
+- **the moves:** a run may move off draining builders **4 times on builders** (`MaxBuilderMoves`, its ledger's
+  `BUILDER_DRAINING` edges): past it, its next attempt waits for a local slot only, never asking serve again (and a
+  resumed run past it is not dispatched). With serve refusing a move without a notice (§13.1), this backstop bounds a
+  run's attempts whatever a builder says: at most 1, R3's 1, R6's 1, one loss and 5 moves (the fifth local), within the
+  16 a builder takes for R3's attempt on it. A run that cannot start again at all fails `BUILDER_LOST`.
+- **the ledger:** `IMPLEMENTING → RECOVERY_REQUIRED`, source `builder-recovery` (`run.RecoverySource`), payload
+  `interruption` (`BUILDER_LOST`, `BUILDER_DRAINING`, `BUILDER_RESTART`, `SERVE_STOPPING`), `recovery: RESUME`,
+  `next_attempt`, `builder_losses`, `builder` (`instance_id`, `slot`, `dispatch_id`, `epoch`) and R1's `failure_detail`
+  (`INTERRUPTED`), with the attempt's process metadata (its `builder` field) as evidence.
+- **the slot:** the lease is released (its last fetches applied first), and the run asks again by `acquireSlotOrBuilder`'s
+  rules and limits: a local slot when one is free, else a builder slot every 250 ms (`--builder-prefer` asks for the
+  builder first, as at its launch). Asked again, `held` is not for good: it can only be the old lease not yet freed.
+  serve also frees a released slot before it relays `released`, so a run asking at once is never told `held`.
+- **the attempt:** the next attempt (`attempt + 1`, its evidence and plan copy `-fresh-<n>`, Ralphex's "RESUMED
+  ATTEMPT" prompt as R6's) starts `RECOVERY_REQUIRED → EXECUTION_STARTING` with `attempt`, `resume_after: INTERRUPTED`
+  and `recovery_of` (the interruption), on a builder by a dispatch that goes on with the run (§13.3), or here in a local
+  wall (its local repository brought to the branch first). R3's fresh attempt stays available.
+- **R6 keeps its one resume:** an `EXECUTION_STARTING` that names `recovery_of` is not the run's resume after an
+  interruption (`InterruptionOf`'s `Resumed`), and a builder recovery's `RECOVERY_REQUIRED` says `RESUME`, so a run
+  whose `abcp run` dies while it waits for its next slot is resumed by serve's resume pass once its owner is gone.
+- **stopped while it waits:** SIGTERM leaves it at `RECOVERY_REQUIRED` for serve to resume when serve may (never resumed
+  before, nor asked to stop, nor itself a resume, whose record keeps serve from launching it again); an API
+  cancellation ends it `CANCELLED`.
+- **`GET /v1/capacity`:** a run waiting there counts as waiting for a slot (its `RECOVERY_REQUIRED` is
+  `builder-recovery`'s, not the `ralphex-adapter` one a SIGTERM records on the way out), and as **waiting for a builder
+  while it asks** serve and is told none is free (§12.6's rule, no longer only for `RUN_CREATED`: a resumed run asks
+  too), so Stream B's scale-out sees it. A run told `held` is not (serve forgets it, as before).
+
+### 13.3 A dispatch that goes on with a run
+
+A dispatch of a resumed run (`--resume`, `--resume-interrupted`) or of any attempt after the first carries the run's
+branch as df-live-1 holds it:
+- **df-live-1 (`walledRun.resumeBase`, `dispatchSpec`):** `startBranch` (the branch in the product repository, made at
+  the start commit if it is not there), the run's local repository brought to it (`syncMirror`, fast-forward), the review
+  base moved, and the mirrored progress files (`<run folder>/repo/.ralphex/progress`, plain names, regular files, read
+  without following a link, at most 64 of 64 MiB). The bundle is **the run's branch, made from the product repository**
+  (`git bundle create - refs/heads/<run branch>`); `repository` gains `resume_head` (that branch's head) and
+  `resume_history_sha256` (`HistorySetSHA256` of `git rev-list <start> <head>`, sorted: one digest whatever the walk's
+  order). Each progress file is a `files` entry of role `progress`, at `<run folder>/repo/.ralphex/progress/<name>`.
+- **the builder (`run.MakeBuilderFolder`):** clones the run's branch from the bundle at `resume_head`, makes the start
+  branch at the start commit and checks it out (the run's repository as it is on df-live-1), checks the start commit's
+  history (`history_sha256`), the whole history (`resume_history_sha256`) and that the branch starts at the start commit,
+  marks `resume_head` brought back (the rewrite guard keeps it), and writes the progress files new. Its mirror seeds its
+  shadow from the bundle and builds its first bundle on `resume_head`; each progress file's appends start after the bytes
+  it carried, with their digest, and df-live-1's mirror is seeded with the same bytes, so each file goes on growing in
+  place with one identity.
+- **Who may:** a resumed run is dispatched afresh **only while no attempt of it has run on df-live-1** (every
+  `EXECUTION_STARTING` names `runs_on` `builder`). Its local folder's repository is then ABCP's own mirror of the branch,
+  which the bring-back writes (§12.4); once a build has run there it is that build's, and ABCP runs no Git in it outside a
+  wall (`walled.go`), so such a run stays here.
+- **Once a bundle applies, it applies whole, within a bound** (from this PR, bounded from its review): its fetches run
+  past the lease's end and past a stop, within `applyBound` (2 minutes and a second per 16 MiB of the bundle, at most
+  about 4 minutes for the 2 GiB limit); a fetch that does not end by then is a bring-back that failed and the run stops.
+  The lease's end is checked between the two fetches: a lease that ended after the product repository took the bundle
+  leaves the run's own repository a step behind, which the next attempt brings up first (`syncMirror`), as it does after
+  an `abcp run` that stopped between them. One that waited for the setup lease when the lease ended is refused `stale`,
+  not counted a bring-back that failed.
+- **The progress files carried,** an empty one too, seed df-live-1's mirror: the builder's first append to one of them
+  appends to the file the mirror holds (only a file the mirror does not hold is made, `O_EXCL`); from the review of PR 4,
+  an empty one was refused for good.
+- **An attempt here that goes on with a run whose attempts all ran on builders** brings the local repository up first;
+  when the ledger that says where its attempts ran does not read, the attempt fails as a wall that cannot be made does
+  (source `build-wall`, `build_wall_unavailable`) rather than run on a repository that may lag the branch.
+- The start evidence's `runs_on` names `resume_head`.
+
+### 13.4 A draining builder's dispatches move (`internal/builder`)
+
+- Only a builder that said its machine is going may move a dispatch (§13.1). Stream B: 90 s and 30 s before
+  `action_at` suit both kinds (a termination hook's `action_at` is now + 600 s), and `move` acting once per dispatch
+  makes either order of the notice and the stop safe.
+- A `terminating` or `spot_interruption` notice (not `rebalance`) drains the builder (PR 3) and moves every dispatch
+  (`session.moveAll`), once per change of the notice: a running command is stopped as a cancel stops it (its process
+  group killed), then its last pass sends the bundle and the progress and waits for their answers, **by `moveBy`: 90 s
+  from now, and 30 s before `action_at`, at least 5 s** (`Timing.MoveMax`, `MoveMargin`; `action_at` is the machine's own
+  metadata read with its own clock), and the `exit` says `moved: <kind>`. A dispatch not started is refused `draining`
+  when it would prepare or start; one staged as the machine starts going is refused as a new one.
+- **On df-live-1** the run goes on as for a loss, interruption `BUILDER_DRAINING`, never counted. A move whose last
+  commit did not come back by its time goes on from what did (the last commit's edits are lost, as a loss's); a rewrite
+  or a bring-back that failed still stops the run.
+- **Scale-in:** the draining builder's count comes down as each moved dispatch is released (the run releases, serve frees
+  and tells its `leases`), so it reaches 0 and says `drained`; the new builder's protection is on from its reservation,
+  before the dispatch arrives (PR 3's `leases`).
+
+### 13.5 A restart of df-live-1's ABCP
+
+- **SIGTERM to `abcp run`:** a remote run stops at `RECOVERY_REQUIRED` (R6, `ralphex-adapter`, `interruption: SIGTERM`)
+  as a local one does, whatever its builder did on the way out (§12.4's `CANCELLED` is gone); serve's resume pass
+  launches `abcp run --resume-interrupted`, which is dispatched afresh (§13.3) by the same rules. `--builder-prefer` goes
+  with both resumes when the pool prefers builders for that run, as at its launch.
+- **The builders** lose the connection and stop their commands and remove their folders at once (PR 3; after 60 s
+  without an ack when it stays open), then register with the next serve. **The next serve's generation** fences every
+  old dispatch. No dispatch is resumed after a reconnect (§3.7's plan): each run dispatches afresh.
+- **An `abcp run` that outlives serve's stop** hears serve's `bye` and recovers in the same process (§13.2,
+  `SERVE_STOPPING`, never a loss), dispatched again under the new generation once serve listens, or in a local slot
+  as soon as one is free; a SIGTERM while it waits leaves it at `RECOVERY_REQUIRED` for serve's resume (R6). A relay
+  that ends without that word (serve crashed) is a restart, counted, unless the run's own SIGTERM comes within 3 s.
+- **Who signals the runs (Stream B's question).** serve starts each `abcp run` as a plain child (`startProcess`: no new
+  process group or session, no parent-death signal), and on its own SIGTERM it signals none of them. So a SIGTERM to
+  serve's PID alone (the restart script's) reaches no run: every `abcp run` outlives serve, reparented, and keeps its
+  build (a local one runs on; a remote one hears `bye` and recovers as above). Only a signal to the whole process group
+  (`kill -TERM -<pgid>`, a terminal's Ctrl-C, systemd's default `KillMode=control-group`) reaches the runs too, and then
+  each stops at R6's `RECOVERY_REQUIRED` for the next serve to resume.
+
+### 13.6 A run paused for a person
+
+- Its builder's exit comes after its last fetch is answered and its appends sent, so its branch and progress are
+  mirrored when the run reads the exit; the run then releases the slot with `reason: paused` before it records
+  `HUMAN_DECISION_REQUIRED` (serve logs it), so a paused run never holds a builder.
+- Its `--resume` is dispatched again by the same rules (§13.3), from the branch in the product repository and the
+  mirrored progress, or runs here from its local folder brought to the branch. **Its plan copy has a folder of its own**,
+  `abcp-ralphex-plan-<run digest>-resume-<n>` (`n` its resume ordinal), as a fresh attempt's has: the paused attempt
+  committed its own copy on the branch, and Ralphex finding the same file again would have nothing to commit.
+
+### 13.7 The messages PR 4 adds (§3.7)
+
+| Message | From | Fields |
+|---|---|---|
+| `recovery` | run, the first and only frame of its own socket connection | `run_id`, `owner_lease_id`, `reason` (`builder_lost`, `draining`, `restart`), `attempt`, `losses`, `limit` |
+
+`repository` gains `resume_head` and `resume_history_sha256`; `files` gain the role `progress`; `exit` gains `moved`
+(`spot_interruption`, `terminating`); `release` gains `reason` (`paused`); serve sends `bye` (`stopping`) on each run's
+relay when it stops; `recovery`'s `reason` may also be `stopping`. serve checks a `recovery` as a `reserve` (the caller's
+uid, the run's owner) and answers nothing. Both ends are the same binary.
+
+### 13.8 Log lines (each once per event)
+
+- serve: `abcp builder pool recovery starting run= reason=builder_lost|draining|restart|stopping attempt=N losses=L of 2` (from
+  the run's `recovery`, once per run and attempt: `abcp run`'s own output goes nowhere); `abcp builder pool dispatch moved
+  run= instance= slot= reason=spot_interruption|terminating` (as the moved exit is relayed); `abcp builder pool slot given
+  back run= instance= slot= reason=paused`; for a move without a notice, `abcp builder closed instance= reason=protocol
+  detail="a move without a notice of termination"` and the builder's `lost reason=protocol`.
+- the builder: `abcp builder dispatch <8 hex> moving run= reason= within=`, besides PR 3's `notice sent`, `draining`
+  and `drained`.
+
+### 13.9 Tests
+
+- Unit: the messages' round trip; serve's recovery line once and only from the run's owner, the paused release and the
+  moved dispatch logged once, a released slot free before the run hears it; a dispatch again after a lost builder under a
+  higher epoch, the lost builder's frames (from it come back, or from the new builder) answered stale; a run hearing its
+  relay end when serve stops; the builder's move (the engine stopped, the last bundle and progress sent, the exit moved,
+  logged once, drained to 0), a start refused `draining`, `moveBy`; a dispatch that goes on with a run (its branch, its
+  start branch, its mark, its progress, the first bundle on its head, appends after the seed; another history or a
+  progress file elsewhere refused); the ledger's loss count and the one resume kept; a resumed run dispatched only while
+  no attempt ran here; the capacity count of a resumed run and of one waiting at its own `RECOVERY_REQUIRED`;
+  `--builder-prefer` for a resume.
+- In-process (the builder in the test's process): a lost builder recovered on a second builder from the branch and
+  progress that came back, counted waiting for a builder while it asks, the second builder's protection on before its
+  dispatch; recovered in a local slot (a real local wall); a second loss failing `BUILDER_LOST`; a builder lost while it
+  prepares replaced with nothing recorded and counted; Spot's notice moving the dispatch with nothing lost (the builder's
+  periodic fetch-back off, so it all comes in the last pass), not counted, the builder drained; SIGTERM on a builder
+  stopping at `RECOVERY_REQUIRED` and its `--resume-interrupted` dispatched afresh; serve restarted under the run, which
+  goes on under the new generation; a paused run's slot given back and its `--resume` dispatched to another builder with
+  its own plan copy.
+- Two processes (the real `abcp builder`, bubblewrap, TLS on 127.0.0.1), with fake engines that keep the pinned
+  Ralphex's worktree and plan rules and check their branch and progress came with them: a builder killed with `kill -9`
+  mid-run, the run recovered on the second builder with its branch intact; Spot's notice, the dispatch moved to the
+  other builder with nothing lost and no loss counted, the builder drained to 0; a pause, its slot given back and nothing
+  left on its builder, its resume dispatched to another builder and accepted.
+- From the review of the tests here: two timing races in PR 3's tests (a log line read before serve wrote it; an output
+  frame before `started`) are waited for.
+- From the review of PR 4 (nine findings, each test failing with its fix taken out): a rewrite with a lost builder at a
+  SIGTERM fails `BRANCH_REWRITTEN`, never resumed; a bundle fetch that never ends is ended at its bound and the walled
+  run freed, and a lease that ends between the two fetches leaves the run's repository for `syncMirror`; an empty seeded
+  progress file takes its first append; a local resume whose ledger does not read fails; a run moved past its cap goes
+  on in a local slot; only a relay that ends (closed, reset) is a restart, a broken frame a loss; a staged progress file
+  of another size says both sizes; a move or a `draining` refusal without a notice loses the builder and counts; serve's
+  stop says `bye` (`SERVE_STOPPING`, no loss), a crash's relay end does not, and a SIGTERM within 3 s of it takes R6's
+  path.
+
+### 13.10 What changed in PR 2 and PR 3's behaviour
+
+- serve frees a released slot before it relays `released` (a run asking again could be told `held`, which was for good).
+- serve, stopping, says `bye` on its runs' relays and closes them before its builders' connections.
+- A bundle that has started to apply applies whole, within its bound; a fetch cut short by the lease's end is no longer a
+  failed bring-back.
+- A builder's `draining` refusal at prepare is a refusal only from a builder that sent its notice (PR 3 took it from any).
+- A rewrite wins over a lost builder in the run's stop, as PR 3 meant (`BRANCH_REWRITTEN`).
+- §12.6's `waiting_for_builder` counts every waiting run that asks, not only new ones.
+
+### 13.11 Left for review, and for later
+
+- **The signed instance identity document** in `hello` (§3.3, §10 question 3): left out until Stream B agrees its exact
+  form (the fields serve checks, and where root puts the document and its signature for `abcp builder`).
+- **Acceptance on builders** (PR 5): acceptance still runs on df-live-1.
+- A run that stops between the two fetches of one bundle leaves its local repository a step behind the product
+  repository; the next attempt brings it up first (`syncMirror`), so nothing builds on the old head.
+- A move whose last commit missed its time goes on without it; Spot's 2 minutes make that unlikely, the termination hook's
+  600 s more so.
+- A builder's `busy` refusal is still taken from any builder, as in PR 3 (serve leases only slots it holds free).
+- A resumed run whose earlier attempt ran on df-live-1 stays on df-live-1 for good (§13.3).

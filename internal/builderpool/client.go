@@ -82,6 +82,28 @@ func (c *Client) Reserve(ctx context.Context, reserve builderproto.Reserve) (bui
 	}
 }
 
+// NoteRecovery tells serve that the run starts its attempt again (PR 4), on a connection of its own, for serve's log.
+// Best effort: a note that does not reach serve changes nothing of the run.
+func (c *Client) NoteRecovery(ctx context.Context, recovery builderproto.Recovery) {
+	recovery.OwnerLeaseID = c.ownerLeaseID
+	header, err := builderproto.Encode(&recovery)
+	if err != nil {
+		return
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var dialer net.Dialer
+	raw, err := dialer.DialContext(dialCtx, "unix", c.socket)
+	if err != nil {
+		return
+	}
+	defer raw.Close()
+	_ = raw.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = builderproto.WriteFrame(raw, header, nil)
+	// serve closes the connection once it has logged the note.
+	_, _ = builderproto.ReadFrame(raw)
+}
+
 type commandState struct {
 	id             string
 	limit          int64
@@ -151,7 +173,21 @@ func (l *clientLease) read() {
 	for {
 		frame, err := l.conn.Receive()
 		if err != nil {
-			l.setLost(builderproto.ErrBuilderLost)
+			if builderproto.ConnectionEnded(err) {
+				// serve's relay ended without a lost frame or its bye first: serve itself went (PR 4: recovered with
+				// reason restart, counted).
+				l.setLost(fmt.Errorf("%w: %w", builderproto.ErrBuilderLost, builderproto.ErrRelayEnded))
+			} else {
+				// A frame cut short, too large or that does not decode is the relay broken, not serve gone.
+				l.setLost(fmt.Errorf("%w: the relay broke: %w", builderproto.ErrBuilderLost, err))
+			}
+			return
+		}
+		if bye, ok := frame.Message.(*builderproto.Bye); ok {
+			// serve is stopping (its own SIGTERM, a planned restart) and says so before it closes the relay: the run
+			// recovers, never charged a loss (PR 4).
+			l.setLost(fmt.Errorf("%w: %w: %s", builderproto.ErrBuilderLost, builderproto.ErrServeStopping, bounded(bye.Reason, 64)))
+			l.conn.Close()
 			return
 		}
 		message, ok := frame.Message.(builderproto.DispatchMessage)
@@ -584,7 +620,8 @@ func (l *clientLease) Run(ctx context.Context, command supervisor.Command) (supe
 					result.StartedAt = at
 				}
 			case *builderproto.Exit:
-				if message.CommandID != state.id || message.Head != "" && !commitID(message.Head) {
+				if message.CommandID != state.id || message.Head != "" && !commitID(message.Head) ||
+					message.Moved != "" && message.Moved != "spot_interruption" && message.Moved != "terminating" {
 					return result, fmt.Errorf("%w: exit for another command", builderproto.ErrFrame)
 				}
 				// The builder answers exit once its last fetch-back is answered; whatever is still being applied is waited
@@ -596,6 +633,10 @@ func (l *clientLease) Run(ctx context.Context, command supervisor.Command) (supe
 				l.mu.Unlock()
 				exit = message
 			case *builderproto.Failed:
+				if message.Code == "draining" {
+					// The builder's machine is going and the command never started there: the run goes on elsewhere.
+					return result, fmt.Errorf("%w: %s at %s", builderproto.ErrBuilderMoved, message.Code, message.Stage)
+				}
 				return result, fmt.Errorf("start the engine's command on the builder: %s %s: %s", message.Stage, message.Code, message.Words)
 			default:
 				return result, fmt.Errorf("%w: a %s frame while the command runs", builderproto.ErrFrame, builderproto.TypeOf(message))
@@ -632,7 +673,13 @@ func (l *clientLease) Run(ctx context.Context, command supervisor.Command) (supe
 		result.EndedAt = at
 	}
 	state.stdout.truncated, state.stderr.truncated = exit.Stdout.Truncated, exit.Stderr.Truncated
-	return l.finish(command, state, result, exit)
+	result, err := l.finish(command, state, result, exit)
+	if err == nil && exit.Moved != "" && outcome == supervisor.OutcomeCanceled && !cancelled {
+		// The builder stopped the command itself, its machine going, once its work came back (PR 4): the run goes on
+		// elsewhere. A command that ended on its own first, or one the run cancelled, ends as it did.
+		err = fmt.Errorf("%w: %s", builderproto.ErrBuilderMoved, exit.Moved)
+	}
+	return result, err
 }
 
 // finish writes the kept streams to their sinks and checks them against the exit's counts: a gap or a difference fails
@@ -698,7 +745,10 @@ func (l *clientLease) retire() {
 }
 
 // Release asks the builder to remove the run's folder, staging and secrets, and waits for released or the loss.
-func (l *clientLease) Release(ctx context.Context) error {
+func (l *clientLease) Release(ctx context.Context) error { return l.ReleaseBecause(ctx, "") }
+
+// ReleaseBecause is Release with the reason serve logs (builderproto.ReleasePaused).
+func (l *clientLease) ReleaseBecause(ctx context.Context, reason string) error {
 	defer l.removeFetchDir()
 	l.mu.Lock()
 	retired := l.retired
@@ -707,7 +757,7 @@ func (l *clientLease) Release(ctx context.Context) error {
 		return nil
 	}
 	defer l.conn.Close()
-	if err := l.conn.Send(&builderproto.Release{Ref: l.ref}, nil); err != nil {
+	if err := l.conn.Send(&builderproto.Release{Ref: l.ref, Reason: reason}, nil); err != nil {
 		return nil
 	}
 	wait, cancel := context.WithTimeout(context.WithoutCancel(ctx), l.client.ReleaseWait)

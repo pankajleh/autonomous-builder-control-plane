@@ -35,11 +35,39 @@ import (
 // RecoveryResume is the recovery a RECOVERY_REQUIRED transition names when the run may be resumed after an interruption.
 const RecoveryResume = "RESUME"
 
-// The interruption a RECOVERY_REQUIRED transition names: the signal abcp run received, or its owner gone without one.
+// The interruption a RECOVERY_REQUIRED transition names: the signal abcp run received, or its owner gone without one;
+// or (builder pool PR 4) the run's builder lost, its builder's machine going (a move), or serve's relay ended (serve
+// restarted while abcp run lived). The run starts its attempt again itself after the builder ones, in the same abcp run.
 const (
-	InterruptionSIGTERM   = "SIGTERM"
-	InterruptionOwnerGone = "OWNER_GONE"
+	InterruptionSIGTERM        = "SIGTERM"
+	InterruptionOwnerGone      = "OWNER_GONE"
+	InterruptionBuilderLost    = "BUILDER_LOST"
+	InterruptionBuilderMoved   = "BUILDER_DRAINING"
+	InterruptionBuilderRestart = "BUILDER_RESTART"
+	// InterruptionServeStopping: serve said it was stopping (a planned ABCP restart): never a loss.
+	InterruptionServeStopping = "SERVE_STOPPING"
 )
+
+// builderInterruption reports whether a RECOVERY_REQUIRED's interruption is a builder's (PR 4), and whether it counts
+// as one of the run's builder losses (a move never does).
+func builderInterruption(interruption string) (builder, counted bool) {
+	switch interruption {
+	case InterruptionBuilderLost, InterruptionBuilderRestart:
+		return true, true
+	case InterruptionBuilderMoved, InterruptionServeStopping:
+		return true, false
+	}
+	return false, false
+}
+
+// RecoverySource is the ledger source of a run's own move to RECOVERY_REQUIRED when its builder was lost or moved (PR
+// 4): the run waits there for another slot, local or on another builder, unlike the SIGTERM one ralphex-adapter records
+// on its way out (GET /v1/capacity counts it as waiting).
+const RecoverySource = "builder-recovery"
+
+// RecoveryOfKey is the start evidence's key naming the builder interruption an attempt recovers from (PR 4); an attempt
+// started after one is not the run's one resume after an interruption.
+const RecoveryOfKey = "recovery_of"
 
 // ErrNotResumable says abcp run --resume-interrupted found nothing it may resume; it recorded nothing.
 var ErrNotResumable = errors.New("RESUME_NOT_ALLOWED: the run cannot be resumed after an interruption")
@@ -83,6 +111,11 @@ type Interruption struct {
 	CancelRequested bool
 	// FreshAttemptUsed: R3's fresh attempt ran (a RETRYING edge), so the resumed run gets none.
 	FreshAttemptUsed bool
+	// BuilderLosses counts the run's builder losses (PR 4): RECOVERY_REQUIRED edges whose interruption is BUILDER_LOST or
+	// BUILDER_RESTART. A move off a draining builder is not one, nor a planned restart (SERVE_STOPPING). BuilderMoves
+	// counts the moves (BUILDER_DRAINING).
+	BuilderLosses int
+	BuilderMoves  int
 	// LastEvent is when the run's ledger last recorded anything.
 	LastEvent time.Time
 	// recoveryResume: the run's RECOVERY_REQUIRED names recovery RESUME (only this package records one).
@@ -110,7 +143,8 @@ func InterruptionOf(events []ledger.Event) Interruption {
 		switch event.StateTo {
 		case domain.StateExecutionStarting:
 			facts.Attempts++
-			if event.StateFrom == domain.StateRecoveryRequired {
+			// An attempt the run started itself after its builder was lost or moved (PR 4) is not its one resume.
+			if _, builder := event.Payload[RecoveryOfKey].(string); event.StateFrom == domain.StateRecoveryRequired && !builder {
 				facts.Resumed = true
 			}
 		case domain.StateRetrying:
@@ -118,6 +152,13 @@ func InterruptionOf(events []ledger.Event) Interruption {
 		case domain.StateRecoveryRequired:
 			recovery, _ := event.Payload["recovery"].(string)
 			facts.recoveryResume = recovery == RecoveryResume
+			interruption, _ := event.Payload["interruption"].(string)
+			if _, counted := builderInterruption(interruption); counted {
+				facts.BuilderLosses++
+			}
+			if interruption == InterruptionBuilderMoved {
+				facts.BuilderMoves++
+			}
 		}
 	}
 	return facts

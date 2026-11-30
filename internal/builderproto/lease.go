@@ -20,8 +20,22 @@ func (e *ErrNoBuilder) Error() string { return "no builder slot: " + e.Reason }
 var PermanentNoBuilder = map[string]bool{"off": true, "lane": true, "account": true, "task": true, "not_owner": true, "held": true}
 
 // ErrBuilderLost says the dispatch's builder was lost (no frame for its lost-after time, or its connection closed), or
-// the relay to it was: the run fails as builder_lost (PR 2; PR 4 dispatches it again).
+// the relay to it was. PR 4: the run starts the attempt again, on another builder or a local slot, and fails as
+// builder_lost at its second loss.
 var ErrBuilderLost = errors.New("builder_lost")
+
+// ErrRelayEnded, with ErrBuilderLost, says serve's relay ended without a lost frame: serve itself stopped (an ABCP
+// restart while abcp run lived). The run recovers as for a loss, with reason restart.
+var ErrRelayEnded = errors.New("serve's relay ended")
+
+// ErrServeStopping, with ErrBuilderLost, says serve told the run it was stopping (its bye: a planned ABCP restart) before
+// its relay ended: the run recovers, and it is never counted as a loss.
+var ErrServeStopping = errors.New("serve is stopping")
+
+// ErrBuilderMoved says the builder stopped the command itself because its machine is going (Spot's notice, the
+// termination hook), once its work came back (PR 4): the run starts the attempt again elsewhere, and the move never
+// counts as a loss.
+var ErrBuilderMoved = errors.New("builder_moved")
 
 // ErrOutputIncomplete says the output that arrived is not what the builder's exit counted: the command fails.
 var ErrOutputIncomplete = errors.New("builder_output_incomplete")
@@ -81,6 +95,12 @@ type Dispatcher interface {
 	Reserve(ctx context.Context, reserve Reserve) (Lease, error)
 }
 
+// RecoveryNoter is a Dispatcher that tells serve of a run's recovery, for serve's log (PR 4). Best effort: a note that
+// does not reach serve (it is restarting) changes nothing of the run.
+type RecoveryNoter interface {
+	NoteRecovery(ctx context.Context, recovery Recovery)
+}
+
 // Lease is one builder slot for one run, with its epoch. It runs the engine's command only (a run.CommandRunner).
 type Lease interface {
 	Reserved() Reserved
@@ -92,6 +112,8 @@ type Lease interface {
 	Output() (stdout, stderr StreamSummary)
 	// Release gives the slot back: the builder removes the run's folder, its staging and the secrets.
 	Release(ctx context.Context) error
+	// ReleaseBecause is Release with the reason serve logs (ReleasePaused).
+	ReleaseBecause(ctx context.Context, reason string) error
 	// SetBringBack names what the run does with what the builder brings back (PR 3); set before Run.
 	SetBringBack(BringBack)
 	// Attempt sends R3's fresh attempt (the worktree's removal and the attempt's files) and answers prepared again.

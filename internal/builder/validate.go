@@ -62,6 +62,11 @@ func (b *Builder) validateSpec(spec *builderproto.Dispatch, fresh bool) error {
 	if len(repository.UserName) > 256 || len(repository.UserEmail) > 256 || strings.ContainsAny(repository.UserName+repository.UserEmail, "\n\x00") {
 		return errors.New("the dispatch's git identity")
 	}
+	resume := repository.ResumeHead != ""
+	if resume && (!commitSHA.MatchString(repository.ResumeHead) || !builderproto.ValidDigest(repository.ResumeHistorySHA256) || repository.RunBranch == repository.Branch) ||
+		!resume && repository.ResumeHistorySHA256 != "" {
+		return errors.New("the dispatch's run branch to go on with")
+	}
 	if base := spec.ReviewBase; base != nil && (!branchName.MatchString(base.Branch) || !commitSHA.MatchString(base.At)) {
 		return errors.New("the dispatch's review base")
 	}
@@ -88,12 +93,22 @@ func (b *Builder) validateSpec(spec *builderproto.Dispatch, fresh bool) error {
 			return fmt.Errorf("a folder of role %q", folder.Role)
 		}
 	}
-	if len(spec.Files) > MaxFiles {
-		return fmt.Errorf("more than %d files", MaxFiles)
+	progress := 0
+	for _, file := range spec.Files {
+		if file.Role == builderproto.RoleProgress {
+			progress++
+		}
+	}
+	if len(spec.Files)-progress > MaxFiles || progress > builderproto.MaxProgressFiles {
+		return fmt.Errorf("more than %d files, or %d progress files", MaxFiles, builderproto.MaxProgressFiles)
 	}
 	ids, targets, roles := map[string]bool{}, map[string]bool{}, map[string]int{}
 	for _, file := range spec.Files {
-		if !builderproto.ValidID(file.ID) || ids[file.ID] || !clean(file.Target) || targets[file.Target] || file.Size < 0 || file.Size > MaxFileBytes || !builderproto.ValidDigest(file.SHA256) {
+		limit := int64(MaxFileBytes)
+		if file.Role == builderproto.RoleProgress {
+			limit = builderproto.MaxProgressBytes
+		}
+		if !builderproto.ValidID(file.ID) || ids[file.ID] || !clean(file.Target) || targets[file.Target] || file.Size < 0 || file.Size > limit || !builderproto.ValidDigest(file.SHA256) {
 			return fmt.Errorf("the file %q: its ID, target, size or digest", file.ID)
 		}
 		ids[file.ID], targets[file.Target] = true, true
@@ -119,6 +134,13 @@ func (b *Builder) validateSpec(spec *builderproto.Dispatch, fresh bool) error {
 		case builderproto.RoleRalphexConfig:
 			if config == "" || !inside(config, file.Target) {
 				return fmt.Errorf("Ralphex's settings file %s is not in its settings folder", file.Target)
+			}
+		case builderproto.RoleProgress:
+			// A mirrored progress file of a dispatch that goes on with the run: a plain name in the repository's
+			// .ralphex/progress, nowhere else.
+			if !resume || filepath.Dir(file.Target) != filepath.Join(repo, ".ralphex", "progress") ||
+				!builderproto.ValidAppendName(builderproto.AppendProgress, filepath.Base(file.Target)) {
+				return fmt.Errorf("the progress file %s is not a plain name in the run's progress folder", file.Target)
 			}
 		default:
 			return fmt.Errorf("a file of role %q", file.Role)

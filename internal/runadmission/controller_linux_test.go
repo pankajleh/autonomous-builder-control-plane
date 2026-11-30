@@ -1645,3 +1645,33 @@ func TestOnlyANewRunThePoolTakesIsLaunchedPreferringABuilder(t *testing.T) {
 		t.Fatalf("a run abcp run would keep local = %v", argv)
 	}
 }
+
+// PR 4: a run resumed after a human decision is dispatched again by the same rules as at its launch: the pool's
+// preference too.
+func TestAResumedRunThePoolTakesIsLaunchedPreferringABuilder(t *testing.T) {
+	real := dispatchFacts
+	dispatchFacts = func(AdmissionBindingV1) (runctl.BuilderCandidate, error) {
+		return runctl.BuilderCandidate{Lane: "codex-api", Task: "0f8e2c1a-6b7d-4e3f-9a1b-2c3d4e5f6a7b"}, nil
+	}
+	defer func() { dispatchFacts = real }()
+	for _, takes := range []bool{true, false} {
+		fixture := newAdmissionFixture(t, true)
+		fixture.controller.SetBuilderDispatchSocket("/service/builders/dispatch.sock")
+		fixture.controller.SetBuilderPreference(func(runctl.BuilderCandidate) bool { return takes })
+		if _, err := fixture.controller.AdmitRun(context.Background(), fixture.principal, fixture.request); err != nil {
+			t.Fatal(err)
+		}
+		fixture.closeLocks()
+		if err := fixture.controller.ResumeRun(context.Background(), DeriveRunID(fixture.principal.PrincipalID, fixture.request.RequestID)); err != nil {
+			t.Fatal(err)
+		}
+		fixture.mu.Lock()
+		starts := append([][]string(nil), fixture.starts...)
+		fixture.mu.Unlock()
+		if len(starts) != 2 || !containsArg(starts[1], "--resume") || containsArg(starts[1], "--builder-prefer") != takes {
+			t.Fatalf("takes %t: the resume's argv = %v", takes, starts)
+		}
+		fixture.closeLocks()
+		fixture.controller.Close()
+	}
+}

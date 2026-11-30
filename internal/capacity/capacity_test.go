@@ -636,9 +636,11 @@ func TestCapacityFailsClosedWithoutItsSources(t *testing.T) {
 }
 
 // PR 3, with the builder pool: slots.builders is the slots of the builders not draining that ANY build may use, 0
-// while dispatch is limited; builders.slots every registered builder's; waiting_for_builder the new builds waiting that
-// a builder could take now (a resumed build, or a fresh attempt, waits for a local slot), with the oldest's wait; a run
-// holding a builder slot never waits.
+// while dispatch is limited; builders.slots every registered builder's; waiting_for_builder the waiting builds a
+// builder could take now that asked serve for one, with the oldest's wait; a run holding a builder slot never waits.
+// PR 4: a resumed build asks for a builder too, and so does one whose builder was lost, at its own RECOVERY_REQUIRED
+// (builder-recovery), until it is dispatched again; a run stopping at the RECOVERY_REQUIRED it recorded on its way out
+// does not wait.
 func TestWithTheBuilderPoolTheCapacityCountsBuildersAndTheBuildsTheyCouldTake(t *testing.T) {
 	now := start
 	ago := func(minutes int) time.Time { return now.Add(-time.Duration(minutes) * time.Minute) }
@@ -650,11 +652,13 @@ func TestWithTheBuilderPoolTheCapacityCountsBuildersAndTheBuildsTheyCouldTake(t 
 		"new-development": run(development, history(minutesAgo(now, 3), ""), ago(3)),
 		"resumed-qa":      run(product, history(minutesAgo(now, 50, 49, 48, 47, 20), "resume-controller", domain.StateAuthorityValidated, domain.StateExecutionStarting, domain.StateImplementing, domain.StateRecoveryRequired), ago(21)),
 		"new-refused":     run(product, history(minutesAgo(now, 7), ""), ago(7)),
+		"lost-qa":         run(product, history(minutesAgo(now, 30, 29, 28, 27, 4), "builder-recovery", domain.StateAuthorityValidated, domain.StateExecutionStarting, domain.StateImplementing, domain.StateRecoveryRequired), ago(30)),
+		"stopping-qa":     run(product, history(minutesAgo(now, 30, 29, 28, 27, 2), "ralphex-adapter", domain.StateAuthorityValidated, domain.StateExecutionStarting, domain.StateImplementing, domain.StateRecoveryRequired), ago(30)),
 	})
-	eligible := map[string]bool{"new-qa": true, "new-development": true, "resumed-qa": true, "new-refused": true}
+	eligible := map[string]bool{"new-qa": true, "new-development": true, "resumed-qa": true, "new-refused": true, "lost-qa": true, "stopping-qa": true}
 	// new-refused could go, but serve refused it for good (not its owner): it asks no more, so it is not asking.
 	pool := Builders{Registered: 3, Draining: 1, Slots: 6, Running: 1, Free: 3, Leased: map[string]bool{"on-a-builder": true},
-		Asking: map[string]bool{"new-qa": true, "new-development": true, "resumed-qa": true, "new-customer": true}}
+		Asking: map[string]bool{"new-qa": true, "new-development": true, "resumed-qa": true, "new-customer": true, "lost-qa": true, "stopping-qa": true}}
 	count := func(open int) serviceapi.CapacityV1 {
 		t.Helper()
 		pool.Open = open
@@ -680,11 +684,11 @@ func TestWithTheBuilderPoolTheCapacityCountsBuildersAndTheBuildsTheyCouldTake(t 
 	if limited.Slots.Builders != 0 || limited.Builders == nil || *limited.Builders != (serviceapi.CapacityBuildersV1{Registered: 3, Draining: 1, Slots: 6, Running: 1, Free: 3}) {
 		t.Fatalf("limited: slots %+v builders %+v", limited.Slots, limited.Builders)
 	}
-	if limited.WaitingForSlot != 5 || *limited.WaitingForBuilder != 2 || *limited.OldestBuilderWaitSeconds != 6*60 || limited.Running != 1 {
+	if limited.WaitingForSlot != 6 || *limited.WaitingForBuilder != 4 || *limited.OldestBuilderWaitSeconds != 20*60 || limited.Running != 1 {
 		t.Fatalf("limited: waiting %d for a builder %d oldest %d running %d", limited.WaitingForSlot, *limited.WaitingForBuilder, *limited.OldestBuilderWaitSeconds, limited.Running)
 	}
 	for _, repository := range limited.Repositories {
-		if want := map[string]int{product: 1, development: 1}[repository.Key]; *repository.WaitingForBuilder != want {
+		if want := map[string]int{product: 3, development: 1}[repository.Key]; *repository.WaitingForBuilder != want {
 			t.Fatalf("repository %s waits %d for a builder, want %d", repository.Key, *repository.WaitingForBuilder, want)
 		}
 	}

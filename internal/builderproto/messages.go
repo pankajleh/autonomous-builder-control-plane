@@ -143,7 +143,9 @@ type Drain struct {
 	Reason string `json:"reason"`
 }
 
-// Notice is defined now; its behaviour is PR 4's.
+// Notice is root's helper's notice of the machine going (§3.4). PR 4: spot_interruption and terminating drain the
+// builder and move its running dispatches (each stops its command, brings its work back once more and exits Moved);
+// rebalance stays a word in the log.
 type Notice struct {
 	Base
 	Kind     string `json:"kind"`
@@ -224,6 +226,32 @@ type NoBuilder struct {
 	Free   int    `json:"free"`
 }
 
+// Recovery reasons (PR 4): why a run starts its attempt again in the same abcp run, its builder lost (a lost frame),
+// moved off a draining builder (a notice of termination), serve's relay ended without a word (serve gone while the run
+// lived), or serve stopping (its bye on the relay first: a planned restart).
+const (
+	RecoveryBuilderLost = "builder_lost"
+	RecoveryDraining    = "draining"
+	RecoveryRestart     = "restart"
+	// RecoveryStopping: serve said it was stopping before the relay ended (a planned restart), never a loss.
+	RecoveryStopping = "stopping"
+)
+
+// Recovery (run, the first and only frame of its own socket connection): the run starts its attempt again after its
+// builder was lost, moved or its relay ended (PR 4). serve checks the caller as for reserve and logs it once, since
+// abcp run has no log of its own (its output goes nowhere). Attempt is the attempt the recovery starts; Losses the
+// builder losses the run has had, this one with them when it counts (a move or a planned stop never does); Limit the
+// losses that fail it.
+type Recovery struct {
+	Base
+	RunID        string `json:"run_id"`
+	OwnerLeaseID string `json:"owner_lease_id"`
+	Reason       string `json:"reason"`
+	Attempt      int    `json:"attempt"`
+	Losses       int    `json:"losses"`
+	Limit        int    `json:"limit"`
+}
+
 // Dispatch messages, relayed; every one carries its dispatch and epoch.
 
 // RepositorySpec is the run's repository as the builder makes it from the base bundle.
@@ -236,6 +264,13 @@ type RepositorySpec struct {
 	HistorySHA256 string `json:"history_sha256"`
 	UserName      string `json:"user_name,omitempty"`
 	UserEmail     string `json:"user_email,omitempty"`
+	// ResumeHead, set for a dispatch that goes on with a run whose branch has come back already (PR 4: after a lost
+	// builder, a move, an interruption or a pause), is the run's branch in the product repository: the bundle is then
+	// that branch's, made from the product repository, and the builder makes the run's repository with the branch at
+	// ResumeHead and the start branch at StartSHA. ResumeHistorySHA256 is the digest of that repository's whole history,
+	// sorted (HistorySetSHA256 of git rev-list StartSHA ResumeHead).
+	ResumeHead          string `json:"resume_head,omitempty"`
+	ResumeHistorySHA256 string `json:"resume_history_sha256,omitempty"`
 }
 
 // ReviewBaseSpec is the review base of a build from a template copy.
@@ -257,6 +292,9 @@ const (
 	RoleRalphexConfig = "ralphex_config"
 	// RoleSessions is the engine's session folder, a writable folder in the run's engine home.
 	RoleSessions = "sessions"
+	// RoleProgress is one of the run's mirrored progress files (PR 4), written new in the run's repository's
+	// .ralphex/progress, so Ralphex goes on with its plan's one progress session on another machine.
+	RoleProgress = "progress"
 )
 
 // FileSpec is one file the dispatch carries, in the stream file:<id>.
@@ -407,6 +445,9 @@ type Exit struct {
 	// Head is the run's branch in the run's repository on the builder once its last fetch-back was answered (PR 3),
 	// empty when the build never made the branch: abcp run checks that it is what came back.
 	Head string `json:"head,omitempty"`
+	// Moved (PR 4) is the notice's kind when the builder stopped the command itself because its machine is going
+	// (spot_interruption, terminating), after its last fetch-back and appends: the run goes on elsewhere, nothing lost.
+	Moved string `json:"moved,omitempty"`
 }
 
 type Cancel struct {
@@ -427,7 +468,14 @@ type Failed struct {
 type Release struct {
 	Base
 	Ref
+	// Reason (PR 4) is why the run gives its slot back before its end, for serve's log: ReleasePaused for a run paused
+	// for a person, once its branch and progress came back.
+	Reason string `json:"reason,omitempty"`
 }
+
+// ReleasePaused is the release of a run paused for a person (HUMAN_DECISION_REQUIRED): a paused run never holds a
+// builder.
+const ReleasePaused = "paused"
 
 type Released struct {
 	Base
@@ -626,6 +674,7 @@ func init() {
 	register("reserve", &Reserve{})
 	register("reserved", &Reserved{})
 	register("no_builder", &NoBuilder{})
+	register("recovery", &Recovery{})
 	register("dispatch", &Dispatch{})
 	register("data", &Data{})
 	register("end", &End{})

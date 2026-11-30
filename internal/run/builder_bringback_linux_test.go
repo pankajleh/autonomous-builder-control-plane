@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
 )
@@ -335,5 +336,97 @@ func TestABundleIsStagedBesideTheProductRepository(t *testing.T) {
 	again, _ := f.b.BundleDir()
 	if _, err := os.Stat(dir); !os.IsNotExist(err) || again == dir {
 		t.Fatalf("the run's earlier bundle folder is still there: %v", err)
+	}
+}
+
+// Review of PR 4, finding 3: a dispatch that goes on with the run seeds the mirror with its progress files, an empty one
+// among them; the builder's first append to it, at offset 0, appends to the file the mirror holds rather than making
+// one anew, which the file already there would refuse for good.
+func TestAnEmptySeededProgressFileTakesItsFirstAppend(t *testing.T) {
+	f := newBringBackFixture(t)
+	dir := filepath.Join(f.w.repository, ".ralphex", "progress")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(dir, "progress-plan.txt"), nil, 0o600)
+	progress, err := f.w.mirroredProgress()
+	if err != nil || len(progress) != 1 || len(progress[0].data) != 0 {
+		t.Fatalf("the mirrored progress = %+v %v", progress, err)
+	}
+	f.b.seed(&resumeBase{head: f.start, progress: progress})
+	line := []byte("# Ralphex progress plan.md\n")
+	if err := f.b.Append(builderproto.Append{Kind: builderproto.AppendProgress, Name: "progress-plan.txt", Offset: 0, Size: int64(len(line)), PrefixSHA256: digestHex(nil)}, line); err != nil {
+		t.Fatalf("the first append to an empty seeded file = %v", err)
+	}
+	if data, _ := os.ReadFile(filepath.Join(dir, "progress-plan.txt")); string(data) != string(line) {
+		t.Fatalf("the progress = %q", data)
+	}
+}
+
+// Review of PR 4, finding 2: once a bundle has started to apply, neither the lease's end nor a stop cuts it short, but
+// it is bounded: a fetch that never ends is ended at its bound, the bring-back fails, and the walled run is free again.
+// The lease ending between the two fetches leaves the run's own repository a step behind, for the next attempt's
+// syncMirror to bring up.
+func TestAStartedBundleAppliesWithinItsBound(t *testing.T) {
+	realFetch, realBound := fetchBundle, applyBound
+	defer func() { fetchBundle, applyBound = realFetch, realBound }()
+	applyBound = func(string) time.Duration { return 300 * time.Millisecond }
+
+	// The second fetch, into the run's own repository, never ends by itself; the apply's own context is stopped too.
+	f := newBringBackFixture(t)
+	stopped, stop := context.WithCancel(context.Background())
+	defer stop()
+	fetchBundle = func(ctx context.Context, repository, bundle, ref string) (string, error) {
+		if repository == f.w.repository {
+			<-ctx.Done()
+			return builderproto.RefusedBundle, ctx.Err()
+		}
+		// The run is stopped once the bundle has started to apply.
+		defer stop()
+		return realFetch(ctx, repository, bundle, ref)
+	}
+	one := f.commit(t, "one.txt")
+	done := make(chan struct{})
+	var head, code string
+	var err error
+	go func() {
+		defer close(done)
+		head, code, err = f.w.applyBundle(stopped, builderproto.Fetch{Seq: 1, Head: one, Previous: f.start, Bundle: true},
+			f.bundle(t, "refs/heads/"+f.w.branch, f.start), func() bool { return true })
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a fetch that never ends held the apply past its bound")
+	}
+	if err == nil || head != one || code != "" {
+		t.Fatalf("the bounded apply = %s %q %v", head, code, err)
+	}
+	if got := runGit(t, f.product, "rev-parse", "refs/heads/"+f.w.branch); got != one {
+		t.Fatalf("the product repository = %s", got)
+	}
+	// The walled run is free again: the next attempt brings the run's own repository up to the product repository's.
+	if err := f.w.syncMirror(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := runGit(t, f.w.repository, "rev-parse", "refs/heads/"+f.w.branch); got != one {
+		t.Fatalf("the run's own repository = %s", got)
+	}
+
+	// The lease ends between the two fetches: the run's own repository is not fetched into, nothing failed.
+	fetchBundle = realFetch
+	g := newBringBackFixture(t)
+	two := g.commit(t, "two.txt")
+	calls := 0
+	head, code, err = g.w.applyBundle(context.Background(), builderproto.Fetch{Seq: 1, Head: two, Previous: g.start, Bundle: true},
+		g.bundle(t, "refs/heads/"+g.w.branch, g.start), func() bool { calls++; return calls == 1 })
+	if err != nil || code != "" || head != two {
+		t.Fatalf("an apply whose lease ended between its fetches = %s %q %v", head, code, err)
+	}
+	if got := runGit(t, g.product, "rev-parse", "refs/heads/"+g.w.branch); got != two {
+		t.Fatalf("the product repository = %s", got)
+	}
+	if got, _ := gitOutput(context.Background(), g.w.repository, "rev-parse", "--verify", "--quiet", "refs/heads/"+g.w.branch); got == two {
+		t.Fatalf("the run's own repository was fetched into after its lease ended: %s", got)
 	}
 }

@@ -63,7 +63,7 @@ fields, and each repository one; without the pool it is exactly as above:
 
 | Field | What it is |
 |---|---|
-| `waiting_for_builder` | the new builds (`RUN_CREATED`) waiting for a slot that a builder could take now: the pool's dispatch is on, the run's lane is one of its `lanes`, and its product task is in `dispatch_tasks` or its delegated actor in `dispatch_accounts`, or neither names anything. Stream B's scaling signal. A resumed build, or a local fresh attempt, waits for a local slot only and is not counted |
+| `waiting_for_builder` | the builds waiting for a slot that a builder could take now and that asked serve for one in the last 5 s and were told none is free: the pool's dispatch is on, the run's lane is one of its `lanes`, and its product task is in `dispatch_tasks` or its delegated actor in `dispatch_accounts`, or neither names anything. Stream B's scaling signal. Since builder pool PR 4 a resumed build asks too, and so does one whose builder was lost or moved, waiting at the `RECOVERY_REQUIRED` it recorded itself (`builder-recovery`) to be dispatched again; a local fresh attempt waits for a local slot only and is not counted |
 | `oldest_builder_wait_seconds` | age of the oldest of those; 0 when none |
 | `builders.registered`, `builders.draining` | the builders connected, and those of them draining (a notice of termination, or serve's drain) |
 | `builders.slots` | every registered builder's slots, whatever dispatch's limit: what Stream B's metrics read |
@@ -119,12 +119,14 @@ moment:
 - a new build in `RUN_CREATED`;
 - a build resumed after a human decision in `AUTHORITY_VALIDATED`, entered from the decision;
 - a build resumed after an interruption in `RECOVERY_REQUIRED`;
+- a build whose builder machine was lost or moved, in the `RECOVERY_REQUIRED` it recorded itself (source
+  `builder-recovery`, builder pool PR 4), until it is dispatched again;
 - a build's fresh attempt in `RETRYING`.
 
 Without a slot in one of those, it waits. It does not wait when it is past its slot: `AUTHORITY_VALIDATED` entered from
 `RUN_CREATED` (an exact edit lets its slot go before acceptance), `EXECUTION_STARTING` or `IMPLEMENTING` (its builder
-exited and let the slot go), a later state, or `RECOVERY_REQUIRED` that its own builder adapter recorded after its owner
-was installed (the run is being stopped and is about to exit). A live run whose ledger cannot be read, or whose state
+exited and let the slot go), a later state, or `RECOVERY_REQUIRED` that its own builder adapter (`ralphex-adapter`)
+recorded after its owner was installed (the run is being stopped and is about to exit). A live run whose ledger cannot be read, or whose state
 this binary does not know, is counted as **unknown**, never as waiting. For the moment between its registration and its
 first event, a new run reads so too.
 

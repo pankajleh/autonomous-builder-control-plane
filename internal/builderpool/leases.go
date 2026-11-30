@@ -24,7 +24,8 @@ const (
 	FolderName     = "builders"
 	generationName = "generation"
 	leasesName     = "leases"
-	// previousLeasesName holds the previous start's lease files, set aside for PR 4's resume; only the last set.
+	// previousLeasesName holds the previous start's lease files, set aside for whoever looks into a restart; only the
+	// last set. PR 4 reads none: its generation fences them, and each run's resume dispatches afresh.
 	previousLeasesName = "leases.previous"
 	socketName         = "dispatch.sock"
 	maxSocketPath      = 107
@@ -147,7 +148,7 @@ func removeLease(root, runID string) error {
 
 // setAsideLeases moves the lease files the previous serve left into leases.previous (replacing the set an older start
 // left there) and starts this one with an empty leases folder. Their generation is fenced, so none of them can act;
-// PR 4's resume reads them. A start that finds no lease file leaves leases.previous as it is (Stream B's review of PR
+// they are kept to be looked at (PR 4's resume dispatches afresh, reading none). A start that finds no lease file leaves leases.previous as it is (Stream B's review of PR
 // 2: a restart with nothing leased must not throw away the set an earlier start kept), and removes only a write's
 // leftovers. It answers how many there were.
 func setAsideLeases(root string) (int, error) {

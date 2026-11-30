@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"syscall"
 )
 
 const (
@@ -79,7 +81,8 @@ func readRaw(r io.Reader, maxHeader, maxBody uint32) (header, body []byte, err e
 		if errors.Is(err, io.EOF) {
 			return nil, nil, io.EOF
 		}
-		return nil, nil, fmt.Errorf("%w: cut frame: %v", ErrFrame, err)
+		// Between frames: the connection's own end (closed, reset) is kept for ConnectionEnded.
+		return nil, nil, fmt.Errorf("%w: cut frame: %w", ErrFrame, err)
 	}
 	headerLength := binary.BigEndian.Uint32(size[:])
 	if headerLength == 0 || headerLength > maxHeader {
@@ -116,4 +119,11 @@ func ReadFrame(r io.Reader) (Frame, error) {
 		return Frame{}, err
 	}
 	return Frame{Header: header, Body: body, Message: message}, nil
+}
+
+// ConnectionEnded reports whether a read ended because the connection did, between two frames: a clean end, or the
+// connection closed or reset. A frame cut short, too large, or that does not decode did not end that way.
+func ConnectionEnded(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
 }

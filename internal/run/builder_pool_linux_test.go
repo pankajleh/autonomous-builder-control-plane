@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -119,6 +120,26 @@ type pool struct {
 	builds     string
 	reserves   *counting
 	socket     string
+
+	// The pool's own parts, to start more builders (PR 4) and to start serve again: its root, its config, the packer's
+	// manifest, serve's facts, and the address builders dial now.
+	root    string
+	config  builderpool.Config
+	sync    string
+	facts   builderproto.Facts
+	addr    atomic.Value
+	first   *testBuilder
+	started []*testBuilder
+}
+
+// testBuilder is one abcp builder of the pool, in the test's process.
+type testBuilder struct {
+	instance string
+	cancel   context.CancelFunc
+	exited   chan int
+	log      *syncBuffer
+	runtime  string
+	builds   string
 }
 
 // counting counts the reservations a run makes.
@@ -133,6 +154,13 @@ func (c *counting) Reserve(ctx context.Context, reserve builderproto.Reserve) (b
 	c.n++
 	c.mu.Unlock()
 	return c.inner.Reserve(ctx, reserve)
+}
+
+// NoteRecovery forwards the run's recovery notes to serve (PR 4).
+func (c *counting) NoteRecovery(ctx context.Context, recovery builderproto.Recovery) {
+	if noter, ok := c.inner.(builderproto.RecoveryNoter); ok {
+		noter.NoteRecovery(ctx, recovery)
+	}
 }
 
 func (c *counting) count() int {
@@ -180,6 +208,15 @@ func startPool(t *testing.T, f *runctl.DispatchFixture) *pool {
 // startPoolWith is startPool with a last change to serve's pool.
 func startPoolWith(t *testing.T, f *runctl.DispatchFixture, edit func(*builderpool.Config)) *pool {
 	t.Helper()
+	p := startServe(t, f, edit)
+	b := p.addBuilder(t, f, "i-0123456789abcdef0", nil)
+	p.first, p.builder, p.exited, p.builderLog, p.runtime, p.builds = b, b.cancel, b.exited, b.log, b.runtime, b.builds
+	return p
+}
+
+// startServe starts serve's pool (dispatch on) with no builder.
+func startServe(t *testing.T, f *runctl.DispatchFixture, edit func(*builderpool.Config)) *pool {
+	t.Helper()
 	root := shortTemp(t, "bpr")
 	facts, err := builder.ReadFacts(context.Background(), f.Wall, []string{f.Ralphex})
 	if err != nil {
@@ -192,16 +229,11 @@ func startPoolWith(t *testing.T, f *runctl.DispatchFixture, edit func(*builderpo
 		`"files":[{"path":%q,"role":"ralphex","sha256":%q,"size":1,"mode":"0755","object":"o"},{"path":"/opt/abcp","role":"abcp","sha256":%q,"size":1,"mode":"0755","object":"o"}]}`,
 		f.Wall.SHA256(), strings.Repeat("e", 64), f.Ralphex, facts.Ralphex[0].SHA256, facts.AbcpSHA256)
 	writePrivate(t, manifest, sync, 0o644)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	peers, _ := builderproto.AllowedPeers([]string{"127.0.0.0/8"})
-	log := &syncBuffer{}
 	config := builderpool.Config{
 		Pool: builderpool.Pool{File: builderpool.PoolFileV1{SchemaVersion: 1, Listen: "127.0.0.1:1", AllowedPeers: []string{"127.0.0.0/8"}, MaxBuilders: 2, SlotsPerBuilder: 2,
 			Lanes: []string{"codex-api"}, SyncManifestFile: manifest}, Credentials: [][]byte{[]byte(poolCredential)}, KeySHA256: strings.Repeat("f", 64), Peers: peers},
-		Listener: listener, Root: filepath.Join(root, builderpool.FolderName), Dispatch: true, Log: log,
+		Root: filepath.Join(root, builderpool.FolderName), Dispatch: true, Log: &syncBuffer{},
 		Facts:      func(context.Context) (builderproto.Facts, error) { return facts, nil },
 		OwnerCheck: func(string, string, int) error { return nil },
 		Timing:     builderpool.Timing{Hello: 5 * time.Second, Heartbeat: time.Second, LostAfter: 3 * time.Second, FactsEvery: time.Hour},
@@ -209,52 +241,8 @@ func startPoolWith(t *testing.T, f *runctl.DispatchFixture, edit func(*builderpo
 	if edit != nil {
 		edit(&config)
 	}
-	server, err := builderpool.Start(context.Background(), config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { server.Close() })
-	// The builder: its own runtime and state folders, root's files, the same wall file as the run's.
-	b := filepath.Join(root, "b")
-	runtimeDir := filepath.Join(shmDir(t), "run")
-	for _, dir := range []string{b, runtimeDir, filepath.Join(b, "state"), filepath.Join(b, "builds")} {
-		os.MkdirAll(dir, 0o700)
-	}
-	writePrivate(t, filepath.Join(b, "instance.json"), `{"schema_version":1,"instance_id":"i-0123456789abcdef0","private_ip":"127.0.0.1","market":"spot"}`, 0o644)
-	writePrivate(t, filepath.Join(b, "pool.credential"), poolCredential+"\n", 0o400)
-	writePrivate(t, filepath.Join(b, "sync.json"), sync, 0o644)
-	uid := os.Getuid()
-	if uid == 0 {
-		uid = 1000
-		os.Chown(f.Home, uid, uid)
-	}
-	builderLog := &syncBuffer{}
-	started, err := builder.Start(context.Background(), builder.Config{
-		CredentialFile: filepath.Join(b, "pool.credential"), InstanceFile: filepath.Join(b, "instance.json"), WallFile: f.WallFile,
-		SyncManifestFile: filepath.Join(b, "sync.json"), Slots: 2, Ralphex: []string{f.Ralphex}, RuntimeDir: runtimeDir, StateDir: filepath.Join(b, "state"),
-		Log: builderLog, Workspace: doubleWorkspace{root: filepath.Join(b, "builds")}, Getuid: func() int { return uid },
-		Probe: func(context.Context, *runctl.Wall, []string) error { return nil },
-		Dialer: builderproto.DialerFunc(func(ctx context.Context) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, "tcp", server.Addr().String())
-		}),
-		Timing: builder.Timing{ControllerGone: time.Minute, BackoffMin: 50 * time.Millisecond, BackoffMax: 100 * time.Millisecond, NoticeEvery: time.Second, Heartbeat: 200 * time.Millisecond,
-			FetchEvery: 200 * time.Millisecond, ReportEvery: 200 * time.Millisecond, FinalWait: 10 * time.Second},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	p := &pool{server: server, serveLog: log, builder: cancel, exited: make(chan int, 1), builds: filepath.Join(b, "builds"), socket: builderpool.SocketPath(root),
-		builderLog: builderLog, runtime: runtimeDir}
-	go func() { p.exited <- started.Serve(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-p.exited:
-		case <-time.After(10 * time.Second):
-		}
-	})
-	waitFor(t, func() bool { return len(server.Builders()) == 1 }, func() string { return log.String() + builderLog.String() })
+	p := &pool{serveLog: config.Log.(*syncBuffer), socket: builderpool.SocketPath(root), root: root, config: config, sync: sync, facts: facts}
+	p.listen(t)
 	client, err := builderpool.NewClient(p.socket, strings.Repeat("1", 64))
 	if err != nil {
 		t.Fatal(err)
@@ -262,6 +250,94 @@ func startPoolWith(t *testing.T, f *runctl.DispatchFixture, edit func(*builderpo
 	client.ExitGrace, client.CancelGrace = 5*time.Second, 2*time.Second
 	p.reserves = &counting{inner: client}
 	return p
+}
+
+// listen starts serve's pool on a new loopback port, its builders' dialers following it.
+func (p *pool) listen(t *testing.T) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := p.config
+	config.Listener = listener
+	server, err := builderpool.Start(context.Background(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.Close() })
+	p.server = server
+	p.addr.Store(server.Addr().String())
+}
+
+// restartServe stops serve's pool and starts it again in the same folder, as an ABCP restart does: its generation
+// rises, and its builders reconnect to it.
+func (p *pool) restartServe(t *testing.T) {
+	t.Helper()
+	p.server.Close()
+	p.listen(t)
+}
+
+// addBuilder starts one more abcp builder of instance, registered with serve; edit changes its config last.
+func (p *pool) addBuilder(t *testing.T, f *runctl.DispatchFixture, instance string, edit func(*builder.Config)) *testBuilder {
+	t.Helper()
+	b := filepath.Join(p.root, "b-"+instance)
+	runtimeDir := filepath.Join(shmDir(t), "run")
+	for _, dir := range []string{b, runtimeDir, filepath.Join(b, "state"), filepath.Join(b, "builds")} {
+		os.MkdirAll(dir, 0o700)
+	}
+	writePrivate(t, filepath.Join(b, "instance.json"), `{"schema_version":1,"instance_id":"`+instance+`","private_ip":"127.0.0.1","market":"spot"}`, 0o644)
+	writePrivate(t, filepath.Join(b, "pool.credential"), poolCredential+"\n", 0o400)
+	writePrivate(t, filepath.Join(b, "sync.json"), p.sync, 0o644)
+	uid := os.Getuid()
+	if uid == 0 {
+		uid = 1000
+		os.Chown(f.Home, uid, uid)
+	}
+	tb := &testBuilder{instance: instance, exited: make(chan int, 1), log: &syncBuffer{}, runtime: runtimeDir, builds: filepath.Join(b, "builds")}
+	config := builder.Config{
+		CredentialFile: filepath.Join(b, "pool.credential"), InstanceFile: filepath.Join(b, "instance.json"), WallFile: f.WallFile,
+		SyncManifestFile: filepath.Join(b, "sync.json"), Slots: 2, Ralphex: []string{f.Ralphex}, RuntimeDir: runtimeDir, StateDir: filepath.Join(b, "state"),
+		Log: tb.log, Workspace: doubleWorkspace{root: tb.builds}, Getuid: func() int { return uid },
+		Probe: func(context.Context, *runctl.Wall, []string) error { return nil },
+		Dialer: builderproto.DialerFunc(func(ctx context.Context) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", p.addr.Load().(string))
+		}),
+		Timing: builder.Timing{ControllerGone: time.Minute, BackoffMin: 50 * time.Millisecond, BackoffMax: 100 * time.Millisecond, NoticeEvery: 50 * time.Millisecond, Heartbeat: 200 * time.Millisecond,
+			FetchEvery: 200 * time.Millisecond, ReportEvery: 200 * time.Millisecond, FinalWait: 10 * time.Second},
+	}
+	if edit != nil {
+		edit(&config)
+	}
+	started, err := builder.Start(context.Background(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	tb.cancel = cancel
+	registered := len(p.server.Builders())
+	go func() { tb.exited <- started.Serve(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-tb.exited:
+		case <-time.After(10 * time.Second):
+		}
+	})
+	waitFor(t, func() bool { return len(p.server.Builders()) == registered+1 }, func() string { return p.serveLog.String() + tb.log.String() })
+	p.started = append(p.started, tb)
+	return tb
+}
+
+// stateOf reads a builder's state file, written for root's helper.
+func (b *testBuilder) stateOf(t *testing.T) builder.StateV1 {
+	t.Helper()
+	var state builder.StateV1
+	data, err := os.ReadFile(filepath.Join(b.runtime, "state.json"))
+	if err != nil || json.Unmarshal(data, &state) != nil {
+		t.Fatalf("the state file of %s: %s %v", b.instance, data, err)
+	}
+	return state
 }
 
 func waitFor(t *testing.T, condition func() bool, words func() string) {
@@ -454,6 +530,8 @@ func runGitOut(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+// A run on a builder cancelled through the API ends CANCELLED; so does one sent SIGTERM whose profile allows no fresh
+// attempt (PR 4 stops one that does at RECOVERY_REQUIRED for its resume: TestASigtermedRunOnABuilderStopsAt...).
 func TestACancelledOrInterruptedRunOnABuilderEndsCancelled(t *testing.T) {
 	for _, name := range []string{"api", "sigterm"} {
 		t.Run(name, func(t *testing.T) {
@@ -529,6 +607,8 @@ func TestATimeoutAndTheOutputLimitAreTheBuildersOutcomes(t *testing.T) {
 	}
 }
 
+// A run whose profile allows no fresh attempt (so it cannot start again) fails as builder_lost at its first loss, as
+// before PR 4.
 func TestABuilderLostMidCommandFailsTheRunAsBuilderLost(t *testing.T) {
 	f := runctl.NewDispatchFixture(t, "", engineScript("echo ready; exec sleep 60"), nil)
 	p := startPool(t, f)
@@ -771,6 +851,12 @@ func TestARunPreferringABuilderWithNoneFreeTakesTheLocalSlotAtOnce(t *testing.T)
 type beforePrepare struct {
 	inner  builderproto.Dispatcher
 	before func()
+}
+
+func (b *beforePrepare) NoteRecovery(ctx context.Context, recovery builderproto.Recovery) {
+	if noter, ok := b.inner.(builderproto.RecoveryNoter); ok {
+		noter.NoteRecovery(ctx, recovery)
+	}
 }
 
 func (b *beforePrepare) Reserve(ctx context.Context, reserve builderproto.Reserve) (builderproto.Lease, error) {

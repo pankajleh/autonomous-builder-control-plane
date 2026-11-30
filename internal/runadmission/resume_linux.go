@@ -105,6 +105,10 @@ func (c *Controller) ResumeRun(ctx context.Context, runID string) error {
 		"--service-root", c.serviceRoot,
 		"--workflow-authority-config-file", binding.WorkflowAuthorityConfigPath,
 	})
+	if c.prefersBuilder(binding) {
+		// prefer_builder (PR 4): a resumed run the pool takes is dispatched again by the same rules as at its launch.
+		args = append(args, "--builder-prefer")
+	}
 	if err := c.start(c.executable, args, lock); err != nil {
 		lock.Close()
 		return serviceapi.ErrAdmissionUnavailable

@@ -1619,6 +1619,8 @@ func TestAPoolPreferringBuildersSaysSoAndLogsEachRunsChoiceOnce(t *testing.T) {
 	if err := reserve("run-late"); err != nil {
 		t.Fatal(err)
 	}
+	// serve logs the choice once it has answered.
+	waitFor(t, func() bool { return strings.Contains(h.log.String(), "builder preferred: reserved run=run-late") })
 	if strings.Count(h.log.String(), "builder preferred: none free, local run=run-early reason=none_registered") != 1 ||
 		!strings.Contains(h.log.String(), "builder preferred: reserved run=run-late instance=i-0123456789abcdef0") {
 		t.Fatalf("log:\n%s", h.log)
@@ -1806,5 +1808,285 @@ func TestTooManyRefusedAppendsEndTheLease(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the lease went on")
+	}
+}
+
+// noteRecovery sends a run's recovery note on a connection of its own, as abcp run does (PR 4).
+func noteRecovery(t *testing.T, h *harness, recovery builderproto.Recovery) {
+	t.Helper()
+	client, err := NewClient(h.socket(), strings.Repeat("1", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.NoteRecovery(context.Background(), recovery)
+}
+
+// PR 4: abcp run's recovery is a line of serve's, once per recovery, and only from the run's own owner; a reason that is
+// not one of the three, or numbers that are not a recovery's, write nothing.
+func TestARunsRecoveryIsLoggedOnceAndOnlyFromItsOwner(t *testing.T) {
+	h := start(t, nil)
+	note := builderproto.Recovery{RunID: "run-1", Reason: builderproto.RecoveryBuilderLost, Attempt: 2, Losses: 1, Limit: 2}
+	noteRecovery(t, h, note)
+	noteRecovery(t, h, note)
+	moved := note
+	moved.Reason, moved.Attempt, moved.Losses = builderproto.RecoveryDraining, 3, 1
+	noteRecovery(t, h, moved)
+	for _, bad := range []builderproto.Recovery{
+		{RunID: "run-not-owned", Reason: builderproto.RecoveryBuilderLost, Attempt: 2, Losses: 1, Limit: 2},
+		{RunID: "run-1", Reason: "a line of its own\nabcp builder registered", Attempt: 4, Losses: 1, Limit: 2},
+		{RunID: "run-1", Reason: builderproto.RecoveryRestart, Attempt: 5, Losses: 3, Limit: 2},
+	} {
+		noteRecovery(t, h, bad)
+	}
+	// A reservation still works on the socket afterwards.
+	if _, err := h.reserve("run-2"); noBuilderReason(err) != ReasonNoneRegistered {
+		t.Fatalf("reserve after notes = %v", err)
+	}
+	log := h.log.String()
+	if strings.Count(log, "abcp builder pool recovery starting run=run-1 reason=builder_lost attempt=2 losses=1 of 2\n") != 1 ||
+		strings.Count(log, "abcp builder pool recovery starting run=run-1 reason=draining attempt=3 losses=1 of 2\n") != 1 ||
+		strings.Count(log, "recovery starting") != 2 {
+		t.Fatalf("log:\n%s", log)
+	}
+}
+
+// PR 4: a run paused for a person gives its slot back with a release serve logs once; a builder's exit that says it
+// moved (its machine going) is logged once as it is relayed; and a released slot is free before the run hears it, so
+// a run that asks again at once is never told it holds a lease still.
+func TestServeLogsAPausedRunsReleaseAndAMovedDispatchAndFreesTheSlotFirst(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = time.Minute })
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	lease, done := runOnFakeBuilder(t, h, b, nil, context.Background())
+	start := b.next(t).Message.(*builderproto.Start)
+	// Its machine is going: it says so before it moves the dispatch.
+	_ = b.conn.Send(&builderproto.Notice{Kind: "spot_interruption", ActionAt: "2026-11-30T12:02:00Z"}, nil)
+	exit := emptyExit(start.Ref, start.CommandID)
+	exit.Moved = "spot_interruption"
+	_ = b.conn.Send(exit, nil)
+	if err := <-done; !errors.Is(err, builderproto.ErrBuilderMoved) {
+		t.Fatalf("a moved exit = %v", err)
+	}
+	released := make(chan error, 1)
+	go func() { released <- lease.ReleaseBecause(context.Background(), builderproto.ReleasePaused) }()
+	release, ok := b.next(t).Message.(*builderproto.Release)
+	if !ok || release.Reason != builderproto.ReleasePaused {
+		t.Fatalf("the release = %#v", release)
+	}
+	_ = b.conn.Send(&builderproto.Released{Ref: start.Ref, Removed: true}, nil)
+	if err := <-released; err != nil {
+		t.Fatal(err)
+	}
+	// At once: no wait for serve to free it.
+	if numbers := h.server.Capacity(); numbers.Running != 0 || numbers.Leased["run-1"] {
+		t.Fatalf("the released slot is still held: %+v", numbers)
+	}
+	// The first builder drains: the run asks again at once, and another builder takes it.
+	h.connect(goodHello("i-0123456789abcdef1"))
+	again, err := h.reserve("run-1")
+	if err != nil {
+		t.Fatalf("a run asking again at once = %v", err)
+	}
+	again.Release(context.Background())
+	log := h.log.String()
+	if strings.Count(log, "abcp builder pool dispatch moved run=run-1 instance=i-0123456789abcdef0 slot=0 reason=spot_interruption\n") != 1 ||
+		strings.Count(log, "abcp builder pool slot given back run=run-1 instance=i-0123456789abcdef0 slot=0 reason=paused\n") != 1 {
+		t.Fatalf("log:\n%s", log)
+	}
+}
+
+// PR 4: a run whose builder was lost is dispatched again on another builder, under a higher epoch; anything the lost
+// builder's dispatch sends later, from it come back or from the new builder, is answered stale and reaches no run, and
+// the stale tells the builder to remove that dispatch's folder.
+func TestADispatchAgainAfterALostBuilderFencesTheOldOne(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = 500 * time.Millisecond })
+	first, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	second, _ := h.connect(goodHello("i-0123456789abcdef1"))
+	keep := func(b *fakeBuilder) chan struct{} {
+		stop := make(chan struct{})
+		go func() {
+			ticker := time.NewTicker(100 * time.Millisecond)
+			defer ticker.Stop()
+			for seq := uint64(1); ; seq++ {
+				select {
+				case <-stop:
+					return
+				case <-ticker.C:
+					_ = b.conn.Send(&builderproto.Heartbeat{Seq: seq, Dispatches: []builderproto.DispatchState{}}, nil)
+				}
+			}
+		}()
+		return stop
+	}
+	stopSecond := keep(second)
+	defer close(stopSecond)
+	lease, err := h.reserve("run-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := lease.Reserved()
+	if old.InstanceID != "i-0123456789abcdef0" {
+		t.Fatalf("the first lease = %+v", old)
+	}
+	go lease.Prepare(context.Background(), builderproto.Dispatch{RunID: "run-1"}, nil)
+	first.next(t)
+	// The first builder goes silent: it is lost, and the run hears it.
+	waitFor(t, func() bool { return !lease.(*clientLease).current() })
+	if err := lease.(*clientLease).lostErr(); !errors.Is(err, builderproto.ErrBuilderLost) || errors.Is(err, builderproto.ErrRelayEnded) {
+		t.Fatalf("the run's loss = %v", err)
+	}
+	lease.Release(context.Background())
+	again, err := h.reserve("run-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := again.Reserved()
+	if now.InstanceID != "i-0123456789abcdef1" || now.Epoch <= old.Epoch || now.DispatchID == old.DispatchID {
+		t.Fatalf("the dispatch again = %+v after %+v", now, old)
+	}
+	// The lost builder comes back (a new session) and sends for its old dispatch; so does the new builder.
+	back, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	for _, b := range []*fakeBuilder{back, second} {
+		_ = b.conn.Send(&builderproto.Exit{Ref: old.Ref, CommandID: "c", Outcome: "succeeded"}, nil)
+		if stale, ok := b.next(t).Message.(*builderproto.Stale); !ok || stale.Ref != old.Ref {
+			t.Fatal("a frame of the lost dispatch was not answered stale")
+		}
+	}
+	// The new lease hears only its own builder.
+	go again.Prepare(context.Background(), builderproto.Dispatch{RunID: "run-1"}, nil)
+	if dispatch := second.next(t).Message.(*builderproto.Dispatch); dispatch.Ref != now.Ref {
+		t.Fatalf("the new dispatch = %#v", dispatch)
+	}
+	if !again.(*clientLease).current() {
+		t.Fatalf("the new lease was touched: %v", again.(*clientLease).lostErr())
+	}
+}
+
+// PR 4: serve that stops tells each run's relay so (bye) and closes the relays before its builders, so a run hears serve
+// is stopping (a planned restart, never a loss), never that its builder was lost. A relay that ends without that word
+// (serve gone) is a relay ended (a restart, counted).
+func TestARunHearsServeStopAndARelayEndApart(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = time.Minute })
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	lease, done := runOnFakeBuilder(t, h, b, nil, context.Background())
+	b.next(t)
+	h.server.Close()
+	err := <-done
+	if !errors.Is(err, builderproto.ErrBuilderLost) || !errors.Is(err, builderproto.ErrServeStopping) || errors.Is(err, builderproto.ErrRelayEnded) {
+		t.Fatalf("the run at serve's stop = %v", err)
+	}
+	lease.Release(context.Background())
+
+	// serve gone without a word: its relays end as a crash ends them.
+	h = start(t, func(c *Config) { c.Timing.LostAfter = time.Minute })
+	b, _ = h.connect(goodHello("i-0123456789abcdef0"))
+	lease, done = runOnFakeBuilder(t, h, b, nil, context.Background())
+	b.next(t)
+	h.server.mu.Lock()
+	for conn := range h.server.runs {
+		conn.Close()
+	}
+	h.server.mu.Unlock()
+	err = <-done
+	if !errors.Is(err, builderproto.ErrBuilderLost) || !errors.Is(err, builderproto.ErrRelayEnded) || errors.Is(err, builderproto.ErrServeStopping) {
+		t.Fatalf("the run at serve's end = %v", err)
+	}
+	lease.Release(context.Background())
+}
+
+// Review of PR 4, finding 8: a builder whose machine is not going (it sent no notice) cannot move a run. Its moved exit
+// or its draining refusal is taken as a broken builder: never relayed as a move, the builder lost (leased nothing
+// more), and each of its runs told so, a loss that counts.
+func TestAMoveWithoutANoticeIsABuilderLostNotAMove(t *testing.T) {
+	h := start(t, func(c *Config) { c.Timing.LostAfter = time.Minute })
+	b, _ := h.connect(goodHello("i-0123456789abcdef0"))
+	_, done := runOnFakeBuilder(t, h, b, nil, context.Background())
+	start := b.next(t).Message.(*builderproto.Start)
+	exit := emptyExit(start.Ref, start.CommandID)
+	exit.Moved = "spot_interruption"
+	_ = b.conn.Send(exit, nil)
+	err := <-done
+	if !errors.Is(err, builderproto.ErrBuilderLost) || errors.Is(err, builderproto.ErrBuilderMoved) {
+		t.Fatalf("a moved exit without a notice = %v", err)
+	}
+	waitFor(t, func() bool { return len(h.server.Builders()) == 0 })
+	if !strings.Contains(h.log.String(), `abcp builder closed instance=i-0123456789abcdef0 reason=protocol detail="a move without a notice of termination"`) ||
+		!strings.Contains(h.log.String(), "abcp builder lost instance=i-0123456789abcdef0 reason=protocol") || strings.Contains(h.log.String(), "dispatch moved") {
+		t.Fatalf("log:\n%s", h.log)
+	}
+
+	// A draining refusal at prepare from a builder that sent no notice: the run hears a loss, not a refusal.
+	b, _ = h.connect(goodHello("i-0123456789abcdef1"))
+	client, _ := NewClient(h.socket(), strings.Repeat("1", 64))
+	lease, err := client.Reserve(context.Background(), builderproto.Reserve{RunID: "run-2", Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("2", 64)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared := make(chan error, 1)
+	go func() {
+		_, err := lease.Prepare(context.Background(), builderproto.Dispatch{RunID: "run-2"}, nil)
+		prepared <- err
+	}()
+	dispatch := b.next(t).Message.(*builderproto.Dispatch)
+	_ = b.conn.Send(&builderproto.Failed{Ref: dispatch.Ref, Stage: "prepare", Code: "draining"}, nil)
+	if err := <-prepared; !errors.Is(err, builderproto.ErrBuilderLost) || errors.Is(err, builderproto.ErrBuilderBusy) {
+		t.Fatalf("a draining refusal without a notice = %v", err)
+	}
+}
+
+// fakeServeSocket answers one reservation on a socket of its own as serve does, then does what then says.
+func fakeServeSocket(t *testing.T, then func(net.Conn)) *Client {
+	t.Helper()
+	socket := filepath.Join(shortTemp(t), "dispatch.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	go func() {
+		raw, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer raw.Close()
+		if _, err := builderproto.ReadFrame(raw); err != nil {
+			return
+		}
+		header, _ := builderproto.Encode(&builderproto.Reserved{Ref: builderproto.Ref{DispatchID: strings.Repeat("d", 32), Epoch: 1<<32 | 1},
+			InstanceID: "i-0123456789abcdef0", LeaseWindowBytes: 2 << 20})
+		builderproto.WriteFrame(raw, header, nil)
+		then(raw)
+	}()
+	client, err := NewClient(socket, strings.Repeat("1", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+// Review of PR 4, finding 6: only a relay that ends between frames, closed or reset, is serve gone (a restart); a frame
+// that does not decode, or is cut or too large, is the relay broken, a loss.
+func TestOnlyARelayThatEndsIsARestart(t *testing.T) {
+	for name, then := range map[string]func(net.Conn){
+		"closed": func(raw net.Conn) {},
+		"a bad header": func(raw net.Conn) {
+			builderproto.WriteFrame(raw, []byte(`{"type":"no_such_frame"}`), nil)
+			time.Sleep(time.Second)
+		},
+		"a cut frame":   func(raw net.Conn) { raw.Write([]byte{0, 0, 0, 40, '{'}) },
+		"a huge header": func(raw net.Conn) { raw.Write([]byte{0xff, 0xff, 0xff, 0xff}); time.Sleep(time.Second) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := fakeServeSocket(t, then)
+			lease, err := client.Reserve(context.Background(), builderproto.Reserve{RunID: "run-1", Lane: "codex-api", RepositoryIdentityDigest: strings.Repeat("2", 64)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, func() bool { return !lease.(*clientLease).current() })
+			err = lease.(*clientLease).lostErr()
+			if !errors.Is(err, builderproto.ErrBuilderLost) || errors.Is(err, builderproto.ErrRelayEnded) != (name == "closed") {
+				t.Fatalf("the run's loss = %v", err)
+			}
+			lease.Release(context.Background())
+		})
 	}
 }
