@@ -177,6 +177,19 @@ func TestAbcpBuilderExitCodes(t *testing.T) {
 	}
 }
 
+// Stream B's launcher passes --identity-file only when `abcp builder -h` lists -identity-file (§14).
+func TestAbcpBuilderListsItsIdentityFileFlag(t *testing.T) {
+	var stderr bytes.Buffer
+	if code := runCLI([]string{"builder", "-h"}, &bytes.Buffer{}, &stderr); code != 2 || !strings.Contains(stderr.String(), "\n  -identity-file string\n") {
+		t.Fatalf("abcp builder -h = %d:\n%s", code, stderr.String())
+	}
+	stderr.Reset()
+	if runCLI([]string{"builder"}, &bytes.Buffer{}, &stderr); !strings.Contains(stderr.String(), "[--identity-file <file>]") ||
+		!strings.Contains(stderr.String(), "sync_mismatch, identity_missing, identity, protocol, version) or an --identity-file that does not read, 4 ") {
+		t.Fatalf("usage:\n%s", stderr.String())
+	}
+}
+
 // TestServeRegistersARealBuilderAndAnotherWallExitsIt runs abcp serve with a pool file ("dispatch": false, what PR 2
 // can put live) and abcp builder as two processes over real TLS on 127.0.0.1. The builder runs in a mount namespace
 // of its own (bwrap --dev-bind / /) with its own builds root, so the same path is two folders as on two machines, and

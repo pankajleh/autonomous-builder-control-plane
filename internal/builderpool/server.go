@@ -259,9 +259,13 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	if stale > 0 {
 		fmt.Fprintf(cfg.Log, "abcp builder pool stale_leases=%d kept in %s (generation %d fences them)\n", stale, filepath.Join(FolderName, previousLeasesName), generation-1)
 	}
-	fmt.Fprintf(cfg.Log, "abcp builder pool ready=true listen=%s key_sha256=%s max_builders=%d dispatch=%t dispatch_accounts=%d dispatch_tasks=%d prefer_builder=%t generation=%d\n",
+	identityWords := ""
+	if cfg.Pool.Identity != nil {
+		identityWords = " identity=" + cfg.Pool.Identity.Region
+	}
+	fmt.Fprintf(cfg.Log, "abcp builder pool ready=true listen=%s key_sha256=%s max_builders=%d dispatch=%t dispatch_accounts=%d dispatch_tasks=%d prefer_builder=%t generation=%d%s\n",
 		s.listener.Addr(), cfg.Pool.KeySHA256, cfg.Pool.File.MaxBuilders, cfg.Dispatch, len(cfg.Pool.File.DispatchAccounts), len(cfg.Pool.File.DispatchTasks),
-		cfg.Dispatch && cfg.Pool.File.PreferBuilder, generation)
+		cfg.Dispatch && cfg.Pool.File.PreferBuilder, generation, identityWords)
 	s.wg.Add(2)
 	go s.acceptBuilders()
 	go s.refreshFacts()
@@ -458,14 +462,15 @@ func (s *Server) serveBuilder(raw net.Conn) {
 	if instancePattern.MatchString(hello.InstanceID) {
 		instance = hello.InstanceID
 	}
-	code, detail := s.checkHello(hello, peer)
+	var identity InstanceIdentity
+	code, detail := s.checkHello(hello, peer, &identity)
 	conn := builderproto.NewConn(raw)
 	var b *session
 	if code == "" {
 		b, code, detail = s.register(hello, conn)
 	}
 	if code != "" {
-		// The credential is never logged: only that it was refused.
+		// The credential is never logged: only that it was refused; nor the identity document, only why it was.
 		s.logf("abcp builder refused peer=%s instance=%s reason=%s detail=%q", peer, instance, code, detail)
 		conn.CloseAfter(&builderproto.Refused{Code: code, Detail: detail}, 5*time.Second)
 		return
@@ -476,7 +481,13 @@ func (s *Server) serveBuilder(raw net.Conn) {
 		MaxHeaderBytes: builderproto.MaxHeaderBytes, MaxBodyBytes: builderproto.MaxBodyBytes, WindowBytes: builderproto.WindowBytes,
 	}, nil)
 	s.tellLeases(b)
-	s.logf("abcp builder registered instance=%s slots=%d session=%s", hello.InstanceID, hello.Slots, b.id[:8])
+	identityWords := ""
+	if s.cfg.Pool.Identity != nil {
+		// The instance's own facts from its checked document, quoted: AWS's words, never a line of their own.
+		identityWords = fmt.Sprintf(" pending_time=%q instance_type=%q availability_zone=%q image_id=%q",
+			bounded(identity.PendingTime, 64), bounded(identity.InstanceType, 64), bounded(identity.AvailabilityZone, 64), bounded(identity.ImageID, 64))
+	}
+	s.logf("abcp builder registered instance=%s slots=%d session=%s%s", hello.InstanceID, hello.Slots, b.id[:8], identityWords)
 	// A builder that starts again after a notice of termination says so in its hello.
 	s.startDraining(b, hello.Draining)
 	if hello.Draining {
@@ -488,8 +499,9 @@ func (s *Server) serveBuilder(raw net.Conn) {
 	s.runSession(b)
 }
 
-// checkHello compares a hello with serve's own facts, field by field (§3.4), and answers the first refusal.
-func (s *Server) checkHello(hello *builderproto.Hello, peer net.IP) (string, string) {
+// checkHello compares a hello with serve's own facts, field by field (§3.4), and answers the first refusal. With the
+// pool file's identity block, identity is the instance's document once it checked (§14).
+func (s *Server) checkHello(hello *builderproto.Hello, peer net.IP, identity *InstanceIdentity) (string, string) {
 	if hello.Protocol != builderproto.Protocol {
 		return builderproto.CodeVersion, "serve speaks " + builderproto.Protocol
 	}
@@ -508,6 +520,14 @@ func (s *Server) checkHello(hello *builderproto.Hello, peer net.IP) (string, str
 	}
 	if ip := net.ParseIP(hello.PrivateIP); ip == nil || peer == nil || !ip.Equal(peer) {
 		return builderproto.CodeAddress, "private_ip is not the connection's address"
+	}
+	// The signed identity document proves the instance with the credential, before any of serve's facts is compared.
+	if check := s.cfg.Pool.Identity; check != nil {
+		document, code, detail := check.Check(hello)
+		if code != "" {
+			return code, detail
+		}
+		*identity = document
 	}
 	if hello.Slots < 1 || hello.Slots > s.cfg.Pool.File.SlotsPerBuilder {
 		return builderproto.CodeSlots, fmt.Sprintf("slots must be between 1 and %d", s.cfg.Pool.File.SlotsPerBuilder)

@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -913,6 +915,7 @@ func TestAStartRefusesRootAndAHomeOfAnotherUser(t *testing.T) {
 
 func TestRefusalsExitWithTheCodeOfWhatFixesThem(t *testing.T) {
 	for code, exit := range map[string]int{builderproto.CodeAbcpMismatch: ExitResync, builderproto.CodeSyncMismatch: ExitResync, builderproto.CodeWallMismatch: ExitResync,
+		builderproto.CodeIdentityMissing: ExitResync, builderproto.CodeIdentity: ExitResync, builderproto.CodeProtocol: ExitResync, builderproto.CodeVersion: ExitResync,
 		builderproto.CodeBwrapMismatch: ExitImage, builderproto.CodeCanaries: ExitImage} {
 		w := newWorld(t, "", "")
 		s := serveBuilder(t, w.config(&syncBuffer{}), func(*builderproto.Hello) builderproto.Message { return &builderproto.Refused{Code: code} })
@@ -942,6 +945,84 @@ func TestRefusalsExitWithTheCodeOfWhatFixesThem(t *testing.T) {
 	s.cancel()
 	if got := <-s.exit; got != ExitStopped {
 		t.Fatalf("stopped: %d", got)
+	}
+}
+
+// --identity-file (§14): the document goes in hello as PEM; without the flag hello names none; a file that does not
+// read stops the builder at start with the exit of a refusal a re-sync fixes (3), since the sync fetches it again.
+func TestTheIdentityFileGoesInHelloAndOneThatDoesNotReadExitsForAResync(t *testing.T) {
+	der := bytes.Repeat([]byte("signed identity document "), 40)
+	want := string(pem.EncodeToMemory(&pem.Block{Type: "PKCS7", Bytes: der}))
+	// As root writes it at boot: IMDS's base64 lines (76 characters) between the PEM lines.
+	encoded := base64.StdEncoding.EncodeToString(der)
+	var lines []string
+	for len(encoded) > 76 {
+		lines, encoded = append(lines, encoded[:76]), encoded[76:]
+	}
+	file := "-----BEGIN PKCS7-----\n" + strings.Join(append(lines, encoded), "\n") + "\n-----END PKCS7-----\n"
+	for name, flag := range map[string]bool{"with the flag": true, "without it": false} {
+		w := newWorld(t, "", "")
+		config := w.config(&syncBuffer{})
+		if flag {
+			config.IdentityFile = filepath.Join(w.root, "identity.p7")
+			writeSmall(t, config.IdentityFile, file, 0o644)
+		}
+		hellos := make(chan *builderproto.Hello, 1)
+		serveBuilder(t, config, func(hello *builderproto.Hello) builderproto.Message {
+			hellos <- hello
+			return nil
+		})
+		select {
+		case hello := <-hellos:
+			if flag && hello.IdentityDocument != want || !flag && hello.IdentityDocument != "" {
+				t.Fatalf("%s: hello's document %q", name, hello.IdentityDocument)
+			}
+			if header, _ := builderproto.Encode(hello); !flag && strings.Contains(string(header), "identity_document") {
+				t.Fatalf("%s: hello names a document: %s", name, header)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: no hello", name)
+		}
+	}
+	tooLarge := string(pem.EncodeToMemory(&pem.Block{Type: "PKCS7", Bytes: bytes.Repeat([]byte{1}, builderproto.MaxIdentityDocumentBytes)}))
+	bad := map[string]struct {
+		content string
+		mode    os.FileMode
+	}{
+		"empty":                {"", 0o644},
+		"only space":           {"\n \n", 0o644},
+		"too large":            {tooLarge, 0o644},
+		"a certificate":        {strings.ReplaceAll(want, "PKCS7", "CERTIFICATE"), 0o644},
+		"not PEM":              {base64.StdEncoding.EncodeToString(der), 0o644},
+		"words before the PEM": {"note\n" + want, 0o644},
+		"two blocks":           {want + want, 0o644},
+		"an empty block":       {"-----BEGIN PKCS7-----\n-----END PKCS7-----\n", 0o644},
+		"others may write it":  {want, 0o666},
+		"missing":              {"", 0},
+	}
+	for name, c := range bad {
+		w := newWorld(t, "", "")
+		log := &syncBuffer{}
+		config := w.config(log)
+		config.IdentityFile = filepath.Join(w.root, "identity.p7")
+		if c.mode != 0 {
+			writeSmall(t, config.IdentityFile, c.content, c.mode)
+		}
+		if _, err := Start(context.Background(), config); !errors.Is(err, errIdentityFile) {
+			t.Errorf("%s: start: %v", name, err)
+			continue
+		}
+		if code := Run(context.Background(), config); code != ExitResync || !strings.Contains(log.String(), "abcp builder refused at start: identity file: ") ||
+			!strings.Contains(log.String(), "abcp builder exit code=3 ") {
+			t.Errorf("%s: exit %d:\n%s", name, code, log)
+		}
+	}
+	// Any other start refusal still exits 1.
+	w := newWorld(t, "", "")
+	config := w.config(&syncBuffer{})
+	config.Slots = 0
+	if code := Run(context.Background(), config); code != ExitRefusedAtStart {
+		t.Fatalf("slots 0: exit %d", code)
 	}
 }
 
