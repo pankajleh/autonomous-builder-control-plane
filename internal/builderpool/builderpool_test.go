@@ -500,6 +500,67 @@ func TestReservationsPackTheBusiestBuilderAndAnswerNoBuilderWhenAllAreBusy(t *te
 	}
 }
 
+// An owner check that could not read the runtime catalog this time (its lock busy past its timeout, as five runs
+// starting at once did on 2026-11-30) answers owner_unread, which the run asks again after, never not_owner, which
+// would keep it local for its whole life. It is logged with its error once a minute at most, and never counts as a run
+// waiting for a builder (a lasting one would hold the scaling signal up). Once a check passed, the same run, lease and
+// process are not checked against the catalog again for OwnerCheckEvery.
+func TestAnOwnerCheckThatCannotReadIsAskedAgainNotRefusedForGood(t *testing.T) {
+	var unread atomic.Bool
+	var checks atomic.Int32
+	unread.Store(true)
+	h := start(t, func(c *Config) {
+		c.OwnerCheck = func(runID, _ string, pid int) error {
+			checks.Add(1)
+			if unread.Load() {
+				return fmt.Errorf("%w: runtime catalog: %v", ErrOwnerUnread, errors.New("the catalog's lock is busy"))
+			}
+			if pid != os.Getpid() {
+				return errors.New("not the owner")
+			}
+			return nil
+		}
+	})
+	for i := 0; i < 3; i++ {
+		if _, err := h.reserve("run-1"); noBuilderReason(err) != ReasonOwnerUnread {
+			t.Fatalf("an unread owner (no builder registered yet): %v", err)
+		}
+	}
+	if builderproto.PermanentNoBuilder[ReasonOwnerUnread] {
+		t.Fatal("owner_unread must not hold for the run's whole life")
+	}
+	if h.server.Capacity().Asking["run-1"] {
+		t.Fatal("owner_unread counted as a run waiting for a builder")
+	}
+	line := "abcp builder pool owner unread run=run-1: the run's owner could not be read: runtime catalog: the catalog's lock is busy"
+	if n := strings.Count(h.log.String(), line); n != 1 {
+		t.Fatalf("logged %d times, want once a minute:\n%s", n, h.log)
+	}
+	if strings.Contains(h.log.String(), "no_builder run=run-1") {
+		t.Fatalf("owner_unread is logged as a refusal:\n%s", h.log)
+	}
+	unread.Store(false)
+	if _, err := h.reserve("run-1"); noBuilderReason(err) != ReasonNoneRegistered {
+		t.Fatalf("asked again once the catalog reads, none registered: %v", err)
+	}
+	if !h.server.Capacity().Asking["run-1"] {
+		t.Fatal("none_registered not counted as waiting")
+	}
+	if b, _ := h.connect(goodHello("i-0123456789abcdef0")); b == nil {
+		t.Fatal("refused")
+	}
+	before := checks.Load()
+	if _, err := h.reserve("run-1"); err != nil {
+		t.Fatalf("served once a builder is there: %v", err)
+	}
+	if _, err := h.reserve("run-1"); noBuilderReason(err) != ReasonHeld {
+		t.Fatalf("a run holding a lease asks again: %v", err)
+	}
+	if checks.Load() != before {
+		t.Fatalf("the catalog was read again for the same run, lease and process: %d checks after %d", checks.Load(), before)
+	}
+}
+
 func TestReservationsTheRunMayNotHaveAreRefused(t *testing.T) {
 	h := start(t, func(c *Config) { c.Pool.File.MaxBuilders = 3 })
 	if b, _ := h.connect(goodHello("i-0123456789abcdef0")); b == nil {
