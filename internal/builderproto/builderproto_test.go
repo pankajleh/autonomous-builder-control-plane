@@ -57,10 +57,10 @@ func everyMessage() []Message {
 		&End{Ref: ref, Stream: StreamBundle, Bytes: 4, SHA256: strings.Repeat("b", 64)},
 		&Credit{Ref: ref, Stream: StreamBundle, Bytes: 4},
 		&Prepared{Ref: ref, ArgvPrefix: []string{"/usr/bin/bwrap", "--"}, Isolation: map[string]any{"kind": "bwrap-v1", "binds": float64(3)}},
-		&Start{Ref: ref, CommandID: "c1", Argv: []string{"/r"}, Cwd: "/b/admission-1/repo", Env: []string{"A=b"}, TimeoutMS: 1, WaitDelayMS: 2, OutputLimitBytes: 3},
-		&Started{Ref: ref, CommandID: "c1", PID: 10, PGID: 10, StartedAt: FormatTime(at)},
-		&Output{Ref: ref, CommandID: "c1", Stream: "stdout", Offset: 0},
-		&Exit{Ref: ref, CommandID: "c1", Outcome: "succeeded", ExitCode: 0, StartedAt: FormatTime(at), EndedAt: FormatTime(at.Add(time.Second)),
+		&Start{Ref: ref, CommandID: "c1", Phase: PhaseAccept, Argv: []string{"/r"}, Cwd: "/b/admission-1/repo", Env: []string{"A=b"}, TimeoutMS: 1, WaitDelayMS: 2, OutputLimitBytes: 3},
+		&Started{Ref: ref, CommandID: "c1", Phase: PhaseAccept, PID: 10, PGID: 10, StartedAt: FormatTime(at)},
+		&Output{Ref: ref, CommandID: "c1", Phase: PhaseAccept, Stream: "stdout", Offset: 0},
+		&Exit{Ref: ref, CommandID: "c1", Phase: PhaseAcceptAgain, Outcome: "succeeded", ExitCode: 0, StartedAt: FormatTime(at), EndedAt: FormatTime(at.Add(time.Second)),
 			Stdout: StreamSummary{Bytes: 1, SHA256: strings.Repeat("c", 64)}, Stderr: StreamSummary{Truncated: true}, Moved: "spot_interruption"},
 		&Cancel{Ref: ref, CommandID: "c1", Reason: "cancelled"},
 		&Failed{Ref: ref, Stage: "prepare", Code: "wall", Words: "the wall does not start"},
@@ -76,6 +76,10 @@ func everyMessage() []Message {
 		&Append{Ref: ref, Kind: AppendProgress, Name: "progress-plan.txt", Offset: 0, Size: 4, PrefixSHA256: strings.Repeat("e", 64)},
 		&Attempt{Ref: ref, Attempt: 2, Files: []FileSpec{{ID: "a2-f0", Role: RolePlanCopy, Target: "/b/admission-1/repo/p/plan.md", Size: 3, SHA256: strings.Repeat("a", 64)}},
 			Folders: []FolderSpec{{Role: RoleRalphexConfig, Target: "/tmp/abcp-ralphex-config-2"}}},
+		&Accept{Ref: ref, Phase: PhaseAccept, Head: strings.Repeat("d", 40)},
+		&AcceptPrepared{Ref: ref, Phase: PhaseAcceptAgain, Checkout: "/b/.accept-again-k/checkout",
+			Folders:    map[string]string{"HOME": "/b/.accept-again-k/home", "TMPDIR": "/b/.accept-again-k/tmp"},
+			ArgvPrefix: []string{"/usr/bin/bwrap", "--"}, Isolation: map[string]any{"kind": "bwrap-v1", "binds": float64(4)}},
 	}
 }
 
@@ -127,6 +131,33 @@ func TestAHelloWithTheLargestIdentityDocumentFitsItsFrame(t *testing.T) {
 	hello.IdentityDocument = ""
 	if without, _ := Encode(hello); strings.Contains(string(without), "identity_document") {
 		t.Fatalf("a hello without a document: %s", without)
+	}
+}
+
+// PR 5: the engine's frames carry no phase, so their headers are byte for byte what they were; an acceptance's carry
+// theirs, and only the acceptance's two phases are acceptance phases.
+func TestAnEnginesFramesNameNoPhaseAndAnAcceptancesNameTheirs(t *testing.T) {
+	ref := Ref{DispatchID: strings.Repeat("a", 32), Epoch: 1}
+	engine, err := Encode(&Start{Ref: ref, CommandID: "c1", Argv: []string{"/r"}, Cwd: "/b/r/repo", Env: []string{}})
+	if err != nil || strings.Contains(string(engine), "phase") {
+		t.Fatalf("an engine's start = %s %v", engine, err)
+	}
+	accept, err := Encode(&Exit{Ref: ref, CommandID: "c2", Phase: PhaseAcceptAgain, Outcome: "exited", ExitCode: 1})
+	if err != nil || !strings.Contains(string(accept), `"phase":"accept_again"`) {
+		t.Fatalf("an acceptance's exit = %s %v", accept, err)
+	}
+	for phase, want := range map[string]bool{PhaseAccept: true, PhaseAcceptAgain: true, "": false, "engine": false, "ACCEPT": false} {
+		if AcceptancePhase(phase) != want {
+			t.Errorf("AcceptancePhase(%q) = %t", phase, !want)
+		}
+	}
+	// An accept frame carries no body, as every frame but data, output and append.
+	header, _ := Encode(&Accept{Ref: ref, Phase: PhaseAccept, Head: strings.Repeat("d", 40)})
+	if _, err := Decode(header, []byte("x")); err == nil {
+		t.Fatal("an accept frame with a body was taken")
+	}
+	if _, err := Decode([]byte(`{"type":"accept_prepared","dispatch_id":"a","epoch":1,"phase":"accept","checkout":"/c","folders":{},"argv_prefix":[],"isolation":{},"key":"x"}`), nil); err == nil {
+		t.Fatal("an accept_prepared frame with an unknown field was taken")
 	}
 }
 
