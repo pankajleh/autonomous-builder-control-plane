@@ -15,7 +15,7 @@ import (
 
 // resumeAnswer is the durable answer a human recorded for one paused run.
 type resumeAnswer struct {
-	proceed   bool
+	proceed    bool
 	decisionID string
 }
 
