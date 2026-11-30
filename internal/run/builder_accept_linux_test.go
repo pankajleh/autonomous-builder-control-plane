@@ -146,6 +146,7 @@ func TestARunOnABuilderIsAcceptedFromAcceptanceThatRanThere(t *testing.T) {
 	metadata, _ := os.ReadFile(evidence["acceptance-command-001.json"])
 	if strings.TrimSpace(string(stdout)) != head || !bytes.Contains(metadata, []byte(`"runs_on":{"abcp_sha256":`)) ||
 		!bytes.Contains(metadata, []byte(`"instance_id":"i-0123456789abcdef0"`)) || !bytes.Contains(metadata, []byte(`"phase":"accept"`)) ||
+		!bytes.Contains(metadata, []byte(`"isolation":{"binds":0,"kind":"bwrap-v1","wall":"a test double"}`)) ||
 		!bytes.Contains(metadata, []byte(`"Cwd":"`+filepath.Join(acceptFolder, "checkout")+`"`)) {
 		t.Fatalf("the acceptance's evidence: stdout %q, metadata %s", stdout, metadata)
 	}

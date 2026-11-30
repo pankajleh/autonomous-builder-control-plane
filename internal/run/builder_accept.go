@@ -69,11 +69,12 @@ func (b *builderAcceptance) Run(ctx context.Context, command supervisor.Command)
 // Folders answers acceptance-env-v1's folders in the phase's folder on the builder.
 func (b *builderAcceptance) Folders() map[string]string { return b.prepared.Folders }
 
-// RunsOn names the builder in each command's metadata, as the engine's start evidence names it.
+// RunsOn names the builder in each command's metadata, as the engine's start evidence names it, with the phase and the
+// evidence of the acceptance's own wall there.
 func (b *builderAcceptance) RunsOn() map[string]any {
 	reserved := b.lease.Reserved()
 	return map[string]any{"kind": "builder", "instance_id": reserved.InstanceID, "slot": reserved.Slot, "dispatch_id": reserved.DispatchID,
-		"epoch": reserved.Epoch, "abcp_sha256": reserved.AbcpSHA256, "phase": b.phase}
+		"epoch": reserved.Epoch, "abcp_sha256": reserved.AbcpSHA256, "phase": b.phase, "isolation": b.prepared.Isolation}
 }
 
 // acceptanceMovesHere reports whether an acceptance on a builder ends for its builder: lost (its heartbeat, its

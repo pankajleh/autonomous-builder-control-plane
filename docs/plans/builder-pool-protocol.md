@@ -1723,7 +1723,8 @@ acceptance runs on df-live-1 exactly as before.
   Git reads' `TMPDIR` the builder's too (df-live-1's may be no folder there).
 - **The evidence** is the same files under the same names (`acceptance-command-NNN-{stdout,stderr}.log`,
   `acceptance-command-NNN.json`, `acceptance-git-*`, `acceptance-final-git.json`); only each `acceptance-command-NNN.json`
-  gains `runs_on` (`kind: builder`, `instance_id`, `slot`, `dispatch_id`, `epoch`, `abcp_sha256`, `phase`). The Git reads'
+  gains `runs_on` (`kind: builder`, `instance_id`, `slot`, `dispatch_id`, `epoch`, `abcp_sha256`, `phase`, and
+  `isolation`: the acceptance wall's evidence from `accept_prepared`). The Git reads'
   output is read back from local evidence as before. abcp run decides `BRANCH_ACCEPTED`, `FAILED` or
   `VALIDATION_UNAVAILABLE` exactly as before.
 - **R5's second run** goes to the same builder (`accept_again`, a second folder, `-again` evidence), unless the first
