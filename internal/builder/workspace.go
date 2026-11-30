@@ -41,6 +41,12 @@ type Workspace interface {
 	Remove(spec builderproto.Dispatch) error
 	// Observer walls the builder's own reads of the run's folder (the worktree report's Git reads).
 	Observer() activity.ObserverWall
+	// AcceptFolder answers where an acceptance phase's folder is made (PR 5): beside the run's folder, never in it; it
+	// must not be there before, and it goes with the run's folder.
+	AcceptFolder(spec builderproto.Dispatch, phase string) string
+	// AcceptWall builds the wall of an acceptance phase whose folder is made (its checkout, home and tmp in it) from the
+	// builder's own wall file, starts it once, and answers its arguments up to "--" and its evidence.
+	AcceptWall(ctx context.Context, folder string) ([]string, map[string]any, error)
 }
 
 // WallWorkspace makes the run's folder at its own path, <builds_root>/<run>, and walls the build with the builder's

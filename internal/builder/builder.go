@@ -349,6 +349,14 @@ func (b *Builder) clearBuildsRoot() error {
 			marked = append(marked, filepath.Join(b.wall.BuildsRoot(), name))
 			continue
 		}
+		if key := acceptFolderKey(name); key != "" {
+			// An acceptance's folder (PR 5) is its run's: marked by the run's staging.
+			if mark, err := os.ReadFile(filepath.Join(b.stateRun, key, "run")); err != nil || runKey(strings.TrimSuffix(string(mark), "\n")) != key {
+				return fmt.Errorf("not a builder: %s holds %s, which abcp builder did not make", b.wall.BuildsRoot(), name)
+			}
+			marked = append(marked, filepath.Join(b.wall.BuildsRoot(), name))
+			continue
+		}
 		mark, err := os.ReadFile(filepath.Join(b.stateRun, runKey(name), "run"))
 		if err != nil || string(mark) != name+"\n" {
 			return fmt.Errorf("not a builder: %s holds %s, which abcp builder did not make", b.wall.BuildsRoot(), name)

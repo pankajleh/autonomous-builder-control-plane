@@ -742,6 +742,15 @@ func (unwalled) ObserverArgs([]string, []string, bool) ([]string, error) { retur
 
 func (stubWorkspace) Remove(spec builderproto.Dispatch) error { return removeTree(spec.RunFolder) }
 
+func (stubWorkspace) AcceptFolder(spec builderproto.Dispatch, phase string) string {
+	return filepath.Join(filepath.Dir(spec.RunFolder), AcceptFolderName(spec.RunID, phase))
+}
+
+// AcceptWall walls nothing: the acceptance's commands run as they are, in the phase's folder.
+func (stubWorkspace) AcceptWall(context.Context, string) ([]string, map[string]any, error) {
+	return []string{}, map[string]any{"kind": "test"}, nil
+}
+
 func TestAStartThatIsNotTheEnginesCommandIsRefused(t *testing.T) {
 	w := newWorld(t, "", "#!/bin/sh\necho engine\n")
 	config := w.config(&syncBuffer{})
@@ -1790,5 +1799,244 @@ func TestAStagedProgressFileOfAnotherSizeSaysBoth(t *testing.T) {
 	_, err := newMirror(context.Background(), d)
 	if err == nil || !strings.Contains(err.Error(), "holds 27 bytes, not the dispatch's 28") || strings.Contains(err.Error(), "<nil>") {
 		t.Fatalf("newMirror = %v", err)
+	}
+}
+
+// acceptanceRun dispatches a committing run on the stub workspace, runs its engine to its exit, and answers the
+// connection, the job and the head that came back.
+func acceptanceRun(t *testing.T, w *world, runID string) (*served, *fakeServe, job, string) {
+	t.Helper()
+	config := bringBackConfig(w)
+	s := serveBuilder(t, config, nil)
+	f := s.next(t)
+	j := newJob(t, w, runID)
+	f.send(j)
+	expect[*builderproto.Prepared](f)
+	start := w.start(j.spec, "--branch", j.spec.Repository.RunBranch)
+	start.Env = append(start.Env, "SESSIONS="+filepath.Join(w.state, "runs", runKey(j.spec.RunID), "folders", builderproto.RoleSessions))
+	_ = f.conn.Send(start, nil)
+	_, exit := f.output()
+	if exit.Outcome != "succeeded" || !commitSHA.MatchString(exit.Head) || exit.Phase != "" {
+		t.Fatalf("the engine's exit = %#v\n%s", exit, s.log)
+	}
+	return s, f, j, exit.Head
+}
+
+// acceptStart is an acceptance command in the phase's checkout with acceptance-env-v1, as abcp run sends it.
+func acceptStart(prepared *builderproto.AcceptPrepared, id string, argv ...string) *builderproto.Start {
+	env := []string{"PATH=/usr/bin:/bin", "LANG=C.UTF-8", "ABCP_REPOSITORY_BASE_SHA=" + strings.Repeat("0", 40)}
+	for _, key := range []string{"HOME", "TMPDIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "GOCACHE"} {
+		env = append(env, key+"="+prepared.Folders[key])
+	}
+	return &builderproto.Start{Ref: prepared.Ref, CommandID: id, Phase: prepared.Phase, Argv: argv, Cwd: prepared.Checkout, Env: env,
+		TimeoutMS: 20_000, WaitDelayMS: 2000, OutputLimitBytes: 1 << 20}
+}
+
+// PR 5: once the engine has ended, the run's acceptance runs on the builder: each phase in a folder of its own beside the
+// run's folder, a fresh clone at the candidate head (detached, the run's branch there, no remote), with
+// acceptance-env-v1's folders in it; its commands stream their output and exit marked with the phase, naming no head;
+// R5's second run gets a second folder; a head other than the one the builder brought back is refused; both folders go
+// with the run's at release.
+func TestAnAcceptanceRunsInAFreshCheckoutOfItsOwnBesideTheRunsFolder(t *testing.T) {
+	w := newWorld(t, "", committingRalphex)
+	s, f, j, head := acceptanceRun(t, w, "run-accept")
+	_ = f.conn.Send(&builderproto.Accept{Ref: j.spec.Ref, Phase: builderproto.PhaseAccept, Head: strings.Repeat("e", 40)}, nil)
+	if failed := expect[*builderproto.Failed](f); failed.Stage != "accept" || failed.Code != "head" {
+		t.Fatalf("an accept of another head = %#v", failed)
+	}
+	// Refused, the phase is not made again: the run accepts here.
+	_ = f.conn.Send(&builderproto.Release{Ref: j.spec.Ref}, nil)
+	expect[*builderproto.Released](f)
+
+	j = newJob(t, w, "run-accept-2")
+	j.spec.DispatchID = strings.Repeat("e", 32)
+	f.send(j)
+	expect[*builderproto.Prepared](f)
+	start := w.start(j.spec, "--branch", j.spec.Repository.RunBranch)
+	start.Env = append(start.Env, "SESSIONS="+filepath.Join(w.state, "runs", runKey(j.spec.RunID), "folders", builderproto.RoleSessions))
+	_ = f.conn.Send(start, nil)
+	_, exit := f.output()
+	head = exit.Head
+	_ = f.conn.Send(&builderproto.Accept{Ref: j.spec.Ref, Phase: builderproto.PhaseAccept, Head: head}, nil)
+	prepared := expect[*builderproto.AcceptPrepared](f)
+	folder := filepath.Join(w.builds, AcceptFolderName(j.spec.RunID, builderproto.PhaseAccept))
+	if prepared.Phase != builderproto.PhaseAccept || prepared.Checkout != filepath.Join(folder, "checkout") || prepared.Folders["HOME"] != filepath.Join(folder, "home") ||
+		len(prepared.Folders) != 5 || filepath.Dir(folder) != filepath.Dir(j.spec.RunFolder) {
+		t.Fatalf("accept_prepared = %#v", prepared)
+	}
+	if got := git(t, prepared.Checkout, "rev-parse", "HEAD"); got != head {
+		t.Fatalf("the checkout is at %s, not the candidate %s", got, head)
+	}
+	if got := git(t, prepared.Checkout, "show-ref", "--verify", "--hash", "refs/heads/"+j.spec.Repository.RunBranch); got != head {
+		t.Fatalf("the run's branch in the checkout = %s", got)
+	}
+	if remotes := git(t, prepared.Checkout, "remote"); remotes != "" || git(t, prepared.Checkout, "status", "--porcelain") != "" {
+		t.Fatalf("the checkout's remotes %q, or it is not clean", remotes)
+	}
+	if data, _ := os.ReadFile(filepath.Join(prepared.Checkout, "two.txt")); string(data) != "two\n" {
+		t.Fatalf("the checkout lacks the build's work: %q", data)
+	}
+	if strings.Count(s.log.String(), "accepting run=run-accept-2 phase=accept") != 1 {
+		t.Fatalf("log:\n%s", s.log)
+	}
+	command := acceptStart(prepared, "a1", "/bin/sh", "-c", `printf 'in %s with %s\n' "$PWD" "$HOME"; echo checked >&2; touch "$TMPDIR/ran"`)
+	_ = f.conn.Send(command, nil)
+	got, acceptExit := f.output()
+	if acceptExit.Outcome != "succeeded" || acceptExit.Phase != builderproto.PhaseAccept || acceptExit.Head != "" ||
+		got["stdout"].String() != "in "+prepared.Checkout+" with "+prepared.Folders["HOME"]+"\n" || got["stderr"].String() != "checked\n" ||
+		acceptExit.Stdout.SHA256 != digest(got["stdout"].Bytes()) {
+		t.Fatalf("an acceptance command's exit = %#v\n%s", acceptExit, got["stdout"])
+	}
+	if _, err := os.Stat(filepath.Join(prepared.Folders["TMPDIR"], "ran")); err != nil {
+		t.Fatal("the command did not run in the phase's folders")
+	}
+	// A failing command is its exit, as a local one's.
+	_ = f.conn.Send(acceptStart(prepared, "a2", "/bin/sh", "-c", "exit 3"), nil)
+	if _, failing := f.output(); failing.Outcome != "exited_nonzero" || failing.ExitCode != 3 {
+		t.Fatalf("a failing acceptance command = %#v", failing)
+	}
+	// R5's second run: a folder of its own.
+	_ = f.conn.Send(&builderproto.Accept{Ref: j.spec.Ref, Phase: builderproto.PhaseAcceptAgain, Head: head}, nil)
+	again := expect[*builderproto.AcceptPrepared](f)
+	if again.Checkout != filepath.Join(w.builds, AcceptFolderName(j.spec.RunID, builderproto.PhaseAcceptAgain), "checkout") || git(t, again.Checkout, "rev-parse", "HEAD") != head {
+		t.Fatalf("the second run's accept_prepared = %#v", again)
+	}
+	_ = f.conn.Send(acceptStart(again, "a3", "/bin/sh", "-c", "pwd"), nil)
+	if out, againExit := f.output(); againExit.Phase != builderproto.PhaseAcceptAgain || out["stdout"].String() != again.Checkout+"\n" {
+		t.Fatalf("the second run's command = %#v %q", againExit, out["stdout"])
+	}
+	_ = f.conn.Send(&builderproto.Release{Ref: j.spec.Ref}, nil)
+	if released := expect[*builderproto.Released](f); !released.Removed {
+		t.Fatal("not removed")
+	}
+	for _, gone := range []string{j.spec.RunFolder, folder, filepath.Dir(again.Checkout), filepath.Join(w.state, "runs", runKey(j.spec.RunID))} {
+		if _, err := os.Lstat(gone); !os.IsNotExist(err) {
+			t.Errorf("%s is still there", gone)
+		}
+	}
+}
+
+// PR 5: in an acceptance phase the builder runs only that phase's commands: a working folder in the phase's checkout,
+// an argv[0] its wall shows and never a Ralphex, acceptance-env-v1's keys alone (no engine key) with its folders the
+// phase's own; and once the acceptance has begun, the engine's command never starts again. Each is refused at start,
+// and the dispatch goes on. The engine's phase still runs only Ralphex in the run's repository
+// (TestAStartThatIsNotTheEnginesCommandIsRefused).
+func TestAStartThatIsNotTheAcceptancesCommandIsRefused(t *testing.T) {
+	w := newWorld(t, "", committingRalphex)
+	other := filepath.Join(w.root, "bin", "other-tool")
+	os.WriteFile(other, []byte("#!/bin/sh\nexit 0\n"), 0o700)
+	s, f, j, head := acceptanceRun(t, w, "run-refused")
+	_ = f.conn.Send(&builderproto.Accept{Ref: j.spec.Ref, Phase: builderproto.PhaseAccept, Head: head}, nil)
+	prepared := expect[*builderproto.AcceptPrepared](f)
+	cases := map[string]func(*builderproto.Start){
+		"a folder outside the checkout":  func(s *builderproto.Start) { s.Cwd = filepath.Join(j.spec.RunFolder, "repo") },
+		"the builder's root":             func(s *builderproto.Start) { s.Cwd = w.root },
+		"a folder that climbs out":       func(s *builderproto.Start) { s.Cwd = prepared.Checkout + "/../home" },
+		"the engine's Ralphex":           func(s *builderproto.Start) { s.Argv = []string{w.ralphex, "--branch", "x"} },
+		"the engine's Ralphex, no phase": func(s *builderproto.Start) { s.Phase, s.Argv = "", []string{w.ralphex} },
+		"the engine's start in its folder": func(s *builderproto.Start) {
+			s.Phase, s.Argv, s.Cwd = "", []string{w.ralphex}, filepath.Join(j.spec.RunFolder, "repo")
+		},
+		"a phase not under way":             func(s *builderproto.Start) { s.Phase = builderproto.PhaseAcceptAgain },
+		"a tool the wall does not show":     func(s *builderproto.Start) { s.Argv = []string{other} },
+		"a name on no folder the wall show": func(s *builderproto.Start) { s.Argv = []string{"no-such-tool-anywhere"} },
+		"the lane's key":                    func(s *builderproto.Start) { s.Env = append(s.Env, "OPENAI_API_KEY="+laneKey) },
+		"the engine's home": func(s *builderproto.Start) {
+			s.Env = append(s.Env, "CODEX_HOME="+filepath.Join(j.spec.RunFolder, "engine-home"))
+		},
+		"a home outside the phase": func(s *builderproto.Start) { s.Env[3] = "HOME=" + w.home },
+		"a PATH folder it lacks": func(s *builderproto.Start) {
+			s.Env[0] = "PATH=/usr/bin:" + filepath.Join(w.tools, "versions", "node", "v99.0.0", "bin")
+		},
+	}
+	index := 0
+	for name, edit := range cases {
+		index++
+		start := acceptStart(prepared, fmt.Sprintf("r%d", index), "/bin/sh", "-c", "echo ran > ran-anyway")
+		edit(start)
+		_ = f.conn.Send(start, nil)
+		if failed := expect[*builderproto.Failed](f); failed.Stage != "start" || failed.Code != "refused" {
+			t.Errorf("%s: %#v", name, failed)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(prepared.Checkout, "ran-anyway")); !os.IsNotExist(err) {
+		t.Fatal("a refused command ran")
+	}
+	for _, why := range []string{"the command's folder is not in the phase's checkout", "the engine's Ralphex never runs in an acceptance",
+		"the command is not of the acceptance phase under way", "the acceptance's wall does not show " + other, "is on no PATH folder the acceptance's wall shows",
+		"the environment holds OPENAI_API_KEY", "the environment holds CODEX_HOME", "the command's HOME is not in the phase's folder", "is not on this builder"} {
+		found := false
+		for _, line := range strings.Split(s.log.String(), "\n") {
+			found = found || strings.Contains(line, "refused an acceptance command: ") && strings.Contains(line, why)
+		}
+		if !found {
+			t.Errorf("no refusal for %q:\n%s", why, s.log)
+		}
+	}
+	if strings.Contains(s.log.String(), laneKey) {
+		t.Fatal("the log holds the lane's key")
+	}
+	// The dispatch goes on: the phase's own command runs, by its name on a PATH folder the wall shows too.
+	_ = f.conn.Send(acceptStart(prepared, "ok", "sh", "-c", "echo fine"), nil)
+	if out, exit := f.output(); exit.Outcome != "succeeded" || out["stdout"].String() != "fine\n" {
+		t.Fatalf("the phase's own command = %#v %q", exit, out["stdout"])
+	}
+	// The second run before the first's folder, or an acceptance's start before accept_prepared, breaks the protocol.
+	j2 := newJob(t, w, "run-early")
+	j2.spec.DispatchID, j2.spec.Slot = strings.Repeat("e", 32), 1
+	f.send(j2)
+	expect[*builderproto.Prepared](f)
+	_ = f.conn.Send(&builderproto.Accept{Ref: j2.spec.Ref, Phase: builderproto.PhaseAccept, Head: head}, nil)
+	if failed := expect[*builderproto.Failed](f); failed.Code != "protocol" {
+		t.Fatalf("an accept before the engine ran = %#v", failed)
+	}
+}
+
+// PR 5: an acceptance's folder in the builds root is its run's, marked by the run's staging: one left by a builder that
+// stopped is removed at the next start with its run's folder, and one that no run of this builder marks stops it.
+func TestARestartRemovesAnAcceptancesFolderOnlyWithItsRunsMark(t *testing.T) {
+	w := newWorld(t, "", "")
+	log := &syncBuffer{}
+	marked := filepath.Join(w.builds, AcceptFolderName("run-1", builderproto.PhaseAccept))
+	os.MkdirAll(filepath.Join(marked, "checkout"), 0o700)
+	os.MkdirAll(filepath.Join(w.builds, AcceptFolderName("run-1", builderproto.PhaseAcceptAgain)), 0o700)
+	os.MkdirAll(filepath.Join(w.state, "runs", runKey("run-1")), 0o700)
+	os.WriteFile(filepath.Join(w.state, "runs", runKey("run-1"), "run"), []byte("run-1\n"), 0o600)
+	os.Chmod(w.state, 0o700)
+	if _, err := Start(context.Background(), w.config(log)); err != nil {
+		t.Fatal(err)
+	}
+	if entries, _ := os.ReadDir(w.builds); len(entries) != 0 {
+		t.Fatalf("left in the builds root: %v", entries)
+	}
+	unmarked := filepath.Join(w.builds, AcceptFolderName("run-2", builderproto.PhaseAccept))
+	os.MkdirAll(unmarked, 0o700)
+	if _, err := Start(context.Background(), w.config(log)); err == nil || !strings.Contains(err.Error(), "not a builder") {
+		t.Fatalf("an acceptance folder of no run's: %v", err)
+	}
+	if _, err := os.Lstat(unmarked); err != nil {
+		t.Fatal("abcp builder removed an acceptance folder it did not mark")
+	}
+}
+
+// PR 5: a builder whose machine is going stops an acceptance command as it stops the engine's, and its exit says it
+// moved: the run accepts again from the start on df-live-1.
+func TestASpotNoticeStopsAnAcceptanceCommand(t *testing.T) {
+	w := newWorld(t, "", committingRalphex)
+	_, f, j, head := acceptanceRun(t, w, "run-accept-move")
+	_ = f.conn.Send(&builderproto.Accept{Ref: j.spec.Ref, Phase: builderproto.PhaseAccept, Head: head}, nil)
+	prepared := expect[*builderproto.AcceptPrepared](f)
+	_ = f.conn.Send(acceptStart(prepared, "m1", "/bin/sh", "-c", "echo started; exec sleep 60"), nil)
+	expect[*builderproto.Started](f)
+	notice, _ := json.Marshal(NoticeV1{Kind: "spot_interruption", ActionAt: time.Now().Add(2 * time.Minute).UTC().Format(time.RFC3339)})
+	writeSmall(t, filepath.Join(w.runtime, "notice.json"), string(notice), 0o644)
+	_, exit := f.output()
+	if exit.Moved != "spot_interruption" || exit.Outcome != "canceled" || exit.Phase != builderproto.PhaseAccept {
+		t.Fatalf("a moved acceptance command's exit = %#v", exit)
+	}
+	// Its next command is refused as draining.
+	_ = f.conn.Send(acceptStart(prepared, "m2", "/bin/sh", "-c", "true"), nil)
+	if failed := expect[*builderproto.Failed](f); failed.Code != "draining" {
+		t.Fatalf("a command after the notice = %#v", failed)
 	}
 }
