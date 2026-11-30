@@ -167,7 +167,11 @@ func makeAcceptFolder(ctx context.Context, folder, shadow, branch, head string) 
 		command.Env = gitexec.Environment()
 		output, err := command.CombinedOutput()
 		if err != nil {
-			return "", fmt.Errorf("git %s: %v: %s", args[0], err, bounded(strings.TrimSpace(string(output))))
+			verb := args[0]
+			for index := 0; index+2 < len(args) && args[index] == "-c"; index += 2 {
+				verb = args[index+2]
+			}
+			return "", fmt.Errorf("git %s: %v: %s", verb, err, bounded(strings.TrimSpace(string(output))))
 		}
 		return strings.TrimSpace(string(output)), nil
 	}
