@@ -7,8 +7,9 @@ Exact base: `e18f30d` (PR #215), with `main` at `1059ae3` (#216, `GET /v1/capaci
 Status: **agreed by Stream B (2026-11-29); PR 2 is live since 17:47Z with `"dispatch": false` (§11); PR 3 (the
 fetch-back, the mirror, dispatch and the capacity numbers, §12) is merged as #219 (`3c07d7a`) and live; PR 4's code (a
 lost builder, Spot's notice, a restart and a paused run recover, §13) is merged as #220 (`4df366e`) and live; the signed
-identity document check (§14) is on its branch, not live; PR 5 (acceptance on builders, §15) is on its branch, not live,
-behind `accept_on_builders`, off by default.** Merging and any
+identity document check (§14) is on its branch, not live; PR 5 (acceptance on builders, §15) is merged as #223
+(`832eeab`), behind `accept_on_builders`, off by default; PR 6 (open-model runs on builders, §16) is on its branch, not
+live, behind `open_models`, empty by default.** Merging and any
 restart need the owner's word. Repo C design note `BUILDER_POOL.md`: §4 is ABCP's side, §5 is AWS's. PR 1 of the five is
 `GET /v1/capacity` (#216, live). Stream B's review and the facts measured on `df-live-1` are folded in below; §10's
 questions are settled.
@@ -379,8 +380,11 @@ adds** `accept` (run: `phase`, `head`) and `accept_prepared` (builder: `phase`, 
 - `Runner.SetBuilderDispatch(d BuilderDispatcher)` is set before `Run`, as `SetParallelRuns` is (`run.go:438-449`).
   `abcp run --builder-dispatch-socket <path>` sets it. Without it, nothing below happens.
 - A run is **dispatchable** when it is walled, worktree-enabled and not V3. Its lane must be on the pool file's `lanes`
-  list (`claude-api`, `codex-api`). It must name no open-model provider. Its lane's home must hold no sign-in (§4.2).
-  Every other run (the server's sign-ins, account lanes, open models, exact edits) takes a local slot only, as today.
+  list (`claude-api`, `codex-api`). Its lane's home must hold no sign-in (§4.2). Every other run (the server's sign-ins,
+  account lanes, exact edits) takes a local slot only, as today. **PR 6:** an open-model run (no lane, an
+  `executor.provider`) is dispatchable too, on a provider and model the pool file's `open_models` names, its key, model
+  slot, preflight and fallback kept on df-live-1 and only its relay and Codex home on the builder (§16); one on its
+  fallback stays local.
 - The lease is itself a `run.CommandRunner`. It is used for the engine's command only. `r.processes` stays the local
   supervisor for everything else: acceptance, template checks, review checks. (PR 5: with `accept_on_builders`, the
   acceptance of a run whose engine ran on a builder goes through the same lease, §15.)
@@ -742,6 +746,8 @@ In PR 2 each of these ends the run. `builder_lost` fails it, and the builder's f
   Stream B, whose pin goes in the launch template. `credential_files` are serve's copies of the pool credential in
   `abcp-config` (0600, devagent). `sync_manifest_file` is the packer's manifest (§3.4), that path when not given.
 - `lanes` must be API-key engine lanes that a profile names, and never account lanes.
+- **PR 6:** `"open_models": ["deepseek/deepseek-flash"]` (optional, empty by default): the open-model engines whose runs
+  may go to a builder, each `<provider id>/<model name>` once, at most 64. With it empty, no open-model run reserves (§16).
 - **PR 2 refused `"dispatch": true`;** PR 3 accepts it, with `dispatch_tasks` and `dispatch_accounts` to limit it
   (§12.1). PR 5 adds `"accept_on_builders"` (only with dispatch; false by default): a run whose engine ran on a
   builder is accepted on it (§15).
@@ -866,7 +872,8 @@ In PR 2 each of these ends the run. `builder_lost` fails it, and the builder's f
   - the timeout gives `timed_out`, and the output limit gives `output_limit_exceeded` with truncation;
   - a cut connection gives `FAILED` with `builder_lost`;
   - with a free local slot, the run runs locally and never reserves;
-  - a sign-in, account-lane or open-model run never reserves.
+  - a sign-in, account-lane or open-model run never reserves (PR 6: an open-model run reserves when the pool file's
+    `open_models` names its provider and model, §16.6).
 - **A two-process test on one machine:**
   - the real `abcp builder` binary as the second process, against the test's listener over real TLS on 127.0.0.1, with
     a real credential file, a real wall file and bubblewrap;
@@ -1040,10 +1047,12 @@ file: without it, nothing changes; with `"dispatch": false`, nothing is dispatch
   (Stream B's review).
 - **serve starts what launches runs (R7's queue, R6's resumer) only after the pool**, so a run launched at a restart is
   given the dispatch socket too (Stream B's review).
-- **Not dispatched, as before:** resumed runs, account lanes, open models, exact edits, V3 (§4.1).
+- **Not dispatched, as before:** resumed runs, account lanes, exact edits, V3 (§4.1). Open models were not either, until
+  PR 6 (§16): now an open-model run goes when `open_models` names its provider and model (resumed runs since PR 4,
+  §13.3).
 - **One rule for all three uses** (from PR 3's review): `run.BuilderCandidateOf(manifest, capsule policy, plan)` decides
-  whether a fresh walled run could go to a builder and answers its lane, sign-in, actor and task (the task cleared when
-  the manifest's isolation names another). abcp run's dispatch and the task it reserves with use it, and so does serve's
+  whether a fresh walled run could go to a builder and answers its lane (or, since PR 6, its open-model provider and
+  model), sign-in, actor and task (the task cleared when the manifest's isolation names another). abcp run's dispatch and the task it reserves with use it, and so does serve's
   capacity read, from the admitted files (`runadmission.RunDispatchFacts`), so `waiting_for_builder` never counts a run
   abcp run would keep local.
 
@@ -1192,6 +1201,7 @@ Only with the pool, so the answer without it is #216's:
   `running` (builder slots held), `free` (of the builders not draining);
 - `waiting_for_builder` and `oldest_builder_wait_seconds`, in all and per repository: the new builds (`RUN_CREATED`)
   waiting that a builder could take now: ones abcp run would dispatch (`BuilderCandidateOf`, §12.1) whose lane is pooled
+  (or, PR 6, whose open model `open_models` names; such a run counts only once it holds its model's slot and asks, §16.1)
   and whose task or actor a list names, or neither list naming anything; read once per run from its admission and kept
   (not after a read that failed: a lane file or an `auth.json` that did not read is asked again). Only a run that asked
   serve in the last 5 s (`AskedWithin`) and was told no builder slot is free counts, so one that took a slot or was
@@ -1791,90 +1801,184 @@ acceptance runs on df-live-1 exactly as before.
 - **Room on a builder:** an acceptance adds a second checkout and its `node_modules` per slot, and holds the lease
   longer; the QA batch records each builder's free memory and disk.
 
-## 16. PR 6: open-model runs on builders (design, for review)
+## 16. PR 6 as built: open-model runs on builders
 
 The owner, 2026-11-30: "Build it, then 20 on DeepSeek" (asked whether to put DeepSeek on the builders, which needs this code,
-before a 20-build scale test). Today an open-model run (an `executor.provider`, such as DeepSeek through Codex) never reserves:
-`internal/run/run.go` dispatches only when `openModel == nil && openModelUnavailable == nil`, `BuilderCandidateOf` answers "an
-open-model engine", and §4.1, §8, §9.3 and §12.1 say so. The reason is the relay: `openmodel.Begin` serves a per-build
+before a 20-build scale test). Before this PR an open-model run (an `executor.provider`, such as DeepSeek through Codex) never
+reserved: `internal/run/run.go` dispatched only when `openModel == nil && openModelUnavailable == nil`, and
+`BuilderCandidateOf` answered "an open-model engine". The reason was the relay: `openmodel.Begin` serves a per-build
 `http.Server` on df-live-1's `127.0.0.1` (the chat-completions bridge and the model's compat fixes), and the engine's Codex
-home names it (`base_url = "http://127.0.0.1:<port>/v1"`), which a builder cannot reach.
+home names it (`base_url`), which a builder cannot reach.
+
+What the code does, with Stream B's review of the design folded in (relay placement, version skew, the model's ceiling, the
+capacity signal, a token per relay, the relay log's cap). Everything stays behind the pool file's `open_models`, empty by
+default: without it, no open-model run reserves, and every other run is as before, byte for byte.
 
 ### 16.1 What stays on df-live-1, in `abcp run`
 
 Everything that decides or limits: reading the provider key (`ReadKey`, the owner-only key file never leaves df-live-1),
-**the model slot** (`AcquireNumberedSlot`'s flock in `<codex_home>/slots/<model>/`, so `max_concurrent_builds` still holds
-across every run, local or on a builder), the preflight against `<base>/models`, the `on_unavailable` decision, the evidence,
-and where the sessions land (`<codex_home>/runs/<run>`, read by the usage collector). Order: the model slot is taken **before**
-a builder is reserved, so a run waiting for the model never holds a builder slot; it is released after the run's last attempt
-as today.
+**the model slot**, the preflight against `<base>/models`, the `on_unavailable` decision, the evidence, and where the
+sessions land (`<codex_home>/runs/<run>`, read by the usage collector).
 
-`openmodel.Begin` gains `StartOptions.DeferRelay`: it does all of the above but serves no relay; `UseHome` then writes the
-provider's own `base_url` only as a placeholder that is never run locally. After the dispatch loop decides where the run goes
-(after `run.go`'s loop, since a recovery or a busy refusal can move a run between a builder and df-live-1), a local run calls
-`Start.StartRelay()` and `UseHome` again, exactly as today; a builder run uses the builder's relay (16.2). `applyOpenModel`'s
-evidence moves after that decision.
+- **The model slot** is `AcquireNumberedSlot`'s flock of `slot-<n>.lock` in **`<codex_home>/slots/<model>/`** on df-live-1,
+  so `max_concurrent_builds` holds across every run, local or on a builder, and across every profile with the same
+  `codex_home`: the three DeepSeek templates (`manifest-template-open-deepseek[-lean|-max].json`) all name
+  `/home/devagent/.codex/lanes/deepseek`, so the cap is per model across those profiles, not per profile.
+- **Order:** the model slot is taken (and the preflight asked) **before** a builder is reserved, so a run waiting for its
+  model never holds a builder slot, and never asks serve: it is not counted in `GET /v1/capacity`'s
+  `waiting_for_builder` (`BuildsWaitingForBuilder`) or any other scale-out signal while it waits (Stream B's point 4;
+  `TestASecondRunWaitsForTheModelBeforeItReservesABuilder`). It is released after each attempt, as before.
+- **`StartOptions.DeferRelay`:** `abcp run` with a builder dispatch readies its engine with the relay deferred: the key,
+  the slot, the preflight and the home as before, but no relay serves yet and `config.toml` names the provider's own
+  `base_url`, a placeholder that never runs. Once the run knows where its engine runs (after the dispatch loop, since a
+  recovery or a busy refusal can move a run between a builder and df-live-1), a run here calls `Start.StartRelay()`,
+  which serves the relay and rewrites the build's `config.toml` to name it, exactly as an undeferred build's; a run on a
+  builder calls `Start.OnBuilder(...)` with what the builder made (16.2). A runner without a builder dispatch never
+  defers: its open-model runs are as before. The open-model start evidence is written after that decision
+  (`Runner.openModelEvidence`; `applyOpenModel` now only sets the invocation).
+- **R3 and PR 4:** an attempt again (R3's fresh attempt, also on the builder that holds the run's folder) and a recovery
+  (`slotAgain`, after a lost or moved builder or a relay that ended) take the model slot again, with its preflight,
+  before they reserve or reuse a builder, as the first attempt does (`takeModelAgain`). A provider that cannot start the
+  build then fails the attempt as it would here; one that is unavailable with `on_unavailable: fallback` starts the
+  attempt on the fallback here, and **a fallback decided while a builder is held gives the builder back** (R3: the
+  builder released, a local slot taken).
+- **Fallback stays local:** a run whose provider was unavailable when it started runs the controller's own Codex sign-in,
+  which never goes to a builder: it asks serve nothing.
 
 ### 16.2 What moves to the builder
 
-The relay and the Codex home files, nothing else:
+The relay and the Codex home files, nothing else.
 
-- `Dispatch` gains `OpenModel *OpenModelSpec{Provider, Model, ConfigSHA256, CatalogSHA256}` (the provider's public settings:
-  id, base URL, compat fixes, models; **never** the key or the key file's path). The builder validates it
-  (`Provider.Validate()`, the model is one of its models, no `SignIn` beside it) and refuses anything else as today.
-- In `dispatch.prepare()`, before `workspace.Prepare`, the builder starts `openmodel.StartRelay` on **its own** `127.0.0.1:0`
-  (the wall shares the host network, §-wall, so the engine reaches it; nothing else on the network does), then writes
-  `config.toml` and `model-catalog.json` into the fresh engine home with the same exported helpers, naming its own port. The
-  bytes match df-live-1's but for the port, since the `abcp` binary is the same; the digests it answers in `prepared`
-  (`OpenModel{RelayAddress, ConfigSHA256, CatalogSHA256}`) are kept in the evidence.
-- `validate` accepts `model-catalog.json` beside `config.toml` in the engine home for such a dispatch only.
-- The relay is closed on `remove`, on a stale lease, on a move (PR 4), and when acceptance takes the lease (PR 5): the engine
-  never runs again after that. `reprepare` (R3's attempt) keeps it.
-- Its log (`relay.log`, one line per request, capped, no rotation on the builder) comes back with the existing bring-back as a
-  new append kind `relay`, to `<codex_home>/relay-logs/<run>.log` on df-live-1, which no build is shown (its `usage=lost` lines
-  matter to metering).
+- **`Dispatch.OpenModel`** (`builderproto.OpenModelSpec`): `provider` (`OpenModelProvider`: `id`, `base_url`, `wire_api`,
+  `models`, `request_max_retries`, `stream_max_retries`, `relay`), `model`, `config_sha256`, `catalog_sha256`.
+  - **As built, the provider is a wire type of its own** with the public fields only, not `openmodel.Provider`: no
+    `key_file`, no `codex_home`, no start policy (queue timeout, preflight, fallback); strict decoding refuses a dispatch
+    naming any of them. The builder checks it with `Provider.ValidatePublic()` (a manifest's checks without the key file
+    and the home), the model must be one of its models, and a `sign_in` beside it is refused.
+  - **The dispatch carries no engine settings file** (as built; the design had `validate` accept `model-catalog.json`
+    beside `config.toml`): an open-model dispatch naming any `engine_settings` file, `config.toml` or the catalog, is
+    refused, so the builder is the only writer of the engine home. `config_sha256` is the SHA-256 of the `config.toml`
+    df-live-1 wrote in the run's engine home with the provider's own `base_url`, `catalog_sha256` the catalog's (empty
+    without one). The builder makes the same placeholder with `openmodel.CodexHomeFiles` and refuses a dispatch whose
+    bytes it would not make (another `abcp`): the bytes are df-live-1's but for the relay's address. Codex's session
+    folder must be `engine-home/sessions`.
+- **In `dispatch.prepare()`**, before the folder is made, the builder starts `openmodel.StartRelay` **in the `abcp builder`
+  process, beside the wall and never inside it** (Stream B's point 1), on its own `127.0.0.1:0`. The wall keeps the host's
+  network (`docs/plans/build-isolation.md`, phase 1), so the engine reaches it; nothing else on the network does. It then writes `config.toml` and
+  `model-catalog.json` into the fresh engine home (staged files that `MakeFolder` writes new), naming its relay, and
+  answers in `prepared` `open_model: {relay_address, config_sha256, catalog_sha256}` (`PreparedOpenModel`; the address is
+  `127.0.0.1:<port>`, never the token). R3's attempt answers the same again. A provider without `relay` dispatches too: no
+  relay, and `config.toml` names the provider (the builder needs its own route there).
+- **A token per relay** (Stream B's point 5, on df-live-1 and on builders, since it is cheap and safe on both): each relay
+  serves under a random path token of its own, `base_url = http://127.0.0.1:<port>/<32 hex>/v1`, and refuses any request
+  without it (`404 abcp_relay_path`, logged `error=token` with no path), so two slots of one builder, or df-live-1's
+  builds, cannot use each other's relay by finding its port. The token is in the build's own `config.toml` only: the
+  relay's lines name the path without it, the evidence the address alone, and no log holds it.
+- **The relay is closed** at release, on a stale lease, on a move (PR 4: once the moved command stopped, or at once when
+  none runs), when the acceptance takes the lease (PR 5), and when the prepare fails: the engine never runs again after
+  that. R3's attempt keeps it.
+- **Its log** is `<staging>/relay/relay.log` (0600, made new), outside the run folder, **capped at 4 MiB**
+  (`builderproto.MaxRelayLogBytes`, Stream B's point 6): past it each line is dropped and counted, never moved aside (no
+  rotation on the builder), and the count is logged once when the relay closes (`abcp builder dispatch <8 hex> relay log
+  capped at 4194304 bytes: N lines dropped`). It comes back with the existing bring-back as appends of the new kind
+  `relay` (one name, `relay.log`) to **`<codex_home>/relay-logs/<run>.log`** on df-live-1 (`relay-logs` 0700, the file
+  0600), which no build is shown (its `usage=lost` lines matter to metering). It is one file per run: a later dispatch's
+  log (a recovery on another builder) is appended after what the earlier ones left, its appends checked at its own
+  offsets.
+- **The evidence** (`EXECUTION_STARTING`'s `open_model`) is the provider's as before, with `relay: {address, upstream,
+  compat, log, on: "builder"}` naming the builder's relay and the mirrored log, and `codex_config_sha256` the builder's
+  `config.toml`; `codex_home` is the engine home's path, the same on both machines.
 
 ### 16.3 How the key travels
 
-Unchanged from the API-key lanes: as the provider's `<ID>_API_KEY` in the `start` frame's environment, in memory only, never
-logged or written; `checkStart` requires it for an open-model dispatch and refuses `OPENAI_API_KEY` beside it; no `auth.json`.
-The relay never reads or adds a key (Codex's own `Authorization` header passes through), as today.
+Unchanged from the API-key lanes: as the provider's `<ID>_API_KEY` (`DEEPSEEK_API_KEY`) in the `start` frame's
+environment, in memory only, never logged or written on the builder. `checkStart` requires it once, not empty, for an
+open-model dispatch and refuses `OPENAI_API_KEY` beside it (the refusal names the variable, never a value); there is no
+`auth.json`. The relay never reads or adds a key (Codex's own `Authorization` header passes through), as before.
 
 ### 16.4 Admission and the pool file
 
-- `Reserve` gains `Provider` and `Model`; the pool file gains `open_models: ["deepseek/deepseek-flash", ...]` (provider id
-  and model, each named once), and serve dispatches an open-model run only for a pair it names. `lanes` is unchanged.
-- `BuilderCandidateOf` answers provider and model; `Dispatches`, `reserve`, `/v1/capacity` and `prefer_builder` take the
-  candidate; `PooledRalphex` includes those profiles' Ralphex.
-- **Fallback stays local:** a run whose provider was unavailable (`on_unavailable: fallback`) runs the controller's own
-  Codex sign-in, which never goes to a builder; a fallback decided while a builder is held gives the builder back.
-- **R3 and PR 4:** an attempt again (`attemptOf`) and a recovery (`slotAgain`) take the model slot again before they reserve,
-  as the first attempt does; on a builder, a provider unavailable then fails the attempt as it would locally.
+- **`Reserve` gains `provider` and `model`** (an open-model run's, its `lane` then empty; serve closes a reserve naming a
+  lane and an open model, or names that are none). **The pool file gains `open_models`**: `["deepseek/deepseek-flash",
+  ...]`, each `<provider id>/<model name>` once, at most 64, read strictly; empty by default. `lanes` is unchanged. serve
+  dispatches an open-model run only for a pair `open_models` names (else **`no_builder` `open_model`**, a new reason that
+  holds for the run's life, `builderproto.PermanentNoBuilder`), then by `dispatch_tasks` and `dispatch_accounts` as a
+  lane run. serve's ready line names `open_models=N`.
+- **Version skew** (Stream B's point 2): builders running when ABCP restarts keep the old `abcp`, whose strict decoding
+  of a dispatch with `open_model` would fail the build. So **`hello` gains `open_models: true`**, which this `abcp builder`
+  sends, and serve reserves an open-model run only on a builder that sent it (registered line: `open_models=true`). With
+  none free that does, serve answers `all_busy`, as for a busy pool: the run waits or goes local, never fails, and counts
+  as waiting for a builder so the pool scales out with new builders. A lane run takes any builder, as before.
+- **serve checks a dispatch's engine:** an open-model run's dispatch must name the provider and model it reserved with, and
+  a lane run's none; otherwise serve closes the run's relay (`its dispatch names another engine than it reserved with`)
+  and nothing reaches the builder.
+- **`BuilderCandidateOf`** answers an open-model run as a candidate with `Provider` and `Model` (no lane, no sign-in);
+  `Dispatches` takes a `builderpool.Candidate` (lane or open model, account, task), and so do `GET /v1/capacity`'s
+  `builderEligible` and `prefer_builder`; `PooledRalphex(lanes, open_models)` also answers the Ralphex of every profile
+  whose provider offers a model `open_models` names (a run may pick any model its profile's choices allow).
 
 ### 16.5 The model's own cap (configuration, not this PR)
 
-Every DeepSeek model in the live profiles has `max_concurrent_builds: 1` (deepseek-flash and deepseek-v4-pro, in
-`manifest-template-open-deepseek[-lean|-max].json`), so today one DeepSeek Flash build runs at a time on df-live-1, whoever it
-is for, and the rest wait up to `queue_timeout` (20m). DeepSeek's own page (Rate Limit & Isolation, read 2026-11-30) gives each
-account a concurrency of 2500 requests for deepseek-flash and 500 for deepseek-v4-pro, with HTTP 429 beyond; a build sends one
-request at a time. Raising both to 8 (the most `max_concurrent_builds` allows) is a profile change with ABCP's restart, on the
-owner's word; without it, builders change nothing for DeepSeek, and a 20-build test would mostly wait for the one slot.
+- **The code's ceiling is now 32** (`openmodel.MaxConcurrentBuildsLimit`, was 8: Stream B's point 3), for
+  `max_concurrent_builds` and `AcquireNumberedSlot`.
+- Every DeepSeek model in the live profiles has `max_concurrent_builds: 1` (deepseek-flash and deepseek-v4-pro, in
+  `manifest-template-open-deepseek[-lean|-max].json`), and their slots are `<codex_home>/slots/<model>/` under the one
+  `codex_home` they share (`/home/devagent/.codex/lanes/deepseek`), so today one DeepSeek Flash build runs at a time on all
+  of df-live-1 and its builders, whichever profile it is for, and the rest wait up to `queue_timeout` (20m), then fail
+  `OPEN_MODEL_ENGINE_UNAVAILABLE` (or start on their fallback). DeepSeek's own page (Rate Limit & Isolation, read
+  2026-11-30) gives each account a concurrency of 2500 requests for deepseek-flash and 500 for deepseek-v4-pro, with HTTP
+  429 beyond; a build sends one request at a time.
+- **For the 20-build test** the cap must be at least 20 (or `queue_timeout` long enough for the waiting builds): with 20
+  builds and a lower cap, the ones waiting past 20 minutes time out. Raising both models' caps (to 20 or more, at most 32)
+  is a profile change with ABCP's restart, on the owner's word; without it, builders change nothing for DeepSeek, and a
+  20-build test would mostly wait for the one slot.
 
 ### 16.6 Tests
 
-- run: `BuilderCandidateOf` with an open model, pooled and not; a fallback stays local; an in-process builder with a fake
-  provider: the key only in the `start` environment, `base_url` names the builder's relay, the compat fixes applied, the model
-  slot held during the command and released after, sessions and the relay log mirrored back; R3 and a PR 4 recovery take the
-  slot again; with a cap of 1, a second run waits for the model before it reserves.
-- builder: `validate`'s refusals (a key-file path, a `SignIn` beside it, an unknown model, another file); the relay closed on
-  remove, stale, move and acceptance; bound to loopback only.
-- builderpool: `open_models` read strictly; reserve with a provider; capacity.
-- builderproto: strict round-trips of the new fields.
-- The real builder process, and a real Codex through the builder's relay (`ABCP_TEST_CODEX`) on the VPS, then one QA DeepSeek
-  build on a builder on live before the 20.
+- **openmodel:** a deferred relay serves nothing and names the provider's `base_url`, then `StartRelay` serves it and
+  rewrites `config.toml`; `CodexHomeFiles` are `UseHome`'s bytes; a build on a builder records the builder's relay, and
+  `StartRelay` refuses it; the capped log drops and counts past its cap and is never moved aside; the relay refuses a
+  request without its token or with another, and never logs either; 32 builds of a model at once, 33 refused (in
+  validation and in the slots); `ValidatePublic`.
+- **builderproto:** strict round trips of `hello`'s `open_models`, `reserve`'s `provider` and `model`, `dispatch`'s
+  `open_model`, `prepared`'s `open_model` and the `relay` append; frames without them name none of them; a provider's
+  `key_file`, `codex_home`, start policy or any unknown field never decodes; the largest provider a manifest may name fits
+  a header.
+- **builderpool:** `open_models` read strictly; an open-model run reserves only for a named pair (`open_model` otherwise)
+  and only on a builder that says it takes open models (`all_busy` otherwise, counted as asking); a lane run takes any;
+  `Dispatches` with a candidate, limited by `dispatch_tasks` as a lane run; a dispatch naming another engine than its
+  reserve is not relayed.
+- **builder:** an open-model dispatch serves its relay on 127.0.0.1 under a token, writes `config.toml` and the catalog
+  (UseHome's bytes but for the relay), answers them in `prepared`, applies the fix and passes Codex's key, sends its log
+  back as `relay` appends without the token, keeps the key off its disk and out of its log, and closes the relay at
+  release; refused: a sign-in beside it, an unknown model, an engine settings file (`config.toml` or the catalog), a
+  digest that is none, a provider a manifest could not name, Claude's session folder, a Codex home of other bytes (at
+  prepare); `start` without the key, with it empty or twice, or with `OPENAI_API_KEY`; the relay closed on stale, move
+  and acceptance, kept by R3's attempt.
+- **run (in one process: serve, a builder whose folders are a double, abcp run's Runner, a fake provider):** the run on
+  the builder with the model's slot held while its command runs there and given back after, the key only in the `start`
+  frame (no file of either machine, no log), `base_url` the builder's relay under its token, the fix applied, the relay
+  log and the session log mirrored, the evidence naming the builder's relay; a pair `open_models` does not name asks once
+  and stays local; a fallback stays local, preferring a builder or not; R3 on the builder takes the slot again (a second
+  preflight) through the same dispatch and relay; a fallback at R3 gives the builder back; PR 4's recovery takes the
+  slot again before it reserves the next builder, whose relay log follows the first's in the run's one file; with a cap
+  of 1, a second run waits for the model before it reserves, never asks serve and never counts as waiting for a builder;
+  `BuilderCandidateOf` answers an open-model run; a run here with a builder dispatch starts its deferred relay here; the
+  mirror's `relay` appends.
+- **runadmission:** `PooledRalphex` with lanes and open models.
+- **Two processes** (`TestARealBuilderServesAnOpenModelRunsRelayBesideItsWall`, the real `abcp builder`, bubblewrap):
+  the engine inside its wall reaches the builder process's relay at the address its Codex home names and, through it,
+  the fake provider; the key on none of the builder's folders; accepted. It skips where bubblewrap is not installed, as
+  the other two-process tests; run it on the VPS, then a real Codex through the builder's relay (`ABCP_TEST_CODEX`), then
+  one QA DeepSeek build on a builder on live before the 20.
 
 ### 16.7 Rollout
 
-Merged and ABCP restarted on the owner's word (each Repo B merge and restart is his); `open_models` empty until then, so the
-restart changes nothing; then the pool file names the DeepSeek pairs, the caps are raised (16.5, his word), one QA build proves
-it on a builder, and the 20-build scale test runs on DeepSeek Flash.
+1. Merged and ABCP restarted on the owner's word (each Repo B merge and restart is his); `open_models` empty, so the
+   restart changes nothing.
+2. **Stream B syncs the new `abcp` to the builders and refreshes or scales in the builders still on the old one** before
+   `open_models` is set: serve never gives an open-model run to a builder whose hello does not say `open_models`, but the
+   pool should hold capable builders before the 20 builds start.
+3. The pool file names the DeepSeek pairs (`deepseek/deepseek-flash`, and `deepseek/deepseek-v4-pro` if wanted), and the
+   caps are raised (16.5, his word), with one ABCP restart.
+4. One QA build proves it on a builder; then the 20-build scale test runs on DeepSeek Flash.

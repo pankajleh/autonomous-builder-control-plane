@@ -29,7 +29,7 @@ in Ralphex changes.
 | `key_file` | the owner's key file: one line, owner-only (0600/0400), no link in its path; read when each build starts |
 | `wire_api` | `responses` (the only one Codex speaks; `chat` is refused with the reason) |
 | `codex_home` | the provider's Codex homes, `~/.codex/lanes/<id>` on the host (the usage collector reads it) |
-| `models[]` | `name` (lower-case, what manifests, choices and Repo C use), `id` (the provider's), `origin` (country of the maker), `context_window`, optional `auto_compact_token_limit` (80% of the window), `efforts` a build may pick, `default_effort` (empty sends none), `max_concurrent_builds` (1–8, default 1) |
+| `models[]` | `name` (lower-case, what manifests, choices and Repo C use), `id` (the provider's), `origin` (country of the maker), `context_window`, optional `auto_compact_token_limit` (80% of the window), `efforts` a build may pick, `default_effort` (empty sends none), `max_concurrent_builds` (1–32, default 1; 8 before builder pool PR 6) |
 | `preflight` | ask `GET /models` before each build (free) whether the key and the model answer |
 | `check_models` | let `GET /v1/engines` ask it too, cached 5 minutes; never changes `ready` |
 | `queue_timeout` | how long a build may wait to start (slot and provider), default `20m`, 1s–2h |
@@ -148,7 +148,9 @@ wrote no file. Both fixes are now ABCP's.
 
 For a provider with `"relay": true`, `openmodel.Begin` starts an HTTP listener on `127.0.0.1:<free port>` in the
 build's own `abcp run` process, after the slot and the preflight and before Ralphex starts, and writes that address as
-Codex's `base_url` (with the provider's path, `http://127.0.0.1:<port>/v1`). It stops when the build gives its slot
+Codex's `base_url` (with the provider's path, `http://127.0.0.1:<port>/v1`; since builder pool PR 6 with a random path
+token of the relay's own before it, `http://127.0.0.1:<port>/<token>/v1`, and a request without the token is refused,
+so another build on the same loopback cannot use it). It stops when the build gives its slot
 back. Why this and not a long-lived relay in `abcp serve` or a supervised `abcp relay` subcommand:
 
 - **Nothing to supervise or restart.** The relay exists exactly while its build does; a reboot, an `abcp serve`
@@ -386,6 +388,20 @@ back in the answer.
    the template's gpt-oss `compat` list), as `.new` beside the live file, with the live one kept.
 3. One announced ABCP restart with no build running, the `.new` in place.
 4. A one-file check through ABCP's real relay (about US$0.01), then one real build.
+
+## 2026-11-30: open-model runs on builders (builder pool PR 6)
+
+`docs/plans/builder-pool-protocol.md` §16. With a builder pool whose pool file names the engine in `open_models`
+(`deepseek/deepseek-flash`), an open-model run may go to a builder. Everything that decides or limits stays here, in
+`abcp run` on df-live-1: the key read from its file, the model's slot (`<codex_home>/slots/<model>/`, so
+`max_concurrent_builds` holds across df-live-1 and every builder), the preflight, the fallback (which never goes to a
+builder), the evidence and the sessions (mirrored back to `<codex_home>/runs/<run>`). Only the relay and the Codex home's
+`config.toml` and catalog move: the builder serves the relay in its own `abcp builder` process, beside the build's wall,
+on its own 127.0.0.1, and writes the home naming it; the key travels as `<ID>_API_KEY` in the start frame's environment
+only. The relay's log comes back to `<codex_home>/relay-logs/<run>.log` (capped at 4 MiB on the builder, lines past it
+dropped and counted). A run here with a builder dispatch readies its engine with the relay deferred
+(`StartOptions.DeferRelay`) and starts it once it knows it runs here (`Start.StartRelay`). `max_concurrent_builds` now
+goes to 32.
 
 ## Rollout
 
