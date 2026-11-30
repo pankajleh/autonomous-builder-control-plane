@@ -1016,7 +1016,10 @@ file: without it, nothing changes; with `"dispatch": false`, nothing is dispatch
     `none_registered`, which counts (Stream B's review);
   - **checked against the catalog at most every 30 s** (`OwnerCheckEvery`): a check that passed holds for the same run,
     lease and caller PID while that process's identity (PID, start, boot, read from `/proc` with no lock) is unchanged,
-    so a waiting run no longer takes the catalog's lock four times a second.
+    so a waiting run no longer takes the catalog's lock four times a second. A lease that ends within those 30 s does not ride the
+    cache: a takeover is refused while the old owner lives (`resume_interrupted.go`, "the run's owner is still running"),
+    a run closes its own lease only as it ends and asks no more, and once the old process is gone its identity no longer
+    reads, so the full check runs again. Dispatch's epoch still fences a builder that comes back late.
 - **The owner lease is always active before a run's first ask:** `abcp run` registers its owner in the runtime catalog
   before it makes its builder client (`cmd/abcp/main.go`, `registerRuntimeOwner`, then `builderpool.NewClient` with the
   lease's ID), and the runner asks only once it runs. A catalog that reads and holds no matching active lease is a real
