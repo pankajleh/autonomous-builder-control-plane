@@ -44,6 +44,11 @@ type StartOptions struct {
 	Run string
 	// RelayTransport is how the relay reaches the provider (RelayOptions).
 	RelayTransport http.RoundTripper
+	// DeferRelay readies the build without its relay (builder pool PR 6): the key, the model's slot, the preflight
+	// and the home are as without it, but no relay serves yet and config.toml names the provider's own base_url as a
+	// placeholder that never runs. Once the run knows where its engine runs, a build here calls StartRelay; a build on a
+	// builder uses the builder's own relay (OnBuilder).
+	DeferRelay bool
 }
 
 // Start is a build that may run on its provider: its slot is held until
@@ -69,6 +74,16 @@ type Start struct {
 	logHome string
 	key     Key
 	release func() error
+	// relayOptions start the relay when it was deferred (StartRelay); builder is the relay of the builder the build
+	// runs on (OnBuilder), nil for a build here.
+	relayOptions RelayOptions
+	builder      *builderRelay
+}
+
+// builderRelay is the relay a build on a builder runs through (builder pool PR 6): the builder's own, on its own
+// 127.0.0.1, and where its log is mirrored on df-live-1.
+type builderRelay struct {
+	address, log string
 }
 
 // String names the build's engine; a Start never prints its key.
@@ -148,7 +163,8 @@ func Begin(ctx context.Context, p Provider, modelName string, options StartOptio
 		return fail(fmt.Errorf("OPEN_MODEL_ENGINE_HOME: %s/%s: %w", p.ID, model.Name, err))
 	}
 	baseURL := p.BaseURL
-	if p.Relay {
+	start.relayOptions = RelayOptions{Transport: options.RelayTransport, Run: options.Run, Now: now}
+	if p.Relay && !options.DeferRelay {
 		if start.relayLog, err = openRelayLog(home); err != nil {
 			return fail(fmt.Errorf("OPEN_MODEL_ENGINE_RELAY: %s/%s: %w", p.ID, model.Name, err))
 		}
@@ -219,6 +235,37 @@ func configOf(p Provider, m Model, home, baseURL string, catalog []byte) []byte 
 	return codexConfig(p, m, baseURL, catalogPath)
 }
 
+// CodexHomeFiles answers the files a build's own Codex home holds for the model, as UseHome writes them in home with
+// Codex's base_url at baseURL: the model's catalog first (none without one), then config.toml naming it. A builder
+// writes its build's home with them (builder pool PR 6), naming its own relay: the same bytes as df-live-1's but for
+// the relay's address.
+func CodexHomeFiles(p Provider, m Model, home, baseURL string) []HomeFile {
+	catalog := CodexCatalogJSON(p, m)
+	var files []HomeFile
+	if catalog != nil {
+		files = append(files, HomeFile{Name: CatalogFile, Data: catalog})
+	}
+	return append(files, HomeFile{Name: "config.toml", Data: configOf(p, m, home, baseURL, catalog)})
+}
+
+// RelayDeferred reports whether the build's relay waits for StartRelay or a builder: the provider asks for a relay,
+// none serves here, and no builder's relay is named.
+func (s *Start) RelayDeferred() bool {
+	return s != nil && s.Provider.Relay && s.Relay == nil && s.builder == nil
+}
+
+// OnBuilder records that the build runs on a builder (builder pool PR 6): its Codex home there names the builder's
+// relay at relayAddress (none for a provider without the relay) and is configSHA256's config.toml, and the relay's log
+// is mirrored to relayLog on df-live-1. Its evidence names them. A relay already serving here refuses it.
+func (s *Start) OnBuilder(relayAddress, configSHA256, relayLog string) error {
+	if s == nil || s.Relay != nil {
+		return errors.New("OPEN_MODEL_ENGINE_RELAY: the build's relay serves here already")
+	}
+	s.builder = &builderRelay{address: relayAddress, log: relayLog}
+	s.ConfigSHA256 = configSHA256
+	return nil
+}
+
 // Environment answers base for Ralphex and Codex on the provider: without the
 // inherited OpenAI and Codex settings, with the model's CODEX_HOME and the
 // provider's key variable.
@@ -279,7 +326,14 @@ func (s *Start) Evidence() map[string]any {
 			"sha256": s.CatalogSHA256, "apply_patch": s.Model.CodexCatalog.ApplyPatch, "tool_output_tokens": s.Model.CodexCatalog.toolOutputTokens(),
 		}
 	}
-	if s.Relay != nil {
+	switch {
+	case s.builder != nil && s.Provider.Relay:
+		// The builder's own relay (builder pool PR 6), its log mirrored here.
+		evidence["relay"] = map[string]any{
+			"address": s.builder.address, "upstream": s.Provider.BaseURL, "compat": append([]string{}, s.Model.Compat...),
+			"log": s.builder.log, "on": "builder",
+		}
+	case s.Relay != nil:
 		evidence["relay"] = map[string]any{
 			"address": s.Relay.Address(), "upstream": s.Provider.BaseURL, "compat": append([]string{}, s.Model.Compat...),
 			"log": filepath.Join(s.logHomeOrHome(), RelayLogFile),

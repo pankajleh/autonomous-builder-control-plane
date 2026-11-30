@@ -195,10 +195,11 @@ func TestTheRelayFixesARequestAndStreamsTheAnswerAsItCame(t *testing.T) {
 	}
 }
 
-// TestTheRelayGoesNowhereButItsProvidersAPIForItsModel: another path, a
-// path that climbs out, another method, another model, a body that is not
-// JSON and a redirect are refused, and none of them reaches the provider
-// (the redirect is not followed).
+// TestTheRelayGoesNowhereButItsProvidersAPIForItsModel: a request without
+// the relay's path token or with another, another path, a path that climbs
+// out, another method, another model, a body that is not JSON and a redirect
+// are refused, and none of them reaches the provider (the redirect is not
+// followed). The token is never logged.
 func TestTheRelayGoesNowhereButItsProvidersAPIForItsModel(t *testing.T) {
 	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Error("the relay followed a redirect")
@@ -216,18 +217,25 @@ func TestTheRelayGoesNowhereButItsProvidersAPIForItsModel(t *testing.T) {
 	log := &lockedBuffer{}
 	relay := startRelay(t, together(server.URL+"/v1"), 0, log)
 	nemotron := codexRequest("nvidia/NVIDIA-Nemotron-3.5-Super-VL", codexOpening(), nil)
+	token := "/" + relay.token
+	if len(relay.token) != 32 || !strings.Contains(relay.URL(), token+"/v1") {
+		t.Fatalf("the relay's URL %s names no token of its own", relay.URL())
+	}
 	cases := []struct {
 		name, method, path string
 		body               []byte
 		status             int
 		code               string
 	}{
-		{"another path", http.MethodPost, "/admin/responses", nemotron, http.StatusNotFound, "abcp_relay_path"},
-		{"a path that climbs out", http.MethodPost, "/v1/../responses", nemotron, http.StatusNotFound, "abcp_relay_path"},
-		{"another method", http.MethodDelete, "/v1/responses", nemotron, http.StatusMethodNotAllowed, "abcp_relay_method"},
-		{"another model", http.MethodPost, "/v1/responses", codexRequest("deepseek-ai/DeepSeek-V4.1-Flash", codexOpening(), nil), http.StatusBadRequest, "abcp_relay_model"},
-		{"not JSON", http.MethodPost, "/v1/responses", []byte(`model=x`), http.StatusBadRequest, "abcp_relay_request"},
-		{"a redirect", http.MethodPost, "/v1/responses", codexRequest("nvidia/NVIDIA-Nemotron-3.5-Super-VL", codexOpening(), func(r map[string]any) { r["user"] = "moved" }), http.StatusBadGateway, "abcp_relay_redirect"},
+		{"no token", http.MethodPost, "/v1/responses", nemotron, http.StatusNotFound, "abcp_relay_path"},
+		{"another token", http.MethodPost, "/0123456789abcdef0123456789abcdef/v1/responses", nemotron, http.StatusNotFound, "abcp_relay_path"},
+		{"the token without its slash", http.MethodPost, token + "v1/responses", nemotron, http.StatusNotFound, "abcp_relay_path"},
+		{"another path", http.MethodPost, token + "/admin/responses", nemotron, http.StatusNotFound, "abcp_relay_path"},
+		{"a path that climbs out", http.MethodPost, token + "/v1/../responses", nemotron, http.StatusNotFound, "abcp_relay_path"},
+		{"another method", http.MethodDelete, token + "/v1/responses", nemotron, http.StatusMethodNotAllowed, "abcp_relay_method"},
+		{"another model", http.MethodPost, token + "/v1/responses", codexRequest("deepseek-ai/DeepSeek-V4.1-Flash", codexOpening(), nil), http.StatusBadRequest, "abcp_relay_model"},
+		{"not JSON", http.MethodPost, token + "/v1/responses", []byte(`model=x`), http.StatusBadRequest, "abcp_relay_request"},
+		{"a redirect", http.MethodPost, token + "/v1/responses", codexRequest("nvidia/NVIDIA-Nemotron-3.5-Super-VL", codexOpening(), func(r map[string]any) { r["user"] = "moved" }), http.StatusBadGateway, "abcp_relay_redirect"},
 	}
 	for _, c := range cases {
 		connection, err := net.Dial("tcp", relay.Address())
@@ -253,10 +261,13 @@ func TestTheRelayGoesNowhereButItsProvidersAPIForItsModel(t *testing.T) {
 		t.Errorf("the provider got %d requests", len(fake.requests))
 	}
 	logged := log.lines(len(cases))
-	for _, fault := range []string{"error=path", "error=method", "model=- status=400 fixes=none duration=", "error=model_refused", "error=request_json", "error=redirect_refused"} {
+	for _, fault := range []string{"error=token", "error=path", "error=method", "model=- status=400 fixes=none duration=", "error=model_refused", "error=request_json", "error=redirect_refused"} {
 		if !strings.Contains(logged, fault) {
 			t.Errorf("the log does not say %q:\n%s", fault, logged)
 		}
+	}
+	if strings.Contains(logged, relay.token) || strings.Contains(logged, "0123456789abcdef") || strings.Count(logged, "error=token") != 3 {
+		t.Errorf("the log names a token, or not each request without its own:\n%s", logged)
 	}
 
 	closed := startRelay(t, together(server.URL+"/v1"), 0, nil)

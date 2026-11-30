@@ -121,6 +121,92 @@ func (s *Start) UseHome(home string) error {
 	return nil
 }
 
+// StartRelay starts a deferred relay here (StartOptions.DeferRelay): its log in the model's slot home, as Begin opens
+// it, and the build's config.toml, in its home now (the slot's, or the build's own after UseHome), naming it. A build
+// whose provider asks for no relay, or whose relay serves already, is left as it is; one on a builder is refused.
+func (s *Start) StartRelay() error {
+	if s == nil || !s.Provider.Relay || s.Relay != nil {
+		return nil
+	}
+	if s.builder != nil {
+		return errors.New("OPEN_MODEL_ENGINE_RELAY: the build runs through its builder's relay")
+	}
+	log, err := openRelayLog(s.logHomeOrHome())
+	if err != nil {
+		return fmt.Errorf("OPEN_MODEL_ENGINE_RELAY: %s/%s: %w", s.Provider.ID, s.Model.Name, err)
+	}
+	options := s.relayOptions
+	options.Log = log
+	relay, err := StartRelay(s.Provider, s.Model, options)
+	if err != nil {
+		log.Close()
+		return fmt.Errorf("OPEN_MODEL_ENGINE_RELAY: %s/%s: %w", s.Provider.ID, s.Model.Name, err)
+	}
+	s.Relay, s.relayLog = relay, log
+	config := configOf(s.Provider, s.Model, s.Home, relay.URL(), CodexCatalogJSON(s.Provider, s.Model))
+	if err := writeHomeFile(s.Home, "config.toml", config); err != nil {
+		return fmt.Errorf("OPEN_MODEL_ENGINE_HOME: %w", err)
+	}
+	sum := sha256.Sum256(config)
+	s.ConfigSHA256 = hex.EncodeToString(sum[:])
+	return nil
+}
+
+// CappedLog is a relay's log on a builder (builder pool PR 6): lines appended to one new file (0600, never through a
+// link) up to its cap, and past it each line dropped and counted; it is never moved aside, so the bring-back appends it
+// to df-live-1 as one growing file.
+type CappedLog struct {
+	mu      sync.Mutex
+	file    *os.File
+	size    int64
+	limit   int64
+	dropped int64
+}
+
+// OpenCappedLog makes the log at path, new, capped at limit bytes.
+func OpenCappedLog(path string, limit int64) (*CappedLog, error) {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open the relay's log: %w", err)
+	}
+	return &CappedLog{file: file, limit: limit}, nil
+}
+
+// Write appends one line, or drops and counts it once the log would pass its cap.
+func (l *CappedLog) Write(line []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.file == nil {
+		return 0, os.ErrClosed
+	}
+	if l.size+int64(len(line)) > l.limit {
+		l.dropped++
+		return len(line), nil
+	}
+	n, err := l.file.Write(line)
+	l.size += int64(n)
+	return n, err
+}
+
+// Dropped answers the lines dropped past the cap.
+func (l *CappedLog) Dropped() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.dropped
+}
+
+// Close closes the log; once is enough, more are harmless.
+func (l *CappedLog) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.file == nil {
+		return nil
+	}
+	err := l.file.Close()
+	l.file = nil
+	return err
+}
+
 // RelayLogFile is the relay's log in a model's Codex home.
 const RelayLogFile = "relay.log"
 

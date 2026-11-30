@@ -3,6 +3,9 @@ package openmodel
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,6 +33,14 @@ import (
 // (the model, the path, the status, the fixes it applied and how long it
 // took, and when a stream fix ended an answer early or its usage never came,
 // that and an estimate of its tokens), never a header, a key or a body.
+//
+// Each relay serves under a random path token of its own (builder pool PR 6,
+// Stream B's review): Codex's base_url is http://127.0.0.1:<port>/<token><the
+// provider's path>, and a request without the token is refused, so another
+// build on the same loopback (two slots of one builder, or df-live-1's builds)
+// cannot use this build's relay by finding its port. The token is in the
+// build's own config.toml only; the relay's lines name the path without it,
+// and the evidence names the address alone.
 
 // MaxRelayBody bounds a request the relay reads, and a bridged answer.
 const MaxRelayBody = 64 << 20
@@ -50,10 +61,12 @@ type RelayOptions struct {
 
 // Relay is one build's loopback relay to its provider for one model.
 type Relay struct {
-	provider  Provider
-	model     Model
-	upstream  *url.URL
-	base      string
+	provider Provider
+	model    Model
+	upstream *url.URL
+	base     string
+	// token is the relay's path token: every request's path starts /<token>/.
+	token     string
 	listener  net.Listener
 	server    *http.Server
 	transport http.RoundTripper
@@ -90,11 +103,15 @@ func StartRelay(p Provider, m Model, options RelayOptions) (*Relay, error) {
 	if options.IDs == nil {
 		options.IDs = randomID
 	}
+	token := make([]byte, 16)
+	if _, err := rand.Read(token); err != nil {
+		return nil, fmt.Errorf("the relay's path token: %w", err)
+	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("the relay cannot listen on 127.0.0.1: %w", err)
 	}
-	relay := &Relay{provider: p, model: m, upstream: upstream, base: strings.TrimSuffix(upstream.Path, "/"),
+	relay := &Relay{provider: p, model: m, upstream: upstream, base: strings.TrimSuffix(upstream.Path, "/"), token: hex.EncodeToString(token),
 		listener: listener, transport: options.Transport, options: options}
 	relay.server = &http.Server{Handler: relay, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute,
 		MaxHeaderBytes: 1 << 20, ErrorLog: log.New(io.Discard, "", 0)}
@@ -105,9 +122,23 @@ func StartRelay(p Provider, m Model, options RelayOptions) (*Relay, error) {
 // Address answers the relay's 127.0.0.1:<port>.
 func (r *Relay) Address() string { return r.listener.Addr().String() }
 
-// URL answers the base_url Codex is given: the relay's address with the
-// provider's own path (http://127.0.0.1:<port>/v1).
-func (r *Relay) URL() string { return "http://" + r.Address() + r.base }
+// URL answers the base_url Codex is given: the relay's address, its path
+// token and the provider's own path (http://127.0.0.1:<port>/<token>/v1). It
+// is written in the build's config.toml only, never logged.
+func (r *Relay) URL() string { return "http://" + r.Address() + "/" + r.token + r.base }
+
+// withoutToken answers a request's path without the relay's token, and
+// whether it started with it.
+func (r *Relay) withoutToken(requestPath string) (string, bool) {
+	prefix := "/" + r.token
+	if len(requestPath) <= len(prefix) || requestPath[len(prefix)] != '/' {
+		return "", false
+	}
+	if subtle.ConstantTimeCompare([]byte(requestPath[:len(prefix)]), []byte(prefix)) != 1 {
+		return "", false
+	}
+	return requestPath[len(prefix):], true
+}
 
 // Close stops the relay; once is enough, more are harmless.
 func (r *Relay) Close() error {
@@ -211,11 +242,23 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 		refuse(w, status, code, message)
 	}
 	requestPath := request.URL.Path
-	if path.Clean(requestPath) != requestPath || !strings.HasPrefix(requestPath, r.base+"/") {
+	if path.Clean(requestPath) != requestPath {
+		fail(http.StatusNotFound, "abcp_relay_path", "path", "the ABCP relay serves the provider's API only")
+		return
+	}
+	// The path without the relay's token, logged and sent on as the provider's; a request without it is refused, and
+	// its path is not logged (it may hold a guess at the token).
+	requestPath, ok := r.withoutToken(requestPath)
+	if !ok {
+		fail(http.StatusNotFound, "abcp_relay_path", "token", "the ABCP relay serves this build only")
+		return
+	}
+	if !strings.HasPrefix(requestPath, r.base+"/") {
 		fail(http.StatusNotFound, "abcp_relay_path", "path", "the ABCP relay serves the provider's API only")
 		return
 	}
 	line.path = requestPath
+	request.URL.Path, request.URL.RawPath = requestPath, ""
 	if request.Method != http.MethodGet && request.Method != http.MethodPost {
 		fail(http.StatusMethodNotAllowed, "abcp_relay_method", "method", "the ABCP relay takes GET and POST only")
 		return

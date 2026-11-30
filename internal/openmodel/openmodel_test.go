@@ -59,7 +59,7 @@ func TestAProviderCodexCannotUseOrThatCouldLeakIsRefused(t *testing.T) {
 		"compaction past the end":  func(p *Provider) { p.Models[0].AutoCompactTokenLimit = 131072 },
 		"an unknown level":         func(p *Provider) { p.Models[0].Efforts = []string{"max"} },
 		"a repeated level":         func(p *Provider) { p.Models[0].Efforts = []string{"high", "high"} },
-		"nine builds at once":      func(p *Provider) { p.Models[0].MaxConcurrentBuilds = 9 },
+		"33 builds at once":        func(p *Provider) { p.Models[0].MaxConcurrentBuilds = 33 },
 		"a bad queue timeout":      func(p *Provider) { p.QueueTimeout = "3h" },
 		"a fallback without policy": func(p *Provider) {
 			p.Fallback = &Fallback{TaskModel: "gpt-6-astra", TaskEffort: "xhigh", ReviewEffort: "xhigh"}
@@ -85,6 +85,51 @@ func TestAProviderCodexCannotUseOrThatCouldLeakIsRefused(t *testing.T) {
 	chat.WireAPI = "chat"
 	if err := chat.Validate(); err == nil || !strings.Contains(err.Error(), "Responses") {
 		t.Fatalf("the chat refusal does not say why: %v", err)
+	}
+}
+
+// Builder pool PR 6 (Stream B's review): up to 32 builds of a model at once, so a pool of builders can run many builds
+// on DeepSeek; 33 is refused.
+func TestAModelMayRunUpToThirtyTwoBuildsAtOnce(t *testing.T) {
+	provider := groq()
+	provider.Models[0].MaxConcurrentBuilds = MaxConcurrentBuildsLimit
+	if err := provider.Validate(); err != nil || provider.Models[0].Slots() != 32 {
+		t.Fatalf("32 builds at once: %v", err)
+	}
+	provider.Models[0].MaxConcurrentBuilds = MaxConcurrentBuildsLimit + 1
+	if err := provider.Validate(); err == nil || !strings.Contains(err.Error(), "1 to 32") {
+		t.Fatalf("33 builds at once: %v", err)
+	}
+}
+
+// What a builder is given of a provider (PR 6) is checked as a manifest's is, without its key file and Codex home,
+// which never leave df-live-1.
+func TestAProvidersPublicSettingsAreCheckedWithoutItsKeyFileOrHome(t *testing.T) {
+	public := groq()
+	public.KeyFile, public.CodexHome, public.QueueTimeout = "", "", ""
+	if err := public.ValidatePublic(); err != nil {
+		t.Fatalf("a provider's public settings were refused: %v", err)
+	}
+	if public.Validate() == nil {
+		t.Fatal("a provider with no key file passed as a manifest's")
+	}
+	for name, mutate := range map[string]func(*Provider){
+		"chat wire API":         func(p *Provider) { p.WireAPI = "chat" },
+		"plain http to another": func(p *Provider) { p.BaseURL = "http://api.groq.com/openai/v1" },
+		"an upper-case id":      func(p *Provider) { p.ID = "Groq" },
+		"no models":             func(p *Provider) { p.Models = nil },
+		"compat without relay":  func(p *Provider) { p.Models[0].Compat = []string{CompatDropNullReasoningContent} },
+		"too many retries":      func(p *Provider) { p.StreamMaxRetries = 51 },
+		"33 builds at once":     func(p *Provider) { p.Models[0].MaxConcurrentBuilds = 33 },
+	} {
+		provider := public.Clone()
+		mutate(provider)
+		if err := provider.ValidatePublic(); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+	if !ValidProviderID("deepseek") || ValidProviderID("DeepSeek") || ValidProviderID("") {
+		t.Fatal("ValidProviderID")
 	}
 }
 
