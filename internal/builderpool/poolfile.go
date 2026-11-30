@@ -68,6 +68,11 @@ type PoolFileV1 struct {
 	// other run stays local first. For the go-live, so a listed proof build reaches a builder although df-live-1's local
 	// slots are free.
 	PreferBuilder bool `json:"prefer_builder,omitempty"`
+	// AcceptOnBuilders (only with dispatch, builder pool PR 5) runs the branch acceptance of a run whose engine's command
+	// ran on a builder on that same builder, in a checkout and a wall of its own, the builder's slot held through it:
+	// serve gives the runs it launches --builder-accept. A run whose engine ran on df-live-1 keeps its acceptance there.
+	// Off (the default), every acceptance runs on df-live-1 as before.
+	AcceptOnBuilders bool `json:"accept_on_builders,omitempty"`
 	// BringBackBudgetBytes bounds what one dispatch may bring back to df-live-1, bundles and mirrored files together
 	// (builderproto.DefaultBringBackBudgetBytes, 8 GiB, when not given; 64 MiB to 64 GiB).
 	BringBackBudgetBytes int64 `json:"bring_back_budget_bytes,omitempty"`
@@ -150,6 +155,9 @@ func Load(path string, accountLanes []string) (Pool, error) {
 	}
 	if file.PreferBuilder && !file.Dispatch {
 		return Pool{}, errors.New("prefer_builder is only for a pool file with \"dispatch\": true")
+	}
+	if file.AcceptOnBuilders && !file.Dispatch {
+		return Pool{}, errors.New("accept_on_builders is only for a pool file with \"dispatch\": true")
 	}
 	if len(file.DispatchTasks) > MaxDispatchTasks {
 		return Pool{}, fmt.Errorf("dispatch_tasks must name at most %d tasks", MaxDispatchTasks)

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/acceptance"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/ledger"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/runfailure"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/supervisor"
@@ -95,20 +96,22 @@ func commandOutput(command acceptance.CommandResult) string {
 }
 
 // acceptAgain runs the acceptance once more on a fresh checkout of the candidate the first run accepted from: the same
-// branch at the same commit, or the second run is unavailable.
-func (r *Runner) acceptAgain(ctx context.Context, first acceptance.Target) (acceptance.Result, error) {
+// branch at the same commit, or the second run is unavailable. onBuilder, set when the first run ran on the run's
+// builder (PR 5), runs it there too, in a second folder of its own, or here when the builder cannot; it answers as
+// acceptOn does.
+func (r *Runner) acceptAgain(ctx context.Context, first acceptance.Target, onBuilder builderproto.Lease) (acceptance.Result, []ledger.EvidenceRef, string, error) {
 	target, cleanup, err := r.prepareAcceptanceTarget(ctx)
 	if err != nil {
 		err = fmt.Errorf("prepare the acceptance's second run: %w", err)
-		return acceptance.UnavailableResult(err.Error()), err
+		return acceptance.UnavailableResult(err.Error()), nil, "", err
 	}
 	if target.Branch != first.Branch || target.HeadSHA != first.HeadSHA {
 		err = fmt.Errorf("the candidate moved between the acceptance's two runs: %s at %s, then %s at %s",
 			first.Branch, first.HeadSHA, target.Branch, target.HeadSHA)
-		return acceptance.UnavailableResult(err.Error()), errors.Join(err, cleanup())
+		return acceptance.UnavailableResult(err.Error()), nil, "", errors.Join(err, cleanup())
 	}
-	accepted, err := acceptance.New(r.processes, r.artifacts).Again().Run(ctx, r.governed, target)
-	return accepted, errors.Join(err, cleanup())
+	accepted, partial, here, err := r.acceptOn(ctx, acceptance.New(r.processes, r.artifacts).Again(), onBuilder, builderproto.PhaseAcceptAgain, target)
+	return accepted, partial, here, errors.Join(err, cleanup())
 }
 
 // writeAcceptanceFlaky keeps the first failure of an acceptance that passed when run again.

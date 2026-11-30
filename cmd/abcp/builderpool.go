@@ -61,6 +61,10 @@ func startBuilderPool(ctx context.Context, path, serviceRoot string, wall *runct
 				return server.Dispatches(candidate.Lane, candidate.Account, candidate.Task)
 			})
 		}
+		if pool.File.AcceptOnBuilders {
+			// accept_on_builders (PR 5): a run whose engine runs on a builder is accepted on it.
+			admissions.SetBuilderAcceptance()
+		}
 	}
 	return server
 }

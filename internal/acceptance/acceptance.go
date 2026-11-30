@@ -217,6 +217,12 @@ func (e *Executor) Again() *Executor {
 	return &Executor{runner: e.runner, artifacts: e.artifacts, suffix: e.suffix + "-again"}
 }
 
+// On is the executor with its commands run by runner instead, its evidence named as the executor's: a builder's lease
+// for an acceptance on the builder its run's engine ran on (builder pool PR 5).
+func (e *Executor) On(runner CommandRunner) *Executor {
+	return &Executor{runner: runner, artifacts: e.artifacts, suffix: e.suffix}
+}
+
 // Local is the executor of an acceptance run again from its start on this host, with runner, after a builder it began
 // on was lost partway (builder pool PR 5): evidence is never written twice under one name, so its evidence is named
 // beside what the builder's run wrote (acceptance-command-001-stdout-local.log; -again-local for R5's second run).

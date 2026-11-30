@@ -842,13 +842,14 @@ func TestThePoolFileLoadsAndRefusesWhatItMustNot(t *testing.T) {
 		t.Fatal("allowed_peers")
 	}
 	refused := map[string]func(map[string]any){
-		"a bad account":                   func(f map[string]any) { f["dispatch_accounts"] = []string{"qa user"} },
-		"an account twice":                func(f map[string]any) { f["dispatch_accounts"] = []string{"qa-user-1", "qa-user-1"} },
-		"a task not a UUID":               func(f map[string]any) { f["dispatch_tasks"] = []string{"qa-task"} },
-		"an uppercase task":               func(f map[string]any) { f["dispatch_tasks"] = []string{"0F8E2C1A-6B7D-4E3F-9A1B-2C3D4E5F6A7B"} },
-		"prefer_builder without dispatch": func(f map[string]any) { f["prefer_builder"] = true },
-		"a bring-back budget too small":   func(f map[string]any) { f["bring_back_budget_bytes"] = 1 << 20 },
-		"a bring-back budget too large":   func(f map[string]any) { f["bring_back_budget_bytes"] = int64(65) << 30 },
+		"a bad account":                       func(f map[string]any) { f["dispatch_accounts"] = []string{"qa user"} },
+		"an account twice":                    func(f map[string]any) { f["dispatch_accounts"] = []string{"qa-user-1", "qa-user-1"} },
+		"a task not a UUID":                   func(f map[string]any) { f["dispatch_tasks"] = []string{"qa-task"} },
+		"an uppercase task":                   func(f map[string]any) { f["dispatch_tasks"] = []string{"0F8E2C1A-6B7D-4E3F-9A1B-2C3D4E5F6A7B"} },
+		"prefer_builder without dispatch":     func(f map[string]any) { f["prefer_builder"] = true },
+		"accept_on_builders without dispatch": func(f map[string]any) { f["accept_on_builders"] = true },
+		"a bring-back budget too small":       func(f map[string]any) { f["bring_back_budget_bytes"] = 1 << 20 },
+		"a bring-back budget too large":       func(f map[string]any) { f["bring_back_budget_bytes"] = int64(65) << 30 },
 		"a task twice": func(f map[string]any) {
 			f["dispatch_tasks"] = []string{"0f8e2c1a-6b7d-4e3f-9a1b-2c3d4e5f6a7b", "0f8e2c1a-6b7d-4e3f-9a1b-2c3d4e5f6a7b"}
 		},
@@ -2302,5 +2303,24 @@ func TestAnAcceptanceTheBuilderRefusesIsNotPrepared(t *testing.T) {
 	_ = b.conn.Send(&builderproto.Failed{Ref: accept.Ref, Stage: "accept", Code: "head", Words: "the candidate head is not this builder's"}, nil)
 	if err := <-refused; !errors.Is(err, builderproto.ErrPrepareFailed) || !strings.Contains(err.Error(), "head") {
 		t.Fatalf("a refused acceptance = %v", err)
+	}
+}
+
+// PR 5: accept_on_builders loads only with dispatch (TestThePoolFileLoadsAndRefusesWhatItMustNot refuses it without),
+// and the ready line says whether it is on.
+func TestAPoolAcceptingOnBuildersLoadsOnlyWithDispatchAndSaysSo(t *testing.T) {
+	accepting, _ := writePoolFile(t, func(f map[string]any) { f["dispatch"], f["accept_on_builders"] = true, true })
+	if pool, err := Load(accepting, nil); err != nil || !pool.File.AcceptOnBuilders {
+		t.Fatalf("accept_on_builders with dispatch: %+v %v", pool.File, err)
+	}
+	off, _ := writePoolFile(t, func(f map[string]any) { f["accept_on_builders"] = true })
+	if _, err := Load(off, nil); err == nil || !strings.Contains(err.Error(), "accept_on_builders is only for a pool file with \"dispatch\": true") {
+		t.Fatalf("accept_on_builders without dispatch: %v", err)
+	}
+	if h := start(t, func(c *Config) { c.Pool.File.AcceptOnBuilders = true }); !strings.Contains(h.log.String(), "accept_on_builders=true") {
+		t.Fatalf("ready line:\n%s", h.log)
+	}
+	if plain := start(t, nil); !strings.Contains(plain.log.String(), "accept_on_builders=false") {
+		t.Fatalf("ready line:\n%s", plain.log)
 	}
 }

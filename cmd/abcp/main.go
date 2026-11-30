@@ -562,6 +562,7 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	buildWallSHA256 := flags.String("build-wall-sha256", "", "the SHA-256 of the wall file abcp serve probed; a run whose wall file is another is refused; required")
 	builderDispatchSocket := flags.String("builder-dispatch-socket", "", "optional: abcp serve's builder pool socket; a dispatchable run takes a builder slot there when no local one is free (docs/plans/builder-pool-protocol.md); needs --service-root")
 	builderPrefer := flags.Bool("builder-prefer", false, "optional, with --builder-dispatch-socket: ask for a builder slot before a local one (the pool file's prefer_builder; abcp serve gives it a new run its pool takes)")
+	builderAccept := flags.Bool("builder-accept", false, "optional, with --builder-dispatch-socket: run the branch acceptance of a run whose engine ran on a builder on that builder (the pool file's accept_on_builders; abcp serve gives it the runs it launches)")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
@@ -583,6 +584,10 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 	}
 	if *builderPrefer && *builderDispatchSocket == "" {
 		fmt.Fprintln(stderr, "abcp run --builder-prefer asks for a builder slot first: --builder-dispatch-socket is required")
+		return 2
+	}
+	if *builderAccept && *builderDispatchSocket == "" {
+		fmt.Fprintln(stderr, "abcp run --builder-accept accepts a run on the builder its engine ran on: --builder-dispatch-socket is required")
 		return 2
 	}
 	// Before anything is written: a run's owner lease, its takeover and its ledger are the root's and its ledgers'.
@@ -691,6 +696,9 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 			}
 			if err == nil && *builderPrefer {
 				err = runner.SetBuilderPreferred()
+			}
+			if err == nil && *builderAccept {
+				err = runner.SetBuilderAcceptance()
 			}
 			if err != nil {
 				fmt.Fprintln(stderr, err)

@@ -1589,6 +1589,38 @@ func TestAdmissionTellsLaunchedRunsHowManyMayRunAtOnce(t *testing.T) {
 	}
 }
 
+// accept_on_builders (PR 5): every run launched with the dispatch socket, a new run and its resumes alike, is given
+// --builder-accept, so a run whose engine runs on a builder is accepted there; without the setting, or without the
+// socket, nothing changes.
+func TestRunsAreLaunchedAcceptingOnBuildersOnlyWithTheSettingAndTheSocket(t *testing.T) {
+	plain := &Controller{parallelRuns: 1}
+	plain.SetBuilderAcceptance()
+	if args := plain.runArgs([]string{"run"}); !reflect.DeepEqual(args, []string{"run"}) {
+		t.Fatalf("the setting without the pool's socket adds %#v", args)
+	}
+	fixture := newAdmissionFixture(t, true)
+	fixture.controller.SetBuilderDispatchSocket("/service/builders/dispatch.sock")
+	if args := fixture.controller.runArgs([]string{"run"}); containsArg(args, "--builder-accept") {
+		t.Fatalf("without the setting: %#v", args)
+	}
+	fixture.controller.SetBuilderAcceptance()
+	if _, err := fixture.controller.AdmitRun(context.Background(), fixture.principal, fixture.request); err != nil {
+		t.Fatal(err)
+	}
+	fixture.closeLocks()
+	if err := fixture.controller.ResumeRun(context.Background(), DeriveRunID(fixture.principal.PrincipalID, fixture.request.RequestID)); err != nil {
+		t.Fatal(err)
+	}
+	fixture.mu.Lock()
+	starts := append([][]string(nil), fixture.starts...)
+	fixture.mu.Unlock()
+	if len(starts) != 2 || !containsArg(starts[0], "--builder-accept") || !containsArg(starts[1], "--resume") || !containsArg(starts[1], "--builder-accept") {
+		t.Fatalf("the launches' argv = %v", starts)
+	}
+	fixture.closeLocks()
+	fixture.controller.Close()
+}
+
 // From PR 3's review: GET /v1/capacity's waiting_for_builder counted a run by its lane, actor and task alone, so runs
 // abcp run never sends to a builder (no lane, an exact edit, V3, an open model, a sign-in) were counted and the pool
 // would scale out for nothing. The admitted run's facts are read by abcp run's own rules: this run has no engine lane.

@@ -344,6 +344,31 @@ func TestAbcpRunPrefersABuilderOnlyWithThePoolsSocket(t *testing.T) {
 	}
 }
 
+// abcp run --builder-accept accepts a run on the builder its engine ran on: it needs the pool's socket.
+func TestAbcpRunAcceptsOnABuilderOnlyWithThePoolsSocket(t *testing.T) {
+	var stderr bytes.Buffer
+	dir := t.TempDir()
+	code := runCLI([]string{"run", "--manifest", filepath.Join(dir, "manifest.json"), "--ledger", filepath.Join(dir, "events.jsonl"),
+		"--evidence-root", dir, "--builder-accept"}, &bytes.Buffer{}, &stderr)
+	if code != 2 || !strings.Contains(stderr.String(), "--builder-accept accepts a run on the builder its engine ran on: --builder-dispatch-socket is required") {
+		t.Fatalf("--builder-accept alone = %d %s", code, stderr.String())
+	}
+}
+
+// PR 5: a pool file with accept_on_builders and no dispatch does not load: serve says so and runs as without it.
+func TestAPoolFileAcceptingOnBuildersWithoutDispatchIsNotReady(t *testing.T) {
+	root := t.TempDir()
+	pool := filepath.Join(root, "builder-pool.json")
+	writeCLIFile(t, pool, []byte(`{"schema_version":1,"listen":"127.0.0.1:18890","allowed_peers":["127.0.0.0/8"],"tls_key_file":"/x","credential_files":["/x"],"max_builders":1,"slots_per_builder":2,"lanes":["codex-api"],"accept_on_builders":true}`), 0o600)
+	log := startServe(t, os.Args[0], serveFiles(t, root, "--builder-pool-file", pool), "abcp builder pool ready=false")
+	if !strings.Contains(log.String(), "accept_on_builders is only for a pool file with") {
+		t.Fatalf("log:\n%s", log)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "service", "builders")); !os.IsNotExist(err) {
+		t.Fatal("a refused pool file made builders/")
+	}
+}
+
 // Stream B's review of PR 3: serve started the admission queue (R7) and the resumer (R6) long before the builder pool,
 // so a run launched at a restart was never given the dispatch socket. What launches runs starts after the pool: the
 // serve command's own order, read from its source (a run launched by either can only be watched in a live serve).

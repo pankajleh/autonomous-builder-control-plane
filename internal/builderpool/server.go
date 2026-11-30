@@ -288,9 +288,9 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	if cfg.Pool.Identity != nil {
 		identityWords = " identity=" + cfg.Pool.Identity.Region
 	}
-	fmt.Fprintf(cfg.Log, "abcp builder pool ready=true listen=%s key_sha256=%s max_builders=%d dispatch=%t dispatch_accounts=%d dispatch_tasks=%d prefer_builder=%t generation=%d%s\n",
+	fmt.Fprintf(cfg.Log, "abcp builder pool ready=true listen=%s key_sha256=%s max_builders=%d dispatch=%t dispatch_accounts=%d dispatch_tasks=%d prefer_builder=%t accept_on_builders=%t generation=%d%s\n",
 		s.listener.Addr(), cfg.Pool.KeySHA256, cfg.Pool.File.MaxBuilders, cfg.Dispatch, len(cfg.Pool.File.DispatchAccounts), len(cfg.Pool.File.DispatchTasks),
-		cfg.Dispatch && cfg.Pool.File.PreferBuilder, generation, identityWords)
+		cfg.Dispatch && cfg.Pool.File.PreferBuilder, cfg.Dispatch && cfg.Pool.File.AcceptOnBuilders, generation, identityWords)
 	s.wg.Add(2)
 	go s.acceptBuilders()
 	go s.refreshFacts()
