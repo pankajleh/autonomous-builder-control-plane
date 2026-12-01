@@ -53,6 +53,10 @@ const (
 	DefaultRequestMaxRetries   = 8
 	DefaultStreamMaxRetries    = 8
 	DefaultMaxConcurrentBuilds = 1
+	// MaxConcurrentBuildsLimit bounds a model's max_concurrent_builds (builder pool PR 6, Stream B's review): a builder
+	// pool runs many builds on one model at once, and DeepSeek takes 2500 concurrent requests per account on
+	// deepseek-flash (a build sends one at a time).
+	MaxConcurrentBuildsLimit = 32
 	// MaxModels bounds a provider's model list, as MaxExecutorChoices bounds a
 	// profile's.
 	MaxModels = 16
@@ -146,7 +150,9 @@ type Model struct {
 	// provider.
 	DefaultEffort string `json:"default_effort,omitempty"`
 	// MaxConcurrentBuilds is how many builds may run on it at once, across
-	// every profile that shares the provider's CodexHome; 1 when 0.
+	// every profile that shares the provider's CodexHome (its slots are
+	// <codex_home>/slots/<model>/, on df-live-1, whether the build runs there
+	// or on a builder); 1 when 0, at most MaxConcurrentBuildsLimit.
 	MaxConcurrentBuilds int `json:"max_concurrent_builds,omitempty"`
 	// Compat names the relay's fixes for this model (compat.go), each a
 	// workaround proved against the provider: a request shape it refused
@@ -204,6 +210,9 @@ func (p *Provider) Clone() *Provider {
 // ValidModelName reports whether name can name a provider model.
 func ValidModelName(name string) bool { return modelNamePattern.MatchString(name) }
 
+// ValidProviderID reports whether id can name a provider.
+func ValidProviderID(id string) bool { return providerIDPattern.MatchString(id) }
+
 // Validate checks a provider as a manifest gives it. It reads nothing.
 func (p Provider) Validate() error {
 	if !providerIDPattern.MatchString(p.ID) {
@@ -215,34 +224,14 @@ func (p Provider) Validate() error {
 	if !cleanAbsolute(p.KeyFile) {
 		return errors.New("executor.provider.key_file must be an absolute, clean path")
 	}
-	switch p.WireAPI {
-	case WireResponses:
-	case "chat":
-		return errors.New(`executor.provider.wire_api "chat" is refused: Codex speaks only the Responses API to a provider (it removed Chat Completions); use a provider's /v1/responses, or a Responses bridge on a loopback address`)
-	default:
-		return errors.New(`executor.provider.wire_api must be "responses"`)
+	if err := validWireAPI(p.WireAPI); err != nil {
+		return err
 	}
 	if !cleanAbsolute(p.CodexHome) || p.CodexHome == "/" {
 		return errors.New("executor.provider.codex_home must be an absolute, clean folder")
 	}
-	if len(p.Models) == 0 || len(p.Models) > MaxModels {
-		return fmt.Errorf("executor.provider.models must list 1 to %d models", MaxModels)
-	}
-	if p.Relay && p.WireAPI != WireResponses {
-		return errors.New(`executor.provider.relay needs wire_api "responses"`)
-	}
-	names, ids := map[string]bool{}, map[string]bool{}
-	for index, model := range p.Models {
-		if err := model.validate(); err != nil {
-			return fmt.Errorf("executor.provider.models[%d] %w", index, err)
-		}
-		if len(model.Compat) != 0 && !p.Relay {
-			return fmt.Errorf("executor.provider.models[%d] compat needs executor.provider.relay", index)
-		}
-		if names[model.Name] || ids[model.ID] {
-			return fmt.Errorf("executor.provider.models[%d] repeats a name or an id", index)
-		}
-		names[model.Name], ids[model.ID] = true, true
+	if err := p.validateModels(); err != nil {
+		return err
 	}
 	if _, err := p.queueTimeout(); err != nil {
 		return err
@@ -262,6 +251,62 @@ func (p Provider) Validate() error {
 	default:
 		return errors.New(`executor.provider.on_unavailable must be "wait" or "fallback"`)
 	}
+	return p.validateRetries()
+}
+
+// ValidatePublic checks what a builder is given of a provider (builder pool PR 6): its id, base URL, wire API, models,
+// relay and retries, everything config.toml, the model's catalog and the relay are made of. The key file, the Codex
+// home and the start policy (queue timeout, preflight, fallback) stay on df-live-1 and are not looked at.
+func (p Provider) ValidatePublic() error {
+	if !providerIDPattern.MatchString(p.ID) {
+		return errors.New("executor.provider.id must be a short lower-case name")
+	}
+	if err := validBaseURL(p.BaseURL); err != nil {
+		return fmt.Errorf("executor.provider.base_url %w", err)
+	}
+	if err := validWireAPI(p.WireAPI); err != nil {
+		return err
+	}
+	if err := p.validateModels(); err != nil {
+		return err
+	}
+	return p.validateRetries()
+}
+
+func validWireAPI(wire string) error {
+	switch wire {
+	case WireResponses:
+		return nil
+	case "chat":
+		return errors.New(`executor.provider.wire_api "chat" is refused: Codex speaks only the Responses API to a provider (it removed Chat Completions); use a provider's /v1/responses, or a Responses bridge on a loopback address`)
+	}
+	return errors.New(`executor.provider.wire_api must be "responses"`)
+}
+
+func (p Provider) validateModels() error {
+	if len(p.Models) == 0 || len(p.Models) > MaxModels {
+		return fmt.Errorf("executor.provider.models must list 1 to %d models", MaxModels)
+	}
+	if p.Relay && p.WireAPI != WireResponses {
+		return errors.New(`executor.provider.relay needs wire_api "responses"`)
+	}
+	names, ids := map[string]bool{}, map[string]bool{}
+	for index, model := range p.Models {
+		if err := model.validate(); err != nil {
+			return fmt.Errorf("executor.provider.models[%d] %w", index, err)
+		}
+		if len(model.Compat) != 0 && !p.Relay {
+			return fmt.Errorf("executor.provider.models[%d] compat needs executor.provider.relay", index)
+		}
+		if names[model.Name] || ids[model.ID] {
+			return fmt.Errorf("executor.provider.models[%d] repeats a name or an id", index)
+		}
+		names[model.Name], ids[model.ID] = true, true
+	}
+	return nil
+}
+
+func (p Provider) validateRetries() error {
 	for field, value := range map[string]int{"request_max_retries": p.RequestMaxRetries, "stream_max_retries": p.StreamMaxRetries} {
 		if value < 0 || value > 50 {
 			return fmt.Errorf("executor.provider.%s must be 0 to 50", field)
@@ -299,8 +344,8 @@ func (m Model) validate() error {
 	if m.DefaultEffort != "" && !seen[m.DefaultEffort] {
 		return errors.New("default_effort must be one of efforts")
 	}
-	if m.MaxConcurrentBuilds < 0 || m.MaxConcurrentBuilds > 8 {
-		return errors.New("max_concurrent_builds must be 1 to 8")
+	if m.MaxConcurrentBuilds < 0 || m.MaxConcurrentBuilds > MaxConcurrentBuildsLimit {
+		return fmt.Errorf("max_concurrent_builds must be 1 to %d", MaxConcurrentBuildsLimit)
 	}
 	if err := validCompat(m.Compat); err != nil {
 		return err

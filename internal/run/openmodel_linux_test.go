@@ -212,10 +212,18 @@ func TestRunnerNeverFallsBackFromAKeyThatIsNotThere(t *testing.T) {
 // on 127.0.0.1 and the model's catalog; a request through it reaches the
 // provider with the model's fix and the key Codex sent; the run's start
 // records the relay and the catalog; the relay is gone once the run ends.
+// With a builder dispatch (builder pool PR 6) a run that stays here readies
+// its engine with the relay deferred and starts it here, the same.
 func TestRunnerRunsAnOpenModelBuildThroughItsOwnRelay(t *testing.T) {
 	if _, err := exec.LookPath("curl"); err != nil {
 		t.Skip("the stand-in Ralphex needs curl")
 	}
+	for _, builders := range []bool{false, true} {
+		t.Run(fmt.Sprintf("builders %t", builders), func(t *testing.T) { runThroughItsOwnRelay(t, builders) })
+	}
+}
+
+func runThroughItsOwnRelay(t *testing.T, builders bool) {
 	var mu sync.Mutex
 	var bodies []string
 	var keys []string
@@ -243,8 +251,16 @@ status=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GROQ
 		p.Models[0].Compat = []string{openmodel.CompatDropNullReasoningContent}
 		p.Models[0].CodexCatalog = &openmodel.CodexCatalog{ApplyPatch: true}
 	})
-	if result := fixture.execute(t); !result.Accepted() {
-		t.Fatalf("a run through its relay was not accepted: %#v", result)
+	runner := fixture.runner(t)
+	dispatcher := &countingDispatcher{}
+	if builders {
+		// An unwalled run never goes to a builder: it stays here, its relay deferred until it knows so.
+		if err := runner.SetBuilderDispatch(dispatcher); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if result, err := runner.Run(context.Background()); err != nil || !result.Accepted() || dispatcher.count() != 0 {
+		t.Fatalf("a run through its relay was not accepted: %#v %v (%d reservations)", result, err, dispatcher.count())
 	}
 	mu.Lock()
 	if len(bodies) != 1 || bodies[0] != `{"model":"openai/gpt-oss-120b","input":[{"type":"reasoning","id":"rs_1","summary":[]}],"stream":true}` || keys[0] != "Bearer "+openModelKey {
@@ -266,6 +282,9 @@ status=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GROQ
 	if connection, err := net.DialTimeout("tcp", address, time.Second); err == nil {
 		connection.Close()
 		t.Errorf("the relay at %s outlived its run", address)
+	}
+	if strings.Contains(string(ledgerData), `"on":"builder"`) {
+		t.Error("a run here names a builder's relay")
 	}
 	noKeyRecorded(t, filepath.Dir(fixture.ledgerPath), fixture.evidence, provider.CodexHome, fixture.authority.Repository().Path)
 }

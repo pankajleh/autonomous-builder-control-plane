@@ -101,6 +101,11 @@ the build is never shown. Proved with the real Codex (`TestCodexBuildsThroughThe
 its command seeing only the run's home and no Docker socket, its session in `<provider folder>/runs/<run>`. Phase 2
 serves the relay into the wall's own network at the same address.
 
+On a builder (builder pool PR 6, `docs/plans/builder-pool-protocol.md` §16) the relay is the builder's own, served by the
+`abcp builder` process beside the build's wall, never inside it, on the builder's 127.0.0.1; the wall keeps the host's
+network there too. Each relay, here and on builders, serves under a random path token its `config.toml` names, and refuses
+a request without it, so another build on the same loopback cannot use a build's relay by finding its port.
+
 ## ABCP's own reads of a walled run
 
 The run's repository and progress are the build's to write, so ABCP reading them on the host would let a build run a

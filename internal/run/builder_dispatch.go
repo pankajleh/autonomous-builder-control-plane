@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,6 +38,7 @@ import (
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/enginelane"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/gitexec"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/ledger"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/openmodel"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/runfailure"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/runtimecatalog"
 )
@@ -141,21 +143,24 @@ func (r *Runner) dispatchable() (BuilderCandidate, error) {
 	return BuilderCandidateOf(r.governed.Manifest(), r.parsedCapsule.PolicyVersion, plan)
 }
 
-// BuilderCandidate is a run a builder could take: its engine lane, the sign-in the builder makes for it from the lane's
-// key (nil when it needs none), and whom and what it is for (its delegated actor and product task), which serve
-// compares with the pool file's lists.
+// BuilderCandidate is a run a builder could take: its engine lane, or its open-model provider and model (PR 6, its lane
+// then empty), the sign-in the builder makes for it from the lane's key (nil when it needs none), and whom and what it
+// is for (its delegated actor and product task), which serve compares with the pool file's lists.
 type BuilderCandidate struct {
 	Lane, Account, Task string
+	Provider, Model     string
 	SignIn              *builderproto.SignInSpec
 }
 
 // BuilderCandidateOf answers whether a fresh walled run of manifest, whose context capsule's policy is capsulePolicy
 // and whose governed plan is plan, could go to a builder (§4.1), and as what: a worktree run with its own folder, not
-// V3, not an exact edit, on an API-key engine lane that names its own home, with no open-model provider and no sign-in
-// in the lane's home but a Codex auth.json in API-key form, which the builder makes from the lane's key alone. Its task
-// is the plan's product task, none when the manifest's isolation names another. abcp run's dispatch, the task it
-// reserves with, and serve's capacity read (waiting_for_builder) all decide by it, so a run counted as one a builder
-// could take is one that would take it.
+// V3, not an exact edit, either on an open-model provider's model (PR 6: its key, model slot, preflight and fallback
+// stay on df-live-1; only its relay and Codex home move) or on an API-key engine lane that names its own home with no
+// sign-in in the lane's home but a Codex auth.json in API-key form, which the builder makes from the lane's key alone.
+// Its task is the plan's product task, none when the manifest's isolation names another. abcp run's dispatch, the task
+// it reserves with, and serve's capacity read (waiting_for_builder) all decide by it, so a run counted as one a builder
+// could take is one that would take it. An open-model run whose provider is unavailable when it starts runs on its
+// fallback, the controller's own sign-in, which never goes to a builder: that is decided as it starts, not here.
 func BuilderCandidateOf(manifest authority.Manifest, capsulePolicy string, plan []byte) (BuilderCandidate, error) {
 	not := func(why string) (BuilderCandidate, error) { return BuilderCandidate{}, &errNotDispatchable{why: why} }
 	switch {
@@ -170,7 +175,19 @@ func BuilderCandidateOf(manifest authority.Manifest, capsulePolicy string, plan 
 	}
 	policy := manifest.Executor
 	if policy.Provider != nil {
-		return not("an open-model engine")
+		// An open-model engine: Codex on the provider's model, no lane and no sign-in (authority refuses a lane beside it).
+		if strings.ToLower(strings.TrimSpace(policy.Executor)) != "codex" || policy.Lane != "" {
+			return not("an open-model engine on another executor or a lane")
+		}
+		if _, ok := policy.Provider.Model(policy.TaskModel); !ok {
+			return not("an open-model engine's model its provider does not offer")
+		}
+		candidate := BuilderCandidate{Provider: policy.Provider.ID, Model: policy.TaskModel}
+		candidate.Account, candidate.Task = builderproto.ParseAdmissionPlan(plan)
+		if manifest.Isolation.ProductTaskID != "" && manifest.Isolation.ProductTaskID != candidate.Task {
+			candidate.Task = ""
+		}
+		return candidate, nil
 	}
 	if policy.Lane == "" {
 		return not("no engine lane")
@@ -485,7 +502,7 @@ func (w *walledRun) syncMirror(ctx context.Context) error {
 // again (again: its builder refused the dispatch, was lost or moved), held is the lease given back not yet freed there,
 // so it is asked again: a local slot is still taken as soon as one is free.
 func (r *Runner) acquireSlotOrBuilder(ctx context.Context, parallel int, candidate BuilderCandidate, again bool) (*executionSlots, builderproto.Lease, error) {
-	reserve := builderproto.Reserve{RunID: r.governed.RunID(), Lane: candidate.Lane,
+	reserve := builderproto.Reserve{RunID: r.governed.RunID(), Lane: candidate.Lane, Provider: candidate.Provider, Model: candidate.Model,
 		RepositoryIdentityDigest: runtimecatalog.RepositoryIdentityDigest(r.governed.Repository().Identity), Account: candidate.Account, ProductTaskID: candidate.Task,
 		Prefer: r.preferBuilder}
 	for {
@@ -553,8 +570,10 @@ type mirroredProgressFile struct {
 // real-path checks as today, and answers the streams: a bundle of the run's own repository, each file, and each of the
 // app's read paths as a tree. Nothing new is written on df-live-1's disk. A dispatch that goes on with the run
 // (resume, PR 4) bundles the run's branch from the product repository instead, at the head df-live-1 holds, and carries
-// the mirrored progress files.
-func (w *walledRun) dispatchSpec(ctx context.Context, governed authority.Authority, configDir, engine string, signIn *builderproto.SignInSpec, resume *resumeBase) (builderproto.Dispatch, []builderproto.StreamSource, error) {
+// the mirrored progress files. An open-model run's dispatch (PR 6) names its provider's public settings and model and
+// the digests of the Codex home df-live-1 wrote, and carries no engine settings file: the builder writes its own,
+// naming its own relay.
+func (w *walledRun) dispatchSpec(ctx context.Context, governed authority.Authority, configDir, engine string, signIn *builderproto.SignInSpec, resume *resumeBase, openModel *openmodel.Start) (builderproto.Dispatch, []builderproto.StreamSource, error) {
 	isolation, _ := governed.Isolation()
 	branch, err := gitOutput(ctx, w.repository, "symbolic-ref", "--quiet", "--short", "HEAD")
 	if err != nil || branch == "" {
@@ -635,7 +654,9 @@ func (w *walledRun) dispatchSpec(ctx context.Context, governed authority.Authori
 	if strings.ToLower(strings.TrimSpace(engine)) == "codex" {
 		settings, sessions = "config.toml", "sessions"
 	}
-	if path := filepath.Join(w.engineHome, settings); realFile(path) == nil {
+	if openModel != nil {
+		spec.OpenModel = builderproto.OpenModelOf(openModel.Provider, openModel.Model.Name, openModel.ConfigSHA256, openModel.CatalogSHA256)
+	} else if path := filepath.Join(w.engineHome, settings); realFile(path) == nil {
 		if err := addFile(builderproto.RoleEngineSettings, path); err != nil {
 			return spec, nil, err
 		}
@@ -689,6 +710,34 @@ func (w *walledRun) dispatchSpec(ctx context.Context, governed authority.Authori
 		}})
 	}
 	return spec, streams, nil
+}
+
+// openModelRelayLog is where a builder's relay log for the run is mirrored on df-live-1 (PR 6):
+// <codex_home>/relay-logs/<run>.log, beside the model's other homes and never shown to a build.
+func openModelRelayLog(provider openmodel.Provider, runID string) string {
+	return filepath.Join(provider.CodexHome, "relay-logs", runID+".log")
+}
+
+// onBuilderOpenModel checks what the builder made for an open-model dispatch (PR 6) and records it in the build's
+// evidence: the catalog the run's own, a config.toml's digest, and its relay on its own loopback (none for a provider
+// without the relay). Anything else is a builder that could not prepare the dispatch.
+func onBuilderOpenModel(start *openmodel.Start, prepared builderproto.Prepared, relayLog string) error {
+	made := prepared.OpenModel
+	switch {
+	case made == nil:
+		return fmt.Errorf("%w: the builder answered no open model for an open-model dispatch", builderproto.ErrPrepareFailed)
+	case made.CatalogSHA256 != start.CatalogSHA256 || !builderproto.ValidDigest(made.ConfigSHA256):
+		return fmt.Errorf("%w: the builder's Codex home is not the run's", builderproto.ErrPrepareFailed)
+	}
+	if start.Provider.Relay {
+		address, err := netip.ParseAddrPort(made.RelayAddress)
+		if err != nil || address.Addr() != netip.AddrFrom4([4]byte{127, 0, 0, 1}) || address.Port() == 0 {
+			return fmt.Errorf("%w: the builder's relay is not on its own 127.0.0.1", builderproto.ErrPrepareFailed)
+		}
+	} else if made.RelayAddress != "" {
+		return fmt.Errorf("%w: the builder serves a relay its provider does not ask for", builderproto.ErrPrepareFailed)
+	}
+	return start.OnBuilder(made.RelayAddress, made.ConfigSHA256, relayLog)
 }
 
 // bundleStream is git bundle create's output; Close waits for git, killing it first when the stream was not read to

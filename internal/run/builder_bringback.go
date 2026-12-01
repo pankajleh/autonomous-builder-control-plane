@@ -42,6 +42,9 @@ import (
 type remoteBringBack struct {
 	w        *walledRun
 	sessions string
+	// relayLog is where an open-model build's relay log is mirrored (PR 6), "" for any other build: one file for the run,
+	// each dispatch's log appended after what the earlier ones left.
+	relayLog string
 
 	mu       sync.Mutex
 	files    map[string]*mirroredFile
@@ -52,11 +55,14 @@ type remoteBringBack struct {
 	refusals map[string]bool
 }
 
-// mirroredFile is one file the mirror appends to: its size and the SHA-256 of its bytes.
+// mirroredFile is one file the mirror appends to: its size and the SHA-256 of its bytes. base is what the file held
+// before this dispatch's first append: a relay log goes on after an earlier dispatch's (PR 6); every other file starts
+// at 0.
 type mirroredFile struct {
 	size    int64
 	digest  hash.Hash
 	refused bool
+	base    int64
 }
 
 func newRemoteBringBack(w *walledRun) *remoteBringBack {
@@ -337,8 +343,11 @@ func (b *remoteBringBack) Append(message builderproto.Append, body []byte) error
 	held := state != nil
 	if state == nil {
 		count, limit := 0, builderproto.MaxSessionFiles
-		if message.Kind == builderproto.AppendProgress {
+		switch message.Kind {
+		case builderproto.AppendProgress:
 			limit = builderproto.MaxProgressFiles
+		case builderproto.AppendRelay:
+			limit = 1
 		}
 		for other := range b.files {
 			if strings.HasPrefix(other, message.Kind+"/") {
@@ -353,8 +362,11 @@ func (b *remoteBringBack) Append(message builderproto.Append, body []byte) error
 		b.files[key] = state
 	}
 	limit := int64(builderproto.MaxSessionFileBytes)
-	if message.Kind == builderproto.AppendProgress {
+	switch message.Kind {
+	case builderproto.AppendProgress:
 		limit = builderproto.MaxProgressBytes
+	case builderproto.AppendRelay:
+		limit = builderproto.MaxRelayLogBytes
 	}
 	switch {
 	case len(body) == 0:
@@ -383,7 +395,16 @@ func (b *remoteBringBack) Append(message builderproto.Append, body []byte) error
 	if err != nil {
 		return b.refuseLocked(key, message, err.Error())
 	}
-	if err := appendAt(path, message.Offset, body, !held); err != nil {
+	if message.Kind == builderproto.AppendRelay {
+		// The run's one relay log: this dispatch's first append goes after what the earlier dispatches' left.
+		if !held {
+			if state.base, err = appendAfter(path, body); err != nil {
+				return b.refuseLocked(key, message, err.Error())
+			}
+		} else if err := appendAt(path, state.base+message.Offset, body, false); err != nil {
+			return b.refuseLocked(key, message, err.Error())
+		}
+	} else if err := appendAt(path, message.Offset, body, !held); err != nil {
 		return b.refuseLocked(key, message, err.Error())
 	}
 	state.digest.Write(body)
@@ -436,6 +457,23 @@ func (b *remoteBringBack) target(message builderproto.Append) (string, error) {
 	var root string
 	var parts []string
 	switch message.Kind {
+	case builderproto.AppendRelay:
+		if b.relayLog == "" {
+			return "", errors.New("the run has no relay log here")
+		}
+		// <codex_home>/relay-logs/<run>.log: codex_home is the model's homes' folder, relay-logs made in it (0700).
+		root, parts = filepath.Dir(filepath.Dir(b.relayLog)), []string{filepath.Base(filepath.Dir(b.relayLog))}
+		if err := realDirectory(root); err != nil {
+			return "", err
+		}
+		dir := filepath.Join(root, parts[0])
+		if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+			return "", err
+		}
+		if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+			return "", fmt.Errorf("%s is not a folder", dir)
+		}
+		return b.relayLog, nil
 	case builderproto.AppendProgress:
 		root, parts = b.w.repository, []string{".ralphex", "progress"}
 	case builderproto.AppendSessions:
@@ -480,6 +518,22 @@ func appendAt(path string, offset int64, data []byte, fresh bool) error {
 	}
 	_, writeErr := file.Write(data)
 	return errors.Join(writeErr, file.Close())
+}
+
+// appendAfter appends data to path, made (0600) when it is not there, never through a link, and answers its size
+// before: the offset this dispatch's relay log starts at in the run's one file.
+func appendAfter(path string, data []byte) (int64, error) {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		file.Close()
+		return 0, errors.New("the mirrored file is not a regular file")
+	}
+	_, writeErr := file.Write(data)
+	return info.Size(), errors.Join(writeErr, file.Close())
 }
 
 // finally answers how a remote command's bring-back ended: a branch that could not be brought back fast-forward at any

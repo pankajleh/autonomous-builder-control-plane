@@ -19,6 +19,7 @@ import (
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/enginelane"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/openmodel"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/recovery"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/runtimecatalog"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/serviceapi"
@@ -41,6 +42,8 @@ const (
 	// or limits by tasks only).
 	ReasonAccount = "account"
 	ReasonTask    = "task"
+	// ReasonOpenModel: an open-model run whose provider and model the pool file's open_models does not name (PR 6).
+	ReasonOpenModel = "open_model"
 )
 
 // OwnerCheckEvery is how long an owner check that passed holds for the same run, lease and caller process, whose
@@ -155,6 +158,9 @@ type lease struct {
 	ref     builderproto.Ref
 	builder *session
 	run     *builderproto.Conn
+	// provider and model are an open-model run's engine as it reserved (PR 6): its dispatch must name the same, and a
+	// lane run's none.
+	provider, model string
 	// sent is each of the run's streams' bytes relayed to the builder and not yet credited back, owed their sum, and
 	// declared the streams its dispatch names: a run past a stream's window, past what a lease may owe in all, or on a
 	// stream its dispatch does not declare loses its own relay, never the builder's session (another slot's run shares
@@ -215,17 +221,20 @@ func (s *Server) Capacity() Capacity {
 	return out
 }
 
-// Dispatches reports whether a run of this lane, delegated actor and product task could take a builder slot: dispatch
-// is on, its lane is pooled, and dispatch_tasks or dispatch_accounts names it, or neither names anything.
-func (s *Server) Dispatches(lane, account, task string) bool {
+// Candidate is a run as serve's lists compare it: its engine lane, or its open-model provider and model (PR 6), and
+// whom and what it is for.
+type Candidate struct {
+	Lane, Provider, Model, Account, Task string
+}
+
+// Dispatches reports whether a run could take a builder slot: dispatch is on, its lane is pooled (or its open model is
+// one open_models names), and dispatch_tasks or dispatch_accounts names it, or neither names anything.
+func (s *Server) Dispatches(candidate Candidate) bool {
 	if !s.cfg.Dispatch {
 		return false
 	}
-	pooled := false
-	for _, pooledLane := range s.cfg.Pool.File.Lanes {
-		pooled = pooled || pooledLane == lane
-	}
-	return pooled && s.cfg.Pool.File.dispatchRefused(account, task) == ""
+	return s.cfg.Pool.File.pooled(candidate.Lane, candidate.Provider, candidate.Model) &&
+		s.cfg.Pool.File.dispatchRefused(candidate.Account, candidate.Task) == ""
 }
 
 // BuilderInfo is one registered builder, for tests and the capacity read (PR 3).
@@ -288,9 +297,9 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	if cfg.Pool.Identity != nil {
 		identityWords = " identity=" + cfg.Pool.Identity.Region
 	}
-	fmt.Fprintf(cfg.Log, "abcp builder pool ready=true listen=%s key_sha256=%s max_builders=%d dispatch=%t dispatch_accounts=%d dispatch_tasks=%d prefer_builder=%t accept_on_builders=%t generation=%d%s\n",
+	fmt.Fprintf(cfg.Log, "abcp builder pool ready=true listen=%s key_sha256=%s max_builders=%d dispatch=%t dispatch_accounts=%d dispatch_tasks=%d prefer_builder=%t accept_on_builders=%t open_models=%d generation=%d%s\n",
 		s.listener.Addr(), cfg.Pool.KeySHA256, cfg.Pool.File.MaxBuilders, cfg.Dispatch, len(cfg.Pool.File.DispatchAccounts), len(cfg.Pool.File.DispatchTasks),
-		cfg.Dispatch && cfg.Pool.File.PreferBuilder, cfg.Dispatch && cfg.Pool.File.AcceptOnBuilders, generation, identityWords)
+		cfg.Dispatch && cfg.Pool.File.PreferBuilder, cfg.Dispatch && cfg.Pool.File.AcceptOnBuilders, len(cfg.Pool.File.OpenModels), generation, identityWords)
 	s.wg.Add(2)
 	go s.acceptBuilders()
 	go s.refreshFacts()
@@ -511,6 +520,9 @@ func (s *Server) serveBuilder(raw net.Conn) {
 		// The instance's own facts from its checked document, quoted: AWS's words, never a line of their own.
 		identityWords = fmt.Sprintf(" pending_time=%q instance_type=%q availability_zone=%q image_id=%q",
 			bounded(identity.PendingTime, 64), bounded(identity.InstanceType, 64), bounded(identity.AvailabilityZone, 64), bounded(identity.ImageID, 64))
+	}
+	if hello.OpenModels {
+		identityWords += " open_models=true"
 	}
 	s.logf("abcp builder registered instance=%s slots=%d session=%s%s", hello.InstanceID, hello.Slots, b.id[:8], identityWords)
 	// A builder that starts again after a notice of termination says so in its hello.
@@ -962,7 +974,7 @@ func (s *Server) serveRun(raw net.Conn) {
 	}
 	reserve, ok := frame.Message.(*builderproto.Reserve)
 	if !ok || runtimecatalog.ValidateIdentifier(reserve.RunID) != nil || !builderproto.ValidDigest(reserve.OwnerLeaseID) ||
-		!enginelane.ValidName(reserve.Lane) || !builderproto.ValidDigest(reserve.RepositoryIdentityDigest) ||
+		!validEngine(reserve) || !builderproto.ValidDigest(reserve.RepositoryIdentityDigest) ||
 		reserve.Account != "" && serviceapi.ValidatePrincipalID(reserve.Account) != nil ||
 		reserve.ProductTaskID != "" && serviceapi.ValidatePrincipalID(reserve.ProductTaskID) != nil {
 		raw.Close()
@@ -1009,6 +1021,15 @@ func (s *Server) serveRun(raw net.Conn) {
 		s.logf("abcp builder pool builder preferred: reserved run=%s instance=%s", l.record.RunID, l.record.InstanceID)
 	}
 	s.relayFromRun(l, conn)
+}
+
+// validEngine reports whether a reserve names its engine as one: an engine lane, or an open-model provider and model
+// (PR 6) with no lane.
+func validEngine(reserve *builderproto.Reserve) bool {
+	if reserve.Provider == "" && reserve.Model == "" {
+		return enginelane.ValidName(reserve.Lane)
+	}
+	return reserve.Lane == "" && openmodel.ValidProviderID(reserve.Provider) && openmodel.ValidModelName(reserve.Model)
 }
 
 // noteRecovery logs a run's recovery once (PR 4): its builder lost, moved off a draining builder, or its relay ended at
@@ -1146,11 +1167,11 @@ func (s *Server) reserve(request *builderproto.Reserve, pid int, conn *builderpr
 	if !s.cfg.Dispatch {
 		return ReasonOff, nil
 	}
-	pooled := false
-	for _, lane := range s.cfg.Pool.File.Lanes {
-		pooled = pooled || lane == request.Lane
-	}
-	if !pooled {
+	openModel := request.Provider != ""
+	if !s.cfg.Pool.File.pooled(request.Lane, request.Provider, request.Model) {
+		if openModel {
+			return ReasonOpenModel, nil
+		}
 		return ReasonLane, nil
 	}
 	if reason := s.cfg.Pool.File.dispatchRefused(request.Account, request.ProductTaskID); reason != "" {
@@ -1174,7 +1195,9 @@ func (s *Server) reserve(request *builderproto.Reserve, pid int, conn *builderpr
 	}
 	var best *session
 	for _, b := range s.builders {
-		if b.lost || b.draining || len(b.used) >= b.hello.Slots {
+		// An open-model run goes only to a builder that said it takes one (PR 6): one still on an older abcp would refuse
+		// the dispatch. With none free, the run is told all_busy, as for a busy pool, and waits or goes local.
+		if b.lost || b.draining || len(b.used) >= b.hello.Slots || openModel && !b.hello.OpenModels {
 			continue
 		}
 		if best == nil || len(b.used) > len(best.used) || len(b.used) == len(best.used) && b.order < best.order {
@@ -1191,7 +1214,7 @@ func (s *Server) reserve(request *builderproto.Reserve, pid int, conn *builderpr
 	}
 	s.n++
 	ref := builderproto.Ref{DispatchID: randomHex(16), Epoch: s.generation<<32 | uint64(s.n)}
-	l := &lease{ref: ref, builder: best, run: conn, record: LeaseV1{
+	l := &lease{ref: ref, builder: best, run: conn, provider: request.Provider, model: request.Model, record: LeaseV1{
 		RunID: request.RunID, OwnerLeaseID: request.OwnerLeaseID, InstanceID: best.hello.InstanceID, Slot: slot,
 		DispatchID: ref.DispatchID, Epoch: ref.Epoch, State: leaseReserved, At: time.Now().UTC(),
 	}}
@@ -1292,6 +1315,11 @@ func (s *Server) relayFromRun(l *lease, conn *builderproto.Conn) {
 			}
 		case *builderproto.Dispatch:
 			if message.RunID != l.record.RunID || message.Slot != l.record.Slot {
+				return
+			}
+			// An open-model run's dispatch names the engine it reserved with, and a lane run's none (PR 6).
+			if open := message.OpenModel; (open == nil) != (l.provider == "") || open != nil && (open.Provider.ID != l.provider || open.Model != l.model) {
+				s.logf("abcp builder pool run=%s closed: its dispatch names another engine than it reserved with", l.record.RunID)
 				return
 			}
 			declared := map[string]bool{builderproto.StreamBundle: true}

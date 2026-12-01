@@ -37,7 +37,9 @@ func newCapacity(slots int, repositories []runadmission.ProductRepository, catal
 			return capacity.Builders{Registered: numbers.Registered, Draining: numbers.Draining, Slots: numbers.Slots, Running: numbers.Running,
 				Free: numbers.Free, Open: numbers.OpenSlots, Leased: numbers.Leased, Asking: numbers.Asking}
 		}
-		config.Eligible = builderEligible(admissions.RunDispatchFacts, pool.Dispatches)
+		config.Eligible = builderEligible(admissions.RunDispatchFacts, func(candidate runctl.BuilderCandidate) bool {
+			return pool.Dispatches(poolCandidate(candidate))
+		})
 	}
 	return capacity.New(config)
 }
@@ -46,9 +48,9 @@ func newCapacity(slots int, repositories []runadmission.ProductRepository, catal
 const maxEligibleKept = 4096
 
 // builderEligible answers whether a run could take a builder slot: one abcp run would dispatch (its admission read
-// once: it never changes for a run, nor does the pool file while serve runs) whose lane, delegated actor and product
-// task the pool takes.
-func builderEligible(facts func(string) (runctl.BuilderCandidate, error), dispatches func(lane, account, task string) bool) func(string) bool {
+// once: it never changes for a run, nor does the pool file while serve runs) whose lane or open model, delegated actor
+// and product task the pool takes.
+func builderEligible(facts func(string) (runctl.BuilderCandidate, error), dispatches func(runctl.BuilderCandidate) bool) func(string) bool {
 	var mu sync.Mutex
 	kept := map[string]bool{}
 	return func(runID string) bool {
@@ -64,7 +66,7 @@ func builderEligible(facts func(string) (runctl.BuilderCandidate, error), dispat
 			// Its files did not read this time: not counted, and asked again at the next count.
 			return false
 		}
-		eligible = err == nil && dispatches(candidate.Lane, candidate.Account, candidate.Task)
+		eligible = err == nil && dispatches(candidate)
 		mu.Lock()
 		if len(kept) >= maxEligibleKept {
 			kept = map[string]bool{}

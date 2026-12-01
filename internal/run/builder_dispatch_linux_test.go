@@ -64,6 +64,7 @@ func TestWhichRunsMayGoToABuilder(t *testing.T) {
 		runner     func(*Runner)
 		dispatched bool
 		signIn     bool
+		openModel  string
 	}{
 		{name: "an API-key Codex lane with no sign-in", dispatched: true},
 		{name: "a Codex lane whose auth.json is in API-key form", dispatched: true, signIn: true, laneHome: func(home string) {
@@ -94,7 +95,8 @@ func TestWhichRunsMayGoToABuilder(t *testing.T) {
 		{name: "a lane naming no home of its own", edit: func(m *authority.Manifest) {
 			m.Executor.LaneFile = laneFileOf(t, "OPENAI_API_KEY=sk-test\n")
 		}},
-		{name: "an open-model engine", edit: func(m *authority.Manifest) {
+		// PR 6: an open-model run may go, on its provider's model; serve's open_models decides whether its pool takes it.
+		{name: "an open-model engine", dispatched: true, openModel: "groq/gpt-oss-120b", edit: func(m *authority.Manifest) {
 			keyFile := filepath.Join(t.TempDir(), "groq-api-key")
 			writeTestFile(t, keyFile, []byte(openModelKey+"\n"), 0o600)
 			m.Executor = authority.ExecutorPolicy{Executor: "codex", TaskModel: "gpt-oss-120b", TaskEffort: "high", ReviewEffort: "high",
@@ -124,6 +126,10 @@ func TestWhichRunsMayGoToABuilder(t *testing.T) {
 			}
 			if signIn != nil && (signIn.Kind != builderproto.SignInKindCodexAPIKey || signIn.AuthMode != "apikey") {
 				t.Fatalf("sign-in = %+v", signIn)
+			}
+			if c.dispatched && (c.openModel != "") != (candidate.Lane == "") || c.openModel != "" && candidate.Provider+"/"+candidate.Model != c.openModel ||
+				c.openModel == "" && (candidate.Provider != "" || candidate.Model != "") {
+				t.Fatalf("candidate = %+v", candidate)
 			}
 			// From PR 3's review: serve's capacity read decides by the same rules, from the admitted files alone, so a run
 			// it counts as one a builder could take is one abcp run would send to one.

@@ -152,6 +152,10 @@ func (m *mirror) pass(ctx context.Context, final bool) {
 	m.fetchBack(ctx, final)
 	m.appends(ctx, builderproto.AppendProgress, filepath.Join(m.folder, "repo"), []string{".ralphex", "progress"}, 1)
 	m.appends(ctx, builderproto.AppendSessions, m.sessions, nil, builderproto.MaxSessionDepth)
+	if m.d.preparedOpenModel() != nil {
+		// An open-model dispatch's relay log, from its staging (PR 6): none when its provider asks for no relay.
+		m.appends(ctx, builderproto.AppendRelay, filepath.Join(m.d.staging, "relay"), nil, 1)
+	}
 }
 
 // exitHead answers the run's branch as it is now, read afresh at exit whatever the last fetch did: "" when the build
@@ -393,8 +397,11 @@ func (m *mirror) appendFile(ctx context.Context, kind string, dir *os.File, base
 	state := m.files[key]
 	if state == nil {
 		count, limit := 0, builderproto.MaxSessionFiles
-		if kind == builderproto.AppendProgress {
+		switch kind {
+		case builderproto.AppendProgress:
 			limit = builderproto.MaxProgressFiles
+		case builderproto.AppendRelay:
+			limit = 1
 		}
 		for other := range m.files {
 			if strings.HasPrefix(other, kind+"/") {
@@ -418,8 +425,11 @@ func (m *mirror) appendFile(ctx context.Context, kind string, dir *os.File, base
 	}
 	defer file.Close()
 	limit := int64(builderproto.MaxSessionFileBytes)
-	if kind == builderproto.AppendProgress {
+	switch kind {
+	case builderproto.AppendProgress:
 		limit = builderproto.MaxProgressBytes
+	case builderproto.AppendRelay:
+		limit = builderproto.MaxRelayLogBytes
 	}
 	if size == state.sent || size > limit {
 		return

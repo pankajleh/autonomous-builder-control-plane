@@ -11,12 +11,14 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/authority"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/builderproto"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/enginelane"
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/openmodel"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/serviceapi"
 	"github.com/pankajleh/autonomous-builder-control-plane/internal/strictjson"
 )
@@ -52,6 +54,11 @@ type PoolFileV1 struct {
 	SlotsPerBuilder  int    `json:"slots_per_builder"`
 	// Lanes are the API-key engine lanes whose builds may go to a builder; never an account lane.
 	Lanes []string `json:"lanes"`
+	// OpenModels are the open-model engines whose builds may go to a builder (PR 6), each "<provider id>/<model name>"
+	// as a manifest names them (deepseek/deepseek-flash), each once. A build on one keeps its key read, its model's slot,
+	// its preflight and its fallback on df-live-1; only its relay and its Codex home move to the builder. Empty (the
+	// default), no open-model build goes to a builder.
+	OpenModels []string `json:"open_models,omitempty"`
 	// Dispatch sends builds to builders (builder pool PR 3: their branch, progress and session logs come back).
 	Dispatch bool `json:"dispatch"`
 	// DispatchTasks and DispatchAccounts limit dispatch. With both absent or empty, any dispatchable run may go to a
@@ -81,11 +88,34 @@ type PoolFileV1 struct {
 	Identity *IdentityV1 `json:"identity,omitempty"`
 }
 
-// MaxDispatchAccounts bounds dispatch_accounts, MaxDispatchTasks dispatch_tasks.
+// MaxDispatchAccounts bounds dispatch_accounts, MaxDispatchTasks dispatch_tasks, MaxOpenModels open_models.
 const (
 	MaxDispatchAccounts = 64
 	MaxDispatchTasks    = 64
+	MaxOpenModels       = 64
 )
+
+// pooled reports whether the pool file takes a run of this engine lane, or of this open-model provider and model (its
+// lane then empty), before its lists of tasks and accounts are asked.
+func (f PoolFileV1) pooled(lane, provider, model string) bool {
+	if provider != "" || model != "" {
+		if lane != "" {
+			return false
+		}
+		for _, listed := range f.OpenModels {
+			if listed == provider+"/"+model {
+				return true
+			}
+		}
+		return false
+	}
+	for _, pooledLane := range f.Lanes {
+		if pooledLane == lane {
+			return true
+		}
+	}
+	return false
+}
 
 // dispatchRefused answers why the pool file keeps a run of this delegated actor and product task off builders ("" when
 // it does not): ReasonTask when it limits by tasks and the run has one or it limits by tasks only, else ReasonAccount.
@@ -204,6 +234,17 @@ func Load(path string, accountLanes []string) (Pool, error) {
 			return Pool{}, fmt.Errorf("lane %q is not an API-key engine lane named once", lane)
 		}
 		seen[lane] = true
+	}
+	if len(file.OpenModels) > MaxOpenModels {
+		return Pool{}, fmt.Errorf("open_models must name at most %d models", MaxOpenModels)
+	}
+	openModels := map[string]bool{}
+	for _, pair := range file.OpenModels {
+		provider, model, ok := strings.Cut(pair, "/")
+		if !ok || !openmodel.ValidProviderID(provider) || !openmodel.ValidModelName(model) || openModels[pair] {
+			return Pool{}, fmt.Errorf("open_models must name each open model once, as <provider id>/<model name>: %q", pair)
+		}
+		openModels[pair] = true
 	}
 	if !filepath.IsAbs(file.TLSKeyFile) || filepath.Clean(file.TLSKeyFile) != file.TLSKeyFile {
 		return Pool{}, errors.New("tls_key_file must be an absolute clean path")

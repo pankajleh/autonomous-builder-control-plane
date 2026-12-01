@@ -119,6 +119,11 @@ func (b *Builder) validateSpec(spec *builderproto.Dispatch, fresh bool) error {
 				return fmt.Errorf("the plan copy %s is not in the run's repository", file.Target)
 			}
 		case builderproto.RoleEngineSettings:
+			if spec.OpenModel != nil {
+				// An open-model dispatch's engine home is this builder's to write (PR 6): config.toml and the model's catalog,
+				// naming its own relay.
+				return fmt.Errorf("an open-model dispatch carries no engine settings: %s", file.Target)
+			}
 			if filepath.Dir(file.Target) != engineHome || filepath.Base(file.Target) != "config.toml" && filepath.Base(file.Target) != "settings.json" {
 				return fmt.Errorf("the engine's settings %s are not in the engine home", file.Target)
 			}
@@ -162,6 +167,9 @@ func (b *Builder) validateSpec(spec *builderproto.Dispatch, fresh bool) error {
 		if signIn.Kind != builderproto.SignInKindCodexAPIKey || signIn.Target != filepath.Join(engineHome, "auth.json") || len(signIn.AuthMode) > 64 {
 			return errors.New("the sign-in: only a Codex auth.json in API-key form, in the engine home")
 		}
+	}
+	if spec.OpenModel != nil {
+		return validateOpenModel(spec)
 	}
 	return nil
 }

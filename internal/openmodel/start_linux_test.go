@@ -4,6 +4,8 @@ package openmodel
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -164,8 +166,24 @@ func TestBuildSlotsCapTheModelAcrossProcessesAndComeBack(t *testing.T) {
 	if _, err := AcquireSlot(ctx, dir, 1, time.Now().Add(time.Second), 10*time.Millisecond); !errors.Is(err, context.Canceled) {
 		t.Fatalf("a cancelled wait = %v", err)
 	}
-	if _, err := AcquireSlot(context.Background(), dir, 9, time.Now(), 0); err == nil {
-		t.Fatal("nine slots were offered")
+	if _, err := AcquireSlot(context.Background(), dir, MaxConcurrentBuildsLimit+1, time.Now(), 0); err == nil {
+		t.Fatal("33 slots were offered")
+	}
+	// Builder pool PR 6: up to 32 builds of one model at once, across every process.
+	wide := filepath.Join(t.TempDir(), "slots", "deepseek-flash")
+	var all []func() error
+	for range MaxConcurrentBuildsLimit {
+		release, err := AcquireSlot(context.Background(), wide, MaxConcurrentBuildsLimit, time.Now(), 0)
+		if err != nil {
+			t.Fatalf("slot %d of %d: %v", len(all)+1, MaxConcurrentBuildsLimit, err)
+		}
+		all = append(all, release)
+	}
+	if _, err := AcquireSlot(context.Background(), wide, MaxConcurrentBuildsLimit, time.Now(), 0); !errors.Is(err, ErrNoSlot) {
+		t.Fatalf("a 33rd build = %v", err)
+	}
+	for _, release := range all {
+		release()
 	}
 }
 
@@ -309,7 +327,7 @@ func TestARelayBuildRunsThroughItsOwnRelayFromItsSlotsHome(t *testing.T) {
 		t.Fatalf("config.toml =\n%s", config)
 	}
 	for _, line := range []string{
-		`base_url = "http://` + start.Relay.Address() + `/v1"`,
+		`base_url = "http://` + start.Relay.Address() + `/` + start.Relay.token + `/v1"`,
 		`model_catalog_json = "` + filepath.Join(home, CatalogFile) + `"`,
 		"# base_url is this build's ABCP relay on 127.0.0.1, to " + server.URL + "/v1 only; its fixes: drop_null_reasoning_content, message_before_calls, output_after_call.",
 	} {
@@ -349,7 +367,7 @@ func TestARelayBuildRunsThroughItsOwnRelayFromItsSlotsHome(t *testing.T) {
 		t.Fatal("the evidence names the key or its file")
 	}
 
-	address := start.Relay.Address()
+	address, token := start.Relay.Address(), start.Relay.token
 	if err := start.Release(); err != nil {
 		t.Fatal(err)
 	}
@@ -363,7 +381,7 @@ func TestARelayBuildRunsThroughItsOwnRelayFromItsSlotsHome(t *testing.T) {
 	}
 	defer again.Release()
 	rewritten, _ := os.ReadFile(filepath.Join(home, "config.toml"))
-	if again.Home != home || !strings.Contains(string(rewritten), `base_url = "http://`+again.Relay.Address()+`/v1"`) {
+	if again.Home != home || !strings.Contains(string(rewritten), `base_url = "`+again.Relay.URL()+`"`) || again.Relay.token == token {
 		t.Fatalf("the next build in the slot: home %s, config\n%s", again.Home, rewritten)
 	}
 	filepath.Walk(provider.CodexHome, func(path string, info os.FileInfo, err error) error {
@@ -433,5 +451,133 @@ func TestTheRelaysLogMovesAsideWhenItGrows(t *testing.T) {
 	os.Symlink(filepath.Join(home, RelayLogFile), filepath.Join(filepath.Dir(link), RelayLogFile))
 	if _, err := openRelayLog(filepath.Dir(link)); err == nil {
 		t.Fatal("the relay wrote its log through a link")
+	}
+}
+
+// TestADeferredRelayStartsOnlyWhenTheBuildRunsHere (builder pool PR 6): a build readied with its relay deferred holds
+// its key, its model's slot and its home as before, but no relay serves and config.toml names the provider's own
+// base_url; once it runs here, StartRelay serves its relay and its home names it, as an undeferred build's does. The
+// files a builder writes for it (CodexHomeFiles) are UseHome's bytes, but for the relay's address.
+func TestADeferredRelayStartsOnlyWhenTheBuildRunsHere(t *testing.T) {
+	fake := &fakeTogether{}
+	server := httptest.NewServer(fake)
+	defer server.Close()
+	provider := relayProvider(t, server.URL+"/v1")
+	model := provider.Models[0]
+	start, err := Begin(context.Background(), provider, "gpt-oss-120b", StartOptions{Run: "run-8", DeferRelay: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer start.Release()
+	if start.Relay != nil || !start.RelayDeferred() || start.Slot != 1 {
+		t.Fatalf("a deferred build: relay %v, slot %d", start.Relay, start.Slot)
+	}
+	if _, err := os.Stat(filepath.Join(start.Home, RelayLogFile)); !os.IsNotExist(err) {
+		t.Fatalf("a deferred build opened its relay's log: %v", err)
+	}
+	home := filepath.Join(t.TempDir(), "engine-home")
+	if err := os.Mkdir(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := start.UseHome(home); err != nil {
+		t.Fatal(err)
+	}
+	placeholder, _ := os.ReadFile(filepath.Join(home, "config.toml"))
+	files := CodexHomeFiles(provider, model, home, provider.BaseURL)
+	sum := sha256.Sum256(placeholder)
+	if len(files) != 2 || files[0].Name != CatalogFile || files[1].Name != "config.toml" || string(files[1].Data) != string(placeholder) ||
+		start.ConfigSHA256 != hex.EncodeToString(sum[:]) || !strings.Contains(string(placeholder), `base_url = "`+server.URL+`/v1"`) {
+		t.Fatalf("the placeholder config:\n%s", placeholder)
+	}
+	if evidence := start.Evidence(); evidence["relay"] != nil {
+		t.Fatalf("a deferred build's evidence names a relay: %v", evidence)
+	}
+
+	if err := start.StartRelay(); err != nil || start.Relay == nil || start.RelayDeferred() {
+		t.Fatalf("StartRelay: %v", err)
+	}
+	config, _ := os.ReadFile(filepath.Join(home, "config.toml"))
+	if string(config) != string(CodexHomeFiles(provider, model, home, start.Relay.URL())[1].Data) {
+		t.Fatalf("the started relay's config:\n%s", config)
+	}
+	sum = sha256.Sum256(config)
+	if start.ConfigSHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatal("the config's digest was not updated")
+	}
+	if err := start.StartRelay(); err != nil {
+		t.Fatalf("StartRelay again: %v", err)
+	}
+	request := codexRequest("openai/gpt-oss-120b", codexOpening(), nil)
+	response, err := http.Post(start.Relay.URL()+"/responses", "application/json", strings.NewReader(string(request)))
+	if err != nil || response.StatusCode != http.StatusOK {
+		t.Fatalf("through the started relay: %v %v", response, err)
+	}
+	response.Body.Close()
+	var logged []byte
+	for deadline := time.Now().Add(2 * time.Second); !strings.Contains(string(logged), "\n") && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		logged, _ = os.ReadFile(filepath.Join(filepath.Dir(start.relayLog.path), RelayLogFile))
+	}
+	if !strings.Contains(string(logged), "run=run-8 together/gpt-oss-120b POST /v1/responses ") || strings.Contains(string(logged), start.Relay.token) {
+		t.Fatalf("relay.log = %s", logged)
+	}
+	relay, _ := start.Evidence()["relay"].(map[string]any)
+	if relay["address"] != start.Relay.Address() || relay["on"] != nil {
+		t.Fatalf("evidence = %v", relay)
+	}
+	if err := start.OnBuilder("127.0.0.1:5", start.ConfigSHA256, "/x"); err == nil {
+		t.Fatal("a build whose relay serves here was put on a builder")
+	}
+}
+
+// TestABuildOnABuilderRecordsTheBuildersRelay (PR 6): the evidence of a build on a builder names the builder's relay,
+// its config.toml and where its log is mirrored; StartRelay refuses it.
+func TestABuildOnABuilderRecordsTheBuildersRelay(t *testing.T) {
+	provider := relayProvider(t, "https://api.together.xyz/v1")
+	start, err := Begin(context.Background(), provider, "gpt-oss-120b", StartOptions{DeferRelay: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer start.Release()
+	config := strings.Repeat("c", 64)
+	if err := start.OnBuilder("127.0.0.1:40001", config, "/codex/relay-logs/run-1.log"); err != nil {
+		t.Fatal(err)
+	}
+	if start.RelayDeferred() || start.StartRelay() == nil {
+		t.Fatal("a build on a builder would start a relay here")
+	}
+	evidence := start.Evidence()
+	relay, _ := evidence["relay"].(map[string]any)
+	if relay["address"] != "127.0.0.1:40001" || relay["on"] != "builder" || relay["log"] != "/codex/relay-logs/run-1.log" ||
+		evidence["codex_config_sha256"] != config || strings.Contains(fmt.Sprint(evidence), testKey) || strings.Contains(fmt.Sprint(evidence), provider.KeyFile) {
+		t.Fatalf("evidence = %v", evidence)
+	}
+}
+
+// TestABuildersRelayLogStopsAtItsCap (PR 6): a builder's relay log is never moved aside; past its cap each line is
+// dropped and counted.
+func TestABuildersRelayLogStopsAtItsCap(t *testing.T) {
+	path := filepath.Join(t.TempDir(), RelayLogFile)
+	log, err := OpenCappedLog(path, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := []byte(strings.Repeat("x", 39) + "\n")
+	for range 5 {
+		if n, err := log.Write(line); err != nil || n != len(line) {
+			t.Fatal(n, err)
+		}
+	}
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Size() != 80 || info.Mode().Perm() != 0o600 || log.Dropped() != 3 {
+		t.Fatalf("relay.log %v %v, dropped %d", info, err, log.Dropped())
+	}
+	if _, err := os.Stat(path + ".1"); !os.IsNotExist(err) {
+		t.Fatal("a capped log was moved aside")
+	}
+	if _, err := OpenCappedLog(path, 100); err == nil {
+		t.Fatal("a capped log opened a file that was there")
 	}
 }

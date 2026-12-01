@@ -57,3 +57,25 @@ func (*relayLog) Close() error { return nil }
 func (*Start) UseHome(string) error {
 	return errors.New("OPEN_MODEL_ENGINE_HOME: unsupported on this platform")
 }
+
+// StartRelay is unsupported off Linux.
+func (*Start) StartRelay() error {
+	return errors.New("OPEN_MODEL_ENGINE_RELAY: unsupported on this platform")
+}
+
+// CappedLog is a relay's log on a builder; Linux only.
+type CappedLog struct{}
+
+// OpenCappedLog runs on Linux only.
+func OpenCappedLog(string, int64) (*CappedLog, error) {
+	return nil, errors.New("open-model engines run on Linux only")
+}
+
+func (*CappedLog) Write([]byte) (int, error) {
+	return 0, errors.New("open-model engines run on Linux only")
+}
+
+// Dropped answers nothing off Linux.
+func (*CappedLog) Dropped() int64 { return 0 }
+
+func (*CappedLog) Close() error { return nil }

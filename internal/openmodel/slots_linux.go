@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -29,8 +30,8 @@ func AcquireSlot(ctx context.Context, dir string, capacity int, deadline time.Ti
 // AcquireNumberedSlot is AcquireSlot that also answers which slot it took
 // (1 to capacity): a build on the relay keeps its Codex home per slot.
 func AcquireNumberedSlot(ctx context.Context, dir string, capacity int, deadline time.Time, poll time.Duration) (func() error, int, error) {
-	if capacity < 1 || capacity > 8 {
-		return nil, 0, errors.New("a model has 1 to 8 build slots")
+	if capacity < 1 || capacity > MaxConcurrentBuildsLimit {
+		return nil, 0, fmt.Errorf("a model has 1 to %d build slots", MaxConcurrentBuildsLimit)
 	}
 	if poll <= 0 {
 		poll = 2 * time.Second
@@ -56,12 +57,13 @@ func AcquireNumberedSlot(ctx context.Context, dir string, capacity int, deadline
 				return nil, 0, errors.New("a build slot is not a private file of the controller's user")
 			}
 			if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
-				released := false
+				// Released once, from whichever goroutine comes first: a build gives its slot back as it ends, and its run
+				// again on its way out.
+				var released atomic.Bool
 				return func() error {
-					if released {
+					if !released.CompareAndSwap(false, true) {
 						return nil
 					}
-					released = true
 					return errors.Join(syscall.Flock(fd, syscall.LOCK_UN), syscall.Close(fd))
 				}, slot, nil
 			}

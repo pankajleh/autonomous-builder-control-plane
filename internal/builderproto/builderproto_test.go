@@ -20,6 +20,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/pankajleh/autonomous-builder-control-plane/internal/openmodel"
 )
 
 func everyMessage() []Message {
@@ -560,5 +562,84 @@ func TestAnAppendsNameTakesClaudesProjectFoldersAndRefusesAnyOther(t *testing.T)
 	}
 	if ValidAppendName(AppendProgress, "a/b.txt") || ValidAppendName("other", "a.txt") {
 		t.Error("a progress file in a folder, or another kind, was taken")
+	}
+}
+
+// openModelProvider is a provider's public settings as an open-model dispatch carries them (PR 6).
+func openModelProvider(models int) openmodel.Provider {
+	provider := openmodel.Provider{ID: "deepseek", BaseURL: "https://api.deepseek.com/v1", WireAPI: openmodel.WireResponses, Relay: true, RequestMaxRetries: 12}
+	for index := range models {
+		provider.Models = append(provider.Models, openmodel.Model{Name: fmt.Sprintf("deepseek-%02d", index), ID: fmt.Sprintf("deepseek-ai/DeepSeek-V4.1-Flash-%02d", index),
+			Origin: "CN", ContextWindow: 131072, Efforts: []string{"low", "medium", "high", "xhigh"}, DefaultEffort: "high", MaxConcurrentBuilds: 32,
+			Compat:       []string{openmodel.CompatDropNullReasoningContent, openmodel.CompatMessageBeforeCalls, openmodel.CompatOutputAfterCall},
+			CodexCatalog: &openmodel.CodexCatalog{ApplyPatch: true, ToolOutputTokens: 20000}})
+	}
+	return provider
+}
+
+// PR 6: the open-model fields go through a frame and back strictly; a hello, a reserve and a dispatch without them
+// name none of them, so a lane run's frames are byte for byte what they were; a provider's key file or Codex home, or
+// any other field the wire does not know, never decodes; and the largest provider a manifest may name fits a header.
+func TestTheOpenModelFieldsGoThroughAFrameAndBackStrictly(t *testing.T) {
+	ref := Ref{DispatchID: strings.Repeat("a", 32), Epoch: 3<<32 | 7}
+	provider := openModelProvider(1)
+	hello := *everyMessage()[0].(*Hello)
+	hello.OpenModels = true
+	dispatch := *everyMessage()[13].(*Dispatch)
+	dispatch.OpenModel = OpenModelOf(provider, "deepseek-00", strings.Repeat("a", 64), strings.Repeat("b", 64))
+	messages := []Message{
+		&hello,
+		&Reserve{RunID: "admission-1", OwnerLeaseID: strings.Repeat("6", 64), RepositoryIdentityDigest: strings.Repeat("7", 64), Provider: "deepseek", Model: "deepseek-00"},
+		&dispatch,
+		&Prepared{Ref: ref, ArgvPrefix: []string{"/usr/bin/bwrap", "--"}, Isolation: map[string]any{"kind": "bwrap-v1"},
+			OpenModel: &PreparedOpenModel{RelayAddress: "127.0.0.1:40123", ConfigSHA256: strings.Repeat("c", 64), CatalogSHA256: strings.Repeat("b", 64)}},
+		&Append{Ref: ref, Kind: AppendRelay, Name: RelayLogName, Offset: 0, Size: 4, PrefixSHA256: strings.Repeat("e", 64)},
+	}
+	for _, message := range messages {
+		header, err := Encode(message)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body []byte
+		if carriesBody(TypeOf(message)) {
+			body = []byte("line")
+		}
+		frame, err := Decode(header, body)
+		if err != nil || !reflect.DeepEqual(frame, message) {
+			t.Fatalf("%s came back as %#v: %v", TypeOf(message), frame, err)
+		}
+	}
+	if got := dispatch.OpenModel.Provider.Provider(); got.KeyFile != "" || got.CodexHome != "" || got.ValidatePublic() != nil || got.RequestMaxRetries != 12 {
+		t.Fatalf("the provider a builder is given: %+v", got)
+	}
+	// Without them, nothing of them is named.
+	all := everyMessage()
+	for _, message := range []Message{all[0].(*Hello), all[9].(*Reserve), all[13].(*Dispatch), all[17].(*Prepared)} {
+		header, _ := Encode(message)
+		for _, name := range []string{"open_model", "provider", `"model"`} {
+			if strings.Contains(string(header), name) {
+				t.Fatalf("a %s without an open model names %s: %s", TypeOf(message), name, header)
+			}
+		}
+	}
+	header, _ := Encode(&dispatch)
+	for _, forged := range []string{`"key_file":"/home/devagent/.codex/deepseek-api-key",`, `"codex_home":"/x",`, `"preflight":true,`, `"fallback":null,`, `"api_key":"k",`} {
+		if _, err := Decode(bytes.Replace(header, []byte(`"provider":{`), []byte(`"provider":{`+forged), 1), nil); err == nil {
+			t.Errorf("a dispatch whose provider names %s decoded", forged)
+		}
+	}
+	if _, err := Decode(bytes.Replace(header, []byte(`"origin":"CN"`), []byte(`"origin":"CN","secret":"x"`), 1), nil); err == nil {
+		t.Error("a dispatch whose model names a field the wire does not know decoded")
+	}
+	if _, err := Decode(bytes.Replace(header, []byte(`"open_model":{`), []byte(`"open_model":{"key":"k",`), 1), nil); err == nil {
+		t.Error("a dispatch whose open model names a key decoded")
+	}
+	// The largest provider a manifest may name (16 models, every fix and level) fits a dispatch's header.
+	dispatch.OpenModel = OpenModelOf(openModelProvider(openmodel.MaxModels), "deepseek-00", strings.Repeat("a", 64), strings.Repeat("b", 64))
+	if header, err := Encode(&dispatch); err != nil || len(header) > MaxHeaderBytes/4 {
+		t.Fatalf("the largest open-model dispatch: %d bytes, %v", len(header), err)
+	}
+	if !ValidAppendName(AppendRelay, RelayLogName) || ValidAppendName(AppendRelay, "relay.log.1") || ValidAppendName(AppendRelay, "progress-plan.txt") || !PermanentNoBuilder["open_model"] {
+		t.Fatal("the relay's append name, or open_model's no_builder")
 	}
 }

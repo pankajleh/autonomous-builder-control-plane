@@ -1541,8 +1541,9 @@ func TestThePoolsCapacityNumbersKnowWhetherDispatchIsLimited(t *testing.T) {
 		if !reflect.DeepEqual(numbers, want) || !leased["run-qa"] || len(leased) != 1 {
 			t.Fatalf("limited %t: %+v, want %+v", limited, numbers, want)
 		}
-		if h.server.Dispatches("codex-api", "operator-p1", qaTask) != true || h.server.Dispatches("claude-own", "operator-p1", qaTask) ||
-			h.server.Dispatches("codex-api", "operator-p1", "11111111-2222-4333-8444-555555555555") == limited {
+		if h.server.Dispatches(Candidate{Lane: "codex-api", Account: "operator-p1", Task: qaTask}) != true ||
+			h.server.Dispatches(Candidate{Lane: "claude-own", Account: "operator-p1", Task: qaTask}) ||
+			h.server.Dispatches(Candidate{Lane: "codex-api", Account: "operator-p1", Task: "11111111-2222-4333-8444-555555555555"}) == limited {
 			t.Fatalf("limited %t: who a builder could take", limited)
 		}
 	}

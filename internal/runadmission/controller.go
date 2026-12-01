@@ -371,9 +371,10 @@ type RalphexBinary struct {
 	Path, SHA256 string
 }
 
-// PooledRalphex answers the Ralphex binaries of the profiles whose engine lane is one of lanes (builder pool,
-// docs/plans/builder-pool-protocol.md §3.4): a builder must have each, with the digest its profile names.
-func (c *Controller) PooledRalphex(lanes []string) []RalphexBinary {
+// PooledRalphex answers the Ralphex binaries of the profiles whose engine lane is one of lanes, or whose open-model
+// provider offers a model openModels names ("<provider id>/<model name>", PR 6) (builder pool,
+// docs/plans/builder-pool-protocol.md §3.4, §16.4): a builder must have each, with the digest its profile names.
+func (c *Controller) PooledRalphex(lanes, openModels []string) []RalphexBinary {
 	if c == nil {
 		return nil
 	}
@@ -381,10 +382,26 @@ func (c *Controller) PooledRalphex(lanes []string) []RalphexBinary {
 	for _, lane := range lanes {
 		pooled[lane] = true
 	}
+	open := map[string]bool{}
+	for _, pair := range openModels {
+		open[pair] = true
+	}
+	takes := func(executor authority.ExecutorPolicy) bool {
+		if executor.Provider == nil {
+			return executor.Lane != "" && pooled[executor.Lane]
+		}
+		// A run of the profile may pick any of its provider's models its choices allow: the profile is pooled when one is.
+		for _, model := range executor.Provider.Models {
+			if open[executor.Provider.ID+"/"+model.Name] {
+				return true
+			}
+		}
+		return false
+	}
 	seen := map[RalphexBinary]bool{}
 	binaries := []RalphexBinary{}
 	for _, profile := range c.profiles {
-		if !pooled[profile.template.Executor.Lane] {
+		if !takes(profile.template.Executor) {
 			continue
 		}
 		binary := RalphexBinary{Path: profile.template.Ralphex.BinaryPath, SHA256: profile.template.Ralphex.BinarySHA256}
